@@ -108,7 +108,9 @@ next upgrade test.
 ## Independent evidence review
 
 [Reproduce a synthetic review](docs/evidence_review.md) and verify batch and
-individual decisions against protected verdicts. This check grants no admission.
+individual decisions against protected verdicts. For new code, also
+[verify the adapter and its known answer](docs/adapter-validation.md).
+These offline checks grant no admission.
 
 ## Synthetic review calibration
 
