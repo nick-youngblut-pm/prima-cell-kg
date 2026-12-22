@@ -85,14 +85,14 @@ def test_one_failing_cell_cannot_hide_in_class_total(
     # Each common-risk category contributes eight cases. Exercise all
     # combinations of paired decisions, including agreement on an error.
     start = list(Challenge).index(category) * 8
-    rows[start] = replace(rows[start], reviewer_accepts=True)
-    rows[start + 1] = replace(rows[start + 1], producer_accepts=True)
-    rows[start + 2] = replace(
-        rows[start + 2], producer_accepts=True, reviewer_accepts=True
-    )
+    # Three producer accepts, four reviewer accepts, one shared acceptance.
+    for i in range(8):
+        rows[start + i] = replace(
+            rows[start + i], producer_accepts=i < 3, reviewer_accepts=2 <= i < 6
+        )
     report = evaluate(plan, reversed(rows))
-    assert report.counts.false_acceptance_rate == Fraction(2, 115)
-    assert report.counts.disagreement_rate == Fraction(2, 115)
+    assert report.counts.false_acceptance_rate == Fraction(4, 115)
+    assert report.counts.disagreement_rate == Fraction(5, 115)
     failed = [
         cell
         for cell in report.cells
@@ -100,7 +100,7 @@ def test_one_failing_cell_cannot_hide_in_class_total(
     ]
     assert len(failed) == 1
     assert failed[0].sample.challenge == category
-    assert failed[0].counts == Counts(8, 2, 2)
+    assert failed[0].counts == Counts(8, 4, 5)
     assert not report.within_limit
 
 
@@ -235,3 +235,28 @@ def test_require_exact_complete_pairs(plan: Plan) -> None:
     ):
         with pytest.raises(ValueError):
             evaluate(plan, invalid)
+
+
+def test_report_cannot_be_relabelled_with_stricter_confidence(plan: Plan) -> None:
+    relaxed = replace(plan, confidence=Fraction(3, 5))
+    assert relaxed.samples == plan.samples
+
+    def one_error(design: Plan) -> list[Decision]:
+        rows = rejections(design)
+        rows[0] = replace(rows[0], reviewer_accepts=True)
+        return rows
+
+    report = evaluate(relaxed, one_error(relaxed))
+    assert report.within_limit
+    assert not evaluate(plan, one_error(plan)).within_limit
+    with pytest.raises(ValueError, match="different plan"):
+        replace(report, plan=plan)
+
+
+def test_unit_labels_must_be_valid_unicode(plan: Plan) -> None:
+    first, *rest = plan.cases
+    valid = replace(first, unit_id="unit-\U0001f331")
+    assert replace(plan, cases=(valid, *rest)).digest != plan.digest
+    malformed = replace(first, unit_id="unit-\ud83c\udf31")
+    with pytest.raises(ValueError):
+        replace(plan, cases=(malformed, *rest))

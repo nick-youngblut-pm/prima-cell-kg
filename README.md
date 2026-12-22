@@ -49,3 +49,9 @@ The check covers the current index, excluding commit history. Inspect every
 commit before sharing a branch. If a credential is exposed, revoke or rotate
 it immediately. Removing the line in a later commit leaves the original
 value in history.
+
+## Synthetic review calibration
+
+See [synthetic review calibration](docs/calibration.md) to rehearse sampling
+and measure errors on deliberately incorrect examples. These results never
+authorize promotion.

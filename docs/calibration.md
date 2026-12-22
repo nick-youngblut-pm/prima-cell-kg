@@ -12,6 +12,12 @@ producer and reviewer model versions, both prompt versions and policy version.
 Use distinct canonical model identities. Supply a digest of the synthetic batch,
 a seed independent of outcomes, risk strata with exact sampling rates, an
 acceptable false acceptance limit and a simultaneous one-sided confidence level.
+Compute the batch digest over a canonical serialization of each case ID with
+its complete proposed record, source material and expected error. Recompute
+it before evaluation and stop on any mismatch. The evaluator sees only case
+metadata and checks the supplied digest's format. It cannot detect edits to
+the underlying content if the old digest is reused.
+
 All values below are illustrative.
 
 ```python

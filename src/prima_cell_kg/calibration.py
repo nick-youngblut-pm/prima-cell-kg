@@ -62,6 +62,8 @@ class Sample:
 def _label(value: str) -> None:
     if type(value) is not str or not value or value != value.strip():
         raise ValueError("expected a nonempty label without surrounding whitespace")
+    # JSON escapes surrogate pairs just like the corresponding Unicode character.
+    value.encode("utf-8", errors="strict")
 
 
 def _probability(value: Fraction) -> None:
@@ -250,8 +252,13 @@ class CellResult:
 @dataclass(frozen=True)
 class SyntheticReport:
     plan: Plan
+    evaluated_digest: str
     counts: Counts
     cells: tuple[CellResult, ...]
+
+    def __post_init__(self) -> None:
+        if self.evaluated_digest != self.plan.digest:
+            raise ValueError("report was evaluated under a different plan")
 
     @property
     def within_limit(self) -> bool:
@@ -299,4 +306,4 @@ def evaluate(plan: Plan, decisions: Iterable[Decision]) -> SyntheticReport:
             plan.maximum_false_acceptance,
         )
         cells.append(CellResult(sample, counts, bound))
-    return SyntheticReport(plan, _counts(list(by_id.values())), tuple(cells))
+    return SyntheticReport(plan, digest, _counts(list(by_id.values())), tuple(cells))
