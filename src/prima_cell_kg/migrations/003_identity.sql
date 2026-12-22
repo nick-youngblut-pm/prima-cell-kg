@@ -54,7 +54,7 @@ CREATE TABLE kg.entity_mapping (
     status text NOT NULL CHECK (status IN ('resolved','ambiguous','unmapped','unknown')),
     candidate_count integer NOT NULL DEFAULT 0,
     entity_taxon_key integer,
-    identifier_revision integer NOT NULL DEFAULT 1,
+    identifier_revision integer NOT NULL,
     FOREIGN KEY (identifier_id, identifier_revision)
         REFERENCES kg.identifier_revision (identifier_id, revision),
     CHECK ((entity_id IS NULL) = (entity_taxon_key IS NULL)),
@@ -129,6 +129,9 @@ CREATE TABLE kg.endpoint_rule (
     target_kind kg.kind NOT NULL,
     PRIMARY KEY (predicate, source_kind, target_kind)
 );
+-- This initial vocabulary keeps nested pathways, complex constituents
+-- other than proteins and non-protein modifiers in staging. Extend it
+-- through a reviewed revision after the source-specific mapping review.
 INSERT INTO kg.endpoint_rule VALUES
     ('co_expressed_with','gene','gene'),
     ('co_regulated_with','gene','gene'),
@@ -268,7 +271,7 @@ $$;
 
 -- A committed parent already has its complete set. No member can be
 -- removed and any later addition would exceed the declared cardinality.
-CREATE FUNCTION kg.check_identity_set() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION kg.check_identity_set() RETURNS trigger LANGUAGE plpgsql SET row_security = off AS $$
 DECLARE
     event_id bigint;
 BEGIN
@@ -283,6 +286,14 @@ BEGIN
             r.participant_count = (SELECT count(*) FROM kg.participant WHERE reaction_id = event_id)
         ) THEN
             RAISE EXCEPTION 'incomplete or extended participant set' USING ERRCODE = '23514';
+        END IF;
+        -- A sealed event has a single interpretation of each accession,
+        -- even when the same molecule appears in several states or roles.
+        IF EXISTS (
+            SELECT FROM kg.participant WHERE reaction_id = event_id AND identifier_id IS NOT NULL
+            GROUP BY identifier_id HAVING count(DISTINCT mapping_release) > 1
+        ) THEN
+            RAISE EXCEPTION 'inconsistent participant mapping' USING ERRCODE = '23514';
         END IF;
     ELSIF NOT EXISTS (
         SELECT FROM kg.entity_mapping m

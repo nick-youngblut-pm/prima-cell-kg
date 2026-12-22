@@ -6,6 +6,9 @@ import psycopg
 import pytest
 
 from prima_cell_kg.identity import install_identity
+from tests import test_schema
+
+empty_db = test_schema.empty_db
 
 pytestmark = pytest.mark.postgres
 type Database = psycopg.Connection[tuple[object, ...]]
@@ -42,11 +45,11 @@ def test_alias_history(graph: Database) -> None:
         VALUES ('alias','shared','r1','protein',1);
         INSERT INTO kg.identifier_revision VALUES (1,1,true);
         INSERT INTO kg.entity_mapping VALUES
-        (1,'protein',NULL,1,'v1','crosswalk','r1','ambiguous',2);
+        (1,'protein',NULL,1,'v1','crosswalk','r1','ambiguous',2,NULL,1);
         INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id,candidate_taxon_key)
         VALUES (1,'v1','protein',1,1,1), (1,'v1','protein',1,3,1);
         INSERT INTO kg.entity_mapping VALUES
-        (1,'protein',1,1,'v2','crosswalk','r2','resolved',0,1);
+        (1,'protein',1,1,'v2','crosswalk','r2','resolved',0,1,1);
         UPDATE kg.entity SET display_name = 'renamed' WHERE id = 1
     """)
     assert graph.execute("""
@@ -70,7 +73,7 @@ def test_alias_history(graph: Database) -> None:
         rejects(
             graph,
             """INSERT INTO kg.entity_mapping VALUES
-            (1,'protein',%s,%s,%s,'crosswalk','r1','resolved',0,1)""",
+            (1,'protein',%s,%s,%s,'crosswalk','r1','resolved',0,1,1)""",
             entity,
             taxon,
             version,
@@ -87,7 +90,7 @@ def test_local_unknowns(graph: Database) -> None:
                 ), status AS (
                     INSERT INTO kg.identifier_revision SELECT id,1,false FROM i RETURNING identifier_id
                 ) INSERT INTO kg.entity_mapping
-                SELECT id,kind,NULL,0,'v1','lookup','source','unmapped' FROM i
+                SELECT id,kind,NULL,0,'v1','lookup','source','unmapped',0,NULL,1 FROM i
                 JOIN status ON status.identifier_id=i.id""",
                 (release, kind),
             )
@@ -266,7 +269,7 @@ def test_unresolved_event_participant(graph: Database) -> None:
         VALUES ('local','compound','r1','small_molecule');
         INSERT INTO kg.identifier_revision VALUES (1,1,false);
         INSERT INTO kg.entity_mapping VALUES
-        (1,'small_molecule',NULL,0,'v1','lookup','r1','unmapped');
+        (1,'small_molecule',NULL,0,'v1','lookup','r1','unmapped',0,NULL,1);
         INSERT INTO kg.entity(stable_id,kind,display_name) VALUES
         ('compound','small_molecule','compound'), ('conversion-2','reaction','other');
         INSERT INTO kg.reaction(entity_id,namespace,source_release,original_id,event_type,inferred,participant_count)
@@ -285,7 +288,7 @@ def test_unresolved_event_participant(graph: Database) -> None:
     graph.execute("""
         INSERT INTO kg.participant VALUES (5,NULL,'small_molecule','input',1,NULL,NULL,1,'v1','unmapped');
         INSERT INTO kg.entity_mapping VALUES
-        (1,'small_molecule',8,0,'v2','lookup','r2','resolved',0,0);
+        (1,'small_molecule',8,0,'v2','lookup','r2','resolved',0,0,1);
         INSERT INTO kg.participant VALUES (9,8,'small_molecule','input',1,NULL,NULL,1,'v2','resolved');
         SET CONSTRAINTS ALL IMMEDIATE
     """)
@@ -323,7 +326,7 @@ def test_incomplete_sets(graph: Database) -> None:
             VALUES ('local','alias','r1','protein',1);
             INSERT INTO kg.identifier_revision VALUES (1,1,false);
             INSERT INTO kg.entity_mapping VALUES
-                (1,'protein',NULL,1,'v1','lookup','r1','ambiguous',2);
+                (1,'protein',NULL,1,'v1','lookup','r1','ambiguous',2,NULL,1);
             INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id,candidate_taxon_key)
                 VALUES (1,'v1','protein',1,1,1);
             SET CONSTRAINTS ALL IMMEDIATE
@@ -376,14 +379,14 @@ def test_unknown_source_taxon(graph: Database) -> None:
         VALUES ('alias','shared','r1','protein');
         INSERT INTO kg.identifier_revision VALUES (1,1,false);
         INSERT INTO kg.entity_mapping VALUES
-        (1,'protein',NULL,0,'v1','crosswalk','r1','ambiguous',2);
+        (1,'protein',NULL,0,'v1','crosswalk','r1','ambiguous',2,NULL,1);
         INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id,candidate_taxon_key)
         VALUES (1,'v1','protein',0,1,1), (1,'v1','protein',0,8,2);
         SET CONSTRAINTS ALL IMMEDIATE
     """)
     graph.execute("""
         INSERT INTO kg.entity_mapping VALUES
-        (1,'protein',8,0,'v2','crosswalk','r2','resolved',0,2)
+        (1,'protein',8,0,'v2','crosswalk','r2','resolved',0,2,1)
     """)
     assert graph.execute("""
         SELECT mapping_release, taxon_key, entity_taxon_key, entity_id
@@ -421,17 +424,26 @@ def test_seeded_identity_upgrade(db: Database) -> None:
     ]
     assert assess_rights(db, ROOT, USE).allowed
     assert db.execute("SELECT stable_id FROM kg.entity").fetchall() == [("seed",)]
-    assert db.execute("""SELECT indpred IS NULL FROM pg_index
-        WHERE indexrelid = 'kg.participant_event'::regclass""").fetchone() == (True,)
-    for index in (
-        "assertion_reverse",
-        "mapping_reverse",
-        "candidate_reverse",
-        "participant_reverse",
+    for index, columns, partial in (
+        ("assertion_reverse", ["target_id", "predicate", "source_id"], False),
+        ("mapping_reverse", ["entity_id", "mapping_release"], True),
+        ("candidate_reverse", ["entity_id", "mapping_release"], False),
+        ("participant_event", ["reaction_id"], False),
+        ("participant_reverse", ["entity_id", "reaction_id"], False),
+        (
+            "participant_source",
+            ["identifier_id", "mapping_release", "reaction_id"],
+            True,
+        ),
     ):
         assert db.execute(
-            "SELECT to_regclass(%s) IS NOT NULL", ("kg." + index,)
-        ).fetchone() == (True,)
+            """SELECT ARRAY(SELECT a.attname::text
+                     FROM unnest(i.indkey) WITH ORDINALITY AS k(num, pos)
+                     JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num
+                     ORDER BY k.pos), i.indpred IS NOT NULL
+               FROM pg_index i WHERE i.indexrelid = to_regclass(%s)""",
+            ("kg." + index,),
+        ).fetchone() == (columns, partial)
     rejects(
         db,
         "INSERT INTO kg.entity(stable_id,kind,display_name) VALUES ('bad','gene','bad')",
@@ -447,10 +459,10 @@ def test_crosswalk_correction_preserves_reaction_history(graph: Database) -> Non
             ('local','alias','r1','protein',1);
         INSERT INTO kg.identifier_revision VALUES (1,1,false),(2,1,false),(3,1,false);
         INSERT INTO kg.entity_mapping VALUES
-            (1,'protein',1,1,'v1','crosswalk','r1','resolved',0,1),
-            (1,'protein',3,1,'v2','crosswalk','r2','resolved',0,1),
-            (2,'reaction',5,1,'v1','unchanged','r2','resolved',0,1),
-            (3,'protein',1,1,'v1','crosswalk','r1','resolved',0,1);
+            (1,'protein',1,1,'v1','crosswalk','r1','resolved',0,1,1),
+            (1,'protein',3,1,'v2','crosswalk','r2','resolved',0,1,1),
+            (2,'reaction',5,1,'v1','unchanged','r2','resolved',0,1,1),
+            (3,'protein',1,1,'v1','crosswalk','r1','resolved',0,1,1);
         INSERT INTO kg.reaction(entity_id,namespace,source_release,original_id,event_type,inferred,
                                 participant_count,revision) VALUES
             (5,'local','r1','evt','conversion',false,1,1),
@@ -476,7 +488,7 @@ def test_crosswalk_correction_preserves_reaction_history(graph: Database) -> Non
             (5,1,'protein','input',1,NULL,NULL,3,'v1','resolved')""")
     with pytest.raises(psycopg.errors.CheckViolation), graph.transaction():
         graph.execute("""INSERT INTO kg.entity_mapping VALUES
-            (1,'protein',9,1,'v3','crosswalk','r3','resolved',0,2)""")
+            (1,'protein',9,1,'v3','crosswalk','r3','resolved',0,2,1)""")
 
 
 def test_same_unresolved_participant_across_releases(graph: Database) -> None:
@@ -492,6 +504,9 @@ def test_same_unresolved_participant_across_releases(graph: Database) -> None:
         VALUES (5,'local','r1','evt','conversion',false,1);
         INSERT INTO kg.participant VALUES (5,NULL,'family','input',1,NULL,NULL,1,'v1','unknown')
     """)
+    with pytest.raises(psycopg.errors.NotNullViolation), graph.transaction():
+        graph.execute("""INSERT INTO kg.entity_mapping VALUES
+           (1,'family',NULL,0,'v4','lookup','r4','unmapped',0,NULL)""")
     for mapping in ("v2", "v3"):
         with pytest.raises(psycopg.errors.UniqueViolation), graph.transaction():
             graph.execute(
@@ -574,3 +589,54 @@ def test_family_complex_and_gene_roles(graph: Database) -> None:
             None,
         ),
     )
+
+
+def test_install_preserves_idle_state(empty_db: Database) -> None:
+    for _ in range(2):
+        install_identity(empty_db)
+        assert empty_db.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+
+
+@pytest.mark.parametrize("release", ["v1", "v2", "v3"])
+def test_consistent_mapping_across_roles(graph: Database, release: str) -> None:
+    graph.execute("""
+        INSERT INTO kg.identifier(namespace,accession,source_release,kind,taxon)
+        VALUES ('local','p','r1','protein',1);
+        INSERT INTO kg.identifier_revision VALUES (1,1,false);
+        INSERT INTO kg.entity_mapping VALUES
+            (1,'protein',1,1,'v1','crosswalk','r1','resolved',0,1,1),
+            (1,'protein',3,1,'v2','crosswalk','r2','resolved',0,1,1),
+            (1,'protein',NULL,1,'v3','crosswalk','r3','unmapped',0,NULL,1)
+    """)
+
+    # The same two-row event is complete in all cases. Only the mapping changes.
+    def insert_event() -> None:
+        graph.execute("""
+            INSERT INTO kg.reaction(entity_id,namespace,source_release,original_id,event_type,inferred,
+                                    participant_count)
+            VALUES (5,'local','r1','evt','conversion',false,2);
+            INSERT INTO kg.participant VALUES
+                (5,1,'protein','input',1,'before','region',1,'v1','resolved')
+        """)
+        graph.execute(
+            """
+            INSERT INTO kg.participant
+            SELECT 5,entity_id,kind,'output',1,'after','region',identifier_id,mapping_release,status
+            FROM kg.entity_mapping WHERE identifier_id=1 AND mapping_release=%s
+        """,
+            (release,),
+        )
+        graph.execute("SET CONSTRAINTS ALL IMMEDIATE")
+
+    if release == "v1":
+        insert_event()
+        assert graph.execute("SELECT count(*) FROM kg.participant").fetchone() == (2,)
+    else:
+        with (
+            pytest.raises(
+                psycopg.errors.CheckViolation, match="inconsistent participant mapping"
+            ),
+            graph.transaction(),
+        ):
+            insert_event()
+        assert graph.execute("SELECT count(*) FROM kg.reaction").fetchone() == (0,)
