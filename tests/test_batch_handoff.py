@@ -30,7 +30,6 @@ REGION = "test-region"
 WORKER = f"probe-worker@{PROJECT}.iam.gserviceaccount.com"
 OCI = "sha256:" + "a" * 64
 SQUASHFS = "sha256:" + "b" * 64
-SLURM = SlurmResult("123", SQUASHFS, b"v1 10\n", b"sum=55")
 
 
 def development() -> dict[str, Any]:
@@ -61,6 +60,7 @@ def plan(**changes: Any) -> Probe:
 
 
 PROBE = plan()
+SLURM = SlurmResult("123", PROBE.container, b"v1 10\n", b"sum=55")
 ATTEMPT = uuid4()
 SAVED = Recorded(
     PROJECT,
@@ -210,7 +210,14 @@ def test_ambiguous_or_conflicting_records(matches: tuple[Observation, ...]) -> N
     [
         None,
         replace(SLURM, job_id="124"),
-        replace(SLURM, squashfs=OCI),
+        replace(SLURM, container=replace(PROBE.container, squashfs=OCI)),
+        replace(SLURM, container=replace(PROBE.container, recipe=OCI)),
+        replace(
+            SLURM,
+            container=replace(
+                PROBE.container, reference=JOB.image.replace(OCI, SQUASHFS)
+            ),
+        ),
         replace(SLURM, checkpoint=b"v1 1"),
         replace(SLURM, result=b"sum=54"),
     ],
@@ -300,6 +307,15 @@ def test_failed_job_still_costs_money(recorded: Recorded) -> None:
         )
 
 
+def test_valid_conversion_in_another_repository_is_rejected() -> None:
+    other = JOB.image.replace("test-registry/", "other-registry/")
+    with pytest.raises(ValueError, match="conversion mismatch"):
+        plan(
+            approved_reference=other,
+            conversion=replace(PROBE.container, reference=other),
+        )
+
+
 def test_conversion_to_job_and_resume(tmp_path: Path) -> None:
     manifest, recipe, squashfs = (
         tmp_path / name for name in ("manifest", "recipe", "image")
@@ -320,7 +336,7 @@ def test_conversion_to_job_and_resume(tmp_path: Path) -> None:
     job = checkpoint.bind(probe)
     assert job.image == reference
     success = replace(DONE, job=job)
-    slurm = replace(SLURM, squashfs=checked.squashfs)
+    slurm = replace(SLURM, container=checked)
     assert (
         inspect(probe, checkpoint, (success,), slurm=slurm).output_digest
         == sha256(b"sum=55").hexdigest()

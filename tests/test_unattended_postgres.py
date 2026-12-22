@@ -127,7 +127,7 @@ class BatchEvidence:
 
 @pytest.fixture
 def evidence(example: tuple[Schedule, Probe]) -> BatchEvidence:
-    return BatchEvidence(example[1], example[0].container)
+    return BatchEvidence(example[1], example[0].run("policy").require_container())
 
 
 @pytest.fixture
@@ -252,7 +252,7 @@ def test_lost_ack_and_delayed_billing(
     finish(backend, b"sum=55")
     evidence.matches = (Observation(bound, "succeeded", "example-log", b"sum=55"),)
     evidence.slurm = SlurmResult(
-        probe.slurm_job_id, probe.squashfs, b"v1 10\n", b"sum=55"
+        probe.slurm_job_id, evidence.saved_container, b"v1 10\n", b"sum=55"
     )
     current = broker.recover(broker.read(current.lease))
     delayed = inspect(probe, saved_probe, evidence.matches, slurm=evidence.slurm)
@@ -301,7 +301,7 @@ def test_probe_blocks_recovery_and_new_work(
         bound = replace(bound, attempt_id=uuid4())
     if problem != "parity":
         evidence.slurm = SlurmResult(
-            probe.slurm_job_id, probe.squashfs, b"v1 10\n", b"sum=55"
+            probe.slurm_job_id, evidence.saved_container, b"v1 10\n", b"sum=55"
         )
     output = b"wrong" if problem == "bytes" else b"sum=55"
     finish(backend, output)
@@ -340,6 +340,7 @@ def test_probe_cannot_use_a_mismatched_grant(
 ) -> None:
     schedule, probe = example
     *others, task = schedule.tasks
+    assert schedule.container is not None
     assert probe.maximum_usd_micros == 690
     if mismatch == "cost":
         low = replace(task, grant=replace(task.grant, maximum=Amount(1)))
@@ -354,6 +355,7 @@ def test_probe_cannot_use_a_mismatched_grant(
     else:
         changed = replace(
             schedule,
+            image="0" * 64,
             container=replace(
                 schedule.container,
                 reference=schedule.container.reference.split("@")[0]

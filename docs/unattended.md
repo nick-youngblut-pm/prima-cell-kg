@@ -20,6 +20,7 @@ generation. Omitting it disables requests.
 
 1. Compute `Schedule.scope_id` from the configuration. The second version
    of this identifier covers the full image and both conversion digests.
+   Model-only sessions can omit the conversion.
    Require fresh approval for an older schedule. Derive the policy
    version using that scope ID if needed. The independent approver records
    **both** in the [protected ledger](authority.md), with an expiry and

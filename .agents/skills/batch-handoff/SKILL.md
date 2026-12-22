@@ -65,8 +65,10 @@ capability. Stop at a proposal for any live action.
   restricted log reference and staged result. Require verified origin and
   completeness before extracting the exact probe return bytes from a clean
   exit on each backend. Preserve full stdout including package and version
-  separately. Supply the verified Slurm job, SquashFS digest, checkpoint and
-  return bytes as `SlurmResult`. Require both results to equal `sum=55`.
+  separately. Supply the verified Slurm job, its independently saved
+  `ContainerImage`, checkpoint and return bytes as `SlurmResult`. Require
+  the full image and conversion record to match even when two conversions
+  yield identical SquashFS bytes. Require both results to equal `sum=55`.
 - Reconnect to active work, reuse verified success and record failures.
   Hold on any exception, uncertainty, missing or conflicting evidence.
   Preserve partial output. Never resubmit. Save the verified state and

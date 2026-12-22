@@ -187,7 +187,7 @@ class Observation:
 @dataclass(frozen=True)
 class SlurmResult:
     job_id: str
-    squashfs: str
+    container: ContainerImage
     checkpoint: bytes
     result: bytes
 
@@ -231,7 +231,7 @@ def inspect(
     if slurm is not None:
         _require(
             slurm.job_id == probe.slurm_job_id
-            and slurm.squashfs == probe.squashfs
+            and slurm.container == probe.container
             and slurm.checkpoint == _CHECKPOINT
             and slurm.result == _RESULT,
             "conflicting Slurm evidence",

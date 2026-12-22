@@ -145,7 +145,7 @@ class Schedule:
     objective: str
     inputs: tuple[str, ...]
     revision: str
-    container: ContainerImage
+    image: str
     session: UUID
     acceptance_seconds: int  # Maximum delay between reservation and acceptance.
     main_cap: int
@@ -153,6 +153,7 @@ class Schedule:
     tasks: tuple[Task, ...]
     controls: Controls
     publication: Publication | None = None
+    container: ContainerImage | None = None
 
     @property
     def scope_id(self) -> str:
@@ -176,7 +177,7 @@ class Schedule:
             self.objective,
             self.inputs,
             self.revision,
-            self.container.oci_manifest.removeprefix("sha256:"),
+            self.image,
             self.container,
         )
 
@@ -202,20 +203,27 @@ class Schedule:
             "invalid session attempt",
         )
         _require(_positive(self.acceptance_seconds), "invalid dispatch window")
-        _require(
-            isinstance(self.container, ContainerImage)
-            and self.container.matches_target(
-                self.controls.target.project, self.controls.target.region
+        if self.container is not None or any(
+            t.grant.work.route != "model" for t in self.tasks
+        ):
+            _require(
+                isinstance(self.container, ContainerImage)
+                and self.container.oci_manifest == "sha256:" + self.image
+                and self.container.matches_target(
+                    self.controls.target.project, self.controls.target.region
+                )
+                and self.container.reference.startswith(f"{self.controls.registry}/"),
+                "invalid image target",
             )
-            and self.container.reference.startswith(f"{self.controls.registry}/"),
-            "invalid image target",
-        )
         names = {t.grant.work.name for t in self.tasks}
         digests = {t.grant.work.request_digest for t in self.tasks}
         _require(len(names) == len(digests) == len(self.tasks), "duplicate work")
         _require(
             bool(self.inputs)
-            and all(re.fullmatch("[0-9a-f]{64}", d) for d in (*self.inputs, *digests)),
+            and all(
+                re.fullmatch("[0-9a-f]{64}", d)
+                for d in (*self.inputs, self.image, *digests)
+            ),
             "invalid digest",
         )
         labels = [
