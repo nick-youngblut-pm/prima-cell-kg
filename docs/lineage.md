@@ -27,10 +27,10 @@ lock through the end of the transaction.
 2. Pin each original and result in `source_release`, including all direct
    inputs exactly once. Set `lineage_complete` to true only after verifying
    the complete list. Stage unresolved manifests separately. Ledger rows
-   are immutable and the graph rejects incomplete ones. Insert parents
+   are immutable and `kg.artifact` rejects incomplete ones. Insert parents
    first in both the ledger and the graph. Use the ledger artifact ID as
-   `kg.artifact.stable_id`. Each
-   primary artifact references a dataset version and declares its experiment
+   `kg.artifact.stable_id`. Each primary artifact references a dataset
+   version and declares its experiment
    count. Insert those `kg.artifact_experiment` links in the same transaction.
    Keep the dataset manifest digest separate from each file digest.
    For an original reference file, set `origin_kind` to `reference` and
@@ -39,10 +39,12 @@ lock through the end of the transaction.
    version, code revision, configuration and container digests and applicable
    seed. Outputs from the same workflow can share a workflow run ID. Set
    `origin_kind` to `derived` and `run_id` to that analysis run. Declare zero
-   direct experiments. PostgreSQL
-   derives its edges from the immutable ledger. Each parent must have a
+   direct experiments. PostgreSQL derives its edges from the immutable
+   ledger. Each parent must have a
    smaller local ID than its child. This invariant also holds during concurrent
-   inserts. Preserve this order on restore.
+   inserts. Preserve this order on restore. For a mirror, record the
+   actual retrieval or verification run. Keep an external reanalysis in
+   staging if its execution metadata is missing. Never invent digests.
 4. In `kg.assertion_artifact`, pair the report locator with `reporting_id`,
    the exact ledger release containing the report. Link the assertion to
    the origin or result through `artifact_id`. Assess rights separately
@@ -57,16 +59,25 @@ lock through the end of the transaction.
 Set a statement timeout on the connection. Call
 `trace_artifacts(connection, "mixed")` to return the exact version and SHA-256
 of every input and the output itself. Shared ancestors occur once. Pass
-`descendants=True` to follow dependencies from an excluded input to every
-affected result. Both directions default to a maximum of 1,000 artifacts
+`descendants=True` to find affected outputs registered in `kg.artifact`.
+Both directions default to a maximum of 1,000 artifacts
 including the seed. Unknown inputs, filtered visibility or an oversized
 closure fail the query. Treat any error as a hold. For a widely reused
 input, trusted auditors may retry with a larger `descendant_limit` within
 the approved resources and query timeout. Upstream rights limits still apply.
 
+Reporting releases may exist only in the ledger and may have incomplete
+lineage. Audit them and any other ledger-only children separately. Follow
+`public.source_release.upstream_ids` in reverse at each step and resolve
+`kg.assertion_artifact.reporting_id`. Hold incomplete reports and their
+dependents. A graph trace alone cannot clear an exclusion.
+
 Record exclusions in `kg.artifact_exclusion` against the policy digest.
-Recompute the affected closure for each candidate. For a corrected or
-recomputed result, insert a new artifact and append an
-`artifact_supersession` link from the old ID to the newer one. Neither
-event changes the old trace. Snapshot builders must still resolve aliases,
-overlaps and exclusions, freeze membership and recompute consensus.
+For new bytes or a new release version, insert a new artifact and append
+an `artifact_supersession` link from the old ID to the newer one. For
+incorrect experiments or inputs on unchanged bytes at the same version,
+[record a suspended decision](rights.md#record-the-evidence), record the
+exclusion and hold all descendants pending a reviewed migration.
+Snapshot builders must resolve aliases, overlaps and exclusions, recompute
+the affected closure for each candidate, freeze membership and recompute
+consensus.

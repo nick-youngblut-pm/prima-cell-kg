@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from time import sleep
 from typing import LiteralString
 from uuid import uuid4
 
@@ -55,7 +56,7 @@ def graph(db: Database) -> Database:
     return populate(db)
 
 
-def populate(db: Database) -> Database:
+def populate(db: Database, *, omit_publication_for: str | None = None) -> Database:
     install_lineage(db)
     for name, row in DATA["sources"].items():
         release(db, name, version=row["release"])
@@ -88,12 +89,13 @@ def populate(db: Database) -> Database:
                WHERE e.stable_id = %s AND s.stable_id = %s""",
             (name, row["sample"]),
         )
-        db.execute(
-            """INSERT INTO kg.experiment_publication
-               SELECT e.id,p.id FROM kg.experiment e, kg.publication p
-               WHERE e.stable_id = %s AND p.stable_id = %s""",
-            (name, row["paper"]),
-        )
+        if name != omit_publication_for:
+            db.execute(
+                """INSERT INTO kg.experiment_publication
+                   SELECT e.id,p.id FROM kg.experiment e, kg.publication p
+                   WHERE e.stable_id = %s AND p.stable_id = %s""",
+                (name, row["paper"]),
+            )
         db.execute(
             """INSERT INTO kg.dataset_version(stable_id,accession,version,manifest_sha256)
                VALUES (%s,%s,'v1',repeat('d',64))""",
@@ -263,7 +265,21 @@ def test_no_mutating_or_incomplete_lineage(graph: Database) -> None:
     rejects(graph, "DELETE FROM kg.derivation")
     rejects(graph, "UPDATE kg.artifact SET run_id = NULL")
     rejects(graph, "TRUNCATE kg.derivation")
-    rejects(graph, "INSERT INTO kg.experiment_sample VALUES (1,2,1)")
+    with pytest.raises(psycopg.errors.ForeignKeyViolation), graph.transaction():
+        graph.execute("""
+            SET CONSTRAINTS ALL DEFERRED;
+            INSERT INTO kg.experiment(stable_id,study_id,assay,sample_count)
+            VALUES ('wrong-study',1,'test',1);
+            INSERT INTO kg.experiment_sample
+            SELECT id,2,study_id FROM kg.experiment WHERE stable_id='wrong-study'
+        """)
+    # Experiments b and c both belong to study two. Only the seal rejects this.
+    with pytest.raises(psycopg.errors.CheckViolation), graph.transaction():
+        graph.execute("""
+            INSERT INTO kg.experiment_sample
+            SELECT e.id,s.id,e.study_id FROM kg.experiment e,kg.sample s
+            WHERE e.stable_id='b' AND s.stable_id='s3'
+        """)
     rejects(graph, "DELETE FROM kg.experiment_publication")
     rejects(graph, "INSERT INTO kg.artifact_experiment VALUES (1,2)")
     rejects(
@@ -310,7 +326,7 @@ def test_history(graph: Database) -> None:
 
 
 @pytest.fixture
-def committed() -> Iterator[Database]:
+def isolated() -> Iterator[Database]:
     # Only the disposable cluster setup role needs database creation rights.
     dsn = os.environ["TEST_DATABASE_URL"]
     name = "lineage_" + uuid4().hex
@@ -318,15 +334,18 @@ def committed() -> Iterator[Database]:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         try:
             with psycopg.connect(dsn, dbname=name) as setup:
-                install_lineage(setup)
-                assert (
-                    setup.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
-                )
-                populate(setup)
-                setup.commit()
                 yield setup
         finally:
             admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+
+
+@pytest.fixture
+def committed(isolated: Database) -> Database:
+    install_lineage(isolated)
+    assert isolated.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+    populate(isolated)
+    isolated.commit()
+    return isolated
 
 
 def test_concurrent_cycle(committed: Database) -> None:
@@ -432,23 +451,30 @@ def test_reference_input_and_declared_order(graph: Database) -> None:
     assert failure.value.diag.constraint_name == "input_precedes_output"
 
 
-def test_late_publication(committed: Database) -> None:
-    committed.execute("""
-        INSERT INTO kg.publication(stable_id,identifier) VALUES ('late','late');
+def test_late_publication(isolated: Database) -> None:
+    populate(isolated, omit_publication_for="a")
+    isolated.commit()
+    assert isolated.execute("""
+        SELECT s.publication_status FROM kg.experiment_publication_status s
+        JOIN kg.experiment e ON s.experiment_id=e.id WHERE e.stable_id='a'
+    """).fetchone() == ("unknown",)
+    isolated.execute("""
         INSERT INTO kg.experiment_publication(experiment_id,publication_id)
         SELECT e.id,p.id FROM kg.experiment e,kg.publication p
-        WHERE e.stable_id='a' AND p.stable_id='late'
+        WHERE e.stable_id='a' AND p.stable_id='p1'
     """)
-    committed.commit()
-    assert committed.execute("""
-        SELECT a.stable_id, s.publication_status FROM kg.experiment_publication ep
+    isolated.commit()
+    assert isolated.execute("""
+        SELECT a.stable_id, e.initial_publication_status, s.publication_status
+        FROM kg.experiment_publication ep
         JOIN kg.experiment_publication_status s USING (experiment_id)
+        JOIN kg.experiment e ON e.id=ep.experiment_id
         JOIN kg.publication p ON ep.publication_id=p.id
-        JOIN kg.artifact_experiment o USING (experiment_id)
-        JOIN kg.artifact a ON o.artifact_id=a.id WHERE p.stable_id='late'
-    """).fetchall() == [("a", "linked")]
+        JOIN kg.artifact_experiment o ON o.experiment_id=ep.experiment_id
+        JOIN kg.artifact a ON o.artifact_id=a.id WHERE p.stable_id='p1'
+    """).fetchall() == [("a", "unknown", "linked")]
     assert [
-        p.artifact_id for p in trace_artifacts(committed, "a", descendants=True)
+        p.artifact_id for p in trace_artifacts(isolated, "a", descendants=True)
     ] == ["a", "mirror"]
 
 
@@ -498,3 +524,27 @@ def test_context_writer_blocks_migration(committed: Database) -> None:
             with pytest.raises(psycopg.errors.LockNotAvailable):
                 upgrade(other, "working", "w005_lineage")
     assert verify_revision(committed, "working", "w005_lineage") == "w005_lineage"
+
+
+def test_context_install_waits_for_lineage_upgrade(isolated: Database) -> None:
+    upgrade(isolated, "working", "w003_identity")
+    with (
+        psycopg.connect(
+            os.environ["TEST_DATABASE_URL"], dbname=isolated.info.dbname
+        ) as other,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        pid = other.info.backend_pid
+        with isolated.transaction():
+            install_lineage(isolated)
+            future = pool.submit(install_context, other)
+            for _ in range(500):
+                if isolated.execute(
+                    "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))", (pid,)
+                ).fetchone() == (True,):
+                    break
+                sleep(0.01)
+            else:
+                pytest.fail("Context installer did not wait for the migration")
+        future.result(timeout=10)
+        assert verify_revision(other, "working", "w005_lineage") == "w005_lineage"

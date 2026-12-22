@@ -15,6 +15,12 @@ type Missing = Literal["unknown", "unreported", "inapplicable", "withheld"]
 def install_context(connection: Database) -> None:
     """Upgrade the working schema to context support before loading assertions."""
     with connection.transaction():
+        if connection.execute("SHOW transaction_isolation").fetchone() != (
+            "read committed",
+        ):
+            raise RuntimeError("Migrations require READ COMMITTED")
+        # Decide whether to upgrade only after any competing migration commits.
+        connection.execute("SELECT pg_catalog.pg_advisory_xact_lock(735856, 1)")
         try:
             revision = verify_ledger(connection)
         except RuntimeError:
