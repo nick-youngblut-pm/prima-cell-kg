@@ -7,14 +7,28 @@ from typing import Literal
 
 import psycopg
 
-from prima_cell_kg.schema import Database, upgrade, verify_revision
+from prima_cell_kg.schema import Database, upgrade, verify_ledger
 
 type Missing = Literal["unknown", "unreported", "inapplicable", "withheld"]
 
 
 def install_context(connection: Database) -> None:
     """Upgrade the working schema to context support before loading assertions."""
-    upgrade(connection, "working", "w004_context")
+    with connection.transaction():
+        if connection.execute("SHOW transaction_isolation").fetchone() != (
+            "read committed",
+        ):
+            raise RuntimeError("Migrations require READ COMMITTED")
+        # Decide whether to upgrade only after any competing migration commits.
+        connection.execute("SELECT pg_catalog.pg_advisory_xact_lock(735856, 1)")
+        try:
+            revision = verify_ledger(connection)
+        except RuntimeError:
+            # Empty and baseline databases have no verified ledger yet.
+            # upgrade independently rejects unknown or hidden histories.
+            revision = None
+        if revision is None or revision in {"w002_rights", "w003_identity"}:
+            upgrade(connection, "working", "w004_context")
 
 
 @dataclass(frozen=True)
@@ -65,7 +79,14 @@ def store_context(
     if terms.keys() & missing.keys():
         raise ValueError("a dimension cannot be both reported and missing")
     with connection.transaction():
-        verify_revision(connection, "working", "w004_context")
+        # Share the migration lock until this transaction finishes writing.
+        if connection.execute("SHOW transaction_isolation").fetchone() != (
+            "read committed",
+        ):
+            raise RuntimeError("Context writes require READ COMMITTED")
+        connection.execute("SELECT pg_catalog.pg_advisory_xact_lock_shared(735856, 1)")
+        if verify_ledger(connection) in {"w002_rights", "w003_identity"}:
+            raise RuntimeError("Unsupported context revision")
         try:
             with connection.transaction():
                 row = connection.execute(
