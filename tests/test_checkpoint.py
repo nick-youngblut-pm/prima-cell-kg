@@ -103,6 +103,8 @@ def test_restricted_conditional_writes_and_takeover(env: Fixture) -> None:
         store.acquire("other", "manual", 10)
     with pytest.raises(Hold, match="duration"):
         store.acquire(RUN.run_id, "manual", 0)
+    with pytest.raises(Hold, match="duration"):
+        store.acquire(RUN.run_id, "manual", 301)
     old = acquire(store)
     notes = replace(NOTES, next_actions=("review",))
     saved = store.save(old, notes)
@@ -141,6 +143,10 @@ def test_reconnect_after_lost_ack_and_reuse_verified_result(
     fresh = acquire(store, "scheduled")
     (attempt,) = fresh.manifest.attempts
     (job,) = env.backend.jobs
+    assert any(
+        b.route == work.route and b.outstanding == 1 and b.charged.units > 0
+        for b in fresh.manifest.last_budget
+    )
     assert attempt.intent == job.intent
     assert attempt.intent.attempt_id in env.ledger.reserved
     assert attempt.job_id == (job.job_id if work == BATCH else None)
@@ -256,7 +262,7 @@ def test_main_and_delegate_share_limit_despite_manifest_hints(env: Fixture) -> N
         restarted.dispatch(fresh, DELEGATE)
     env.backend.jobs[0] = replace(env.backend.jobs[0], state="failed")
     env.ledger.settled[env.backend.jobs[0].intent.attempt_id] = Amount(70)
-    final = restarted.dispatch(fresh, DELEGATE)
+    final = restarted.dispatch(restarted.read(fresh.lease), DELEGATE)
     assert Balance("model", Amount(100), Amount(100), 1) in final.manifest.last_budget
 
 
@@ -274,8 +280,11 @@ def test_hold_on_authority_and_accounting_gaps(env: Fixture) -> None:
     current = acquire(store)
     with pytest.raises(Hold, match="outside"):
         store.dispatch(current, replace(SLURM, request_digest="1" * 64))
+    current = store.read(current.lease)
     with pytest.raises(Hold, match="outside"):
         store.dispatch(current, replace(BATCH, batch=BatchTarget("other", "region")))
+    current = store.read(current.lease)
+    assert current.manifest.preparing is None
     env.ledger.evidence_current = False
     with pytest.raises(Hold, match="unavailable"):
         store.dispatch(current, SLURM)
@@ -343,3 +352,113 @@ def test_replayed_reservation_does_not_submit(env: Fixture) -> None:
     with pytest.raises(Hold, match="replay"):
         store.dispatch(acquire(store), MAIN)
     assert not env.backend.jobs
+
+
+@pytest.mark.parametrize("interrupt", ["expire", "lost", "before"])
+def test_interrupted_reservation_survives_takeover(
+    env: Fixture, interrupt: str
+) -> None:
+    class Interrupted(MemoryAccounting):
+        interrupted = False
+
+        def reserve(self, manifest: Manifest, intent: Intent, now: int) -> bool:
+            if self.interrupted:
+                return super().reserve(manifest, intent, now)
+            self.interrupted = True
+            if interrupt == "before":
+                raise TimeoutError
+            fresh = super().reserve(manifest, intent, now)
+            if interrupt == "lost":
+                raise TimeoutError
+            env.now = 10
+            return fresh
+
+    env.ledger = Interrupted(RUN, 100, CAPS, GRANTS)
+    store = env.store()
+    with pytest.raises(Hold if interrupt == "expire" else TimeoutError):
+        store.dispatch(acquire(store), SLURM)
+    env.now = 10
+    current = acquire(store, "scheduled")
+    intent = current.manifest.preparing
+    assert intent is not None
+    if interrupt == "before":
+        assert not env.ledger.reserved
+    else:
+        key = intent.attempt_id
+        assert env.ledger.reserved[key] == (intent, Amount(300, 30))
+        with pytest.raises(Hold, match="missing"):
+            store.dispatch(current, SLURM)
+        assert not env.backend.jobs
+        current = store.read(current.lease)
+        assert current.manifest.attempts[0].intent == intent
+        env.ledger.cancelled.add(key)
+        with pytest.raises(Hold, match="unverified"):
+            store.recover(current)
+        env.ledger.settled[key] = Amount(0)
+    reconciled = store.recover(current)
+    assert reconciled.manifest.preparing is None
+    assert (
+        Balance("slurm", CAPS["slurm"], Amount(0), 0) in reconciled.manifest.last_budget
+    )
+    store.dispatch(reconciled, SLURM)
+    assert len(env.backend.jobs) == 1
+    assert env.backend.jobs[0].intent != intent
+
+
+def test_discovered_job_id_must_also_be_unique(env: Fixture) -> None:
+    store = env.store()
+    env.backend.lose_ack = True
+    with pytest.raises(Hold, match="lost"):
+        store.dispatch(acquire(store), SLURM)
+    (job,) = env.backend.jobs
+    env.backend.jobs = [
+        replace(job, state="failed"),
+        replace(job, intent=Intent(SLURM, uuid4()), state="running"),
+    ]
+    env.now = 10
+    current = acquire(store, "scheduled")
+    with pytest.raises(Hold, match="ambiguous"):
+        store.recover(current)
+    with pytest.raises(Hold, match="ambiguous"):
+        store.dispatch(current, SLURM)
+    assert len(env.ledger.reserved) == 1
+
+
+def test_mismatched_settlement_key_cannot_free_budget(env: Fixture) -> None:
+    store = env.store()
+    current = store.dispatch(acquire(store), MAIN)
+    key = uuid4()
+    env.ledger.reserved[key] = env.ledger.reserved.popitem()[1]
+    env.ledger.settled[key] = Amount(0)
+    with pytest.raises(Hold, match="history"):
+        store.dispatch(current, DELEGATE)
+    assert len(env.backend.jobs) == 1
+
+
+@pytest.mark.parametrize("hold", ["duplicate", "expiry", "ambiguous"])
+def test_verified_results_survive_a_hold(env: Fixture, hold: str) -> None:
+    store = env.store()
+    current = store.dispatch(acquire(store), SLURM)
+    job = env.backend.jobs[0]
+    if hold == "ambiguous":
+        current = store.dispatch(current, BATCH)
+        env.backend.jobs.pop()
+    elif hold == "expiry":
+        env.ledger.expires_at = 0
+    digest = sha256(b"done").hexdigest()
+    env.backend.jobs[0] = replace(
+        job, state="succeeded", staged=b"done", expected_digest=digest
+    )
+    if hold == "duplicate":
+        with pytest.raises(Hold, match="duplicate"):
+            store.dispatch(current, SLURM)
+    else:
+        with pytest.raises(Hold, match="unavailable|missing"):
+            store.recover(current)
+    env.now = 10
+    takeover = acquire(store)
+    assert takeover.manifest.attempts[0].output_digest == digest
+    env.backend.jobs[0] = replace(job, state="failed")
+    with pytest.raises(Hold, match="terminal"):
+        store.dispatch(takeover, SLURM)
+    assert len(env.backend.jobs) == 1

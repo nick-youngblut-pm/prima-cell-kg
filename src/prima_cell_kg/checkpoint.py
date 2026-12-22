@@ -15,7 +15,8 @@ from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
 Route = Literal["slurm", "batch", "model"]
-State = Literal["pending", "running", "succeeded", "failed", "unknown"]
+State = Literal["pending", "running", "succeeded", "failed", "unknown", "cancelled"]
+Reservation = Literal["absent", "reserved", "cancelled"]
 
 
 class Hold(Exception):
@@ -127,10 +128,15 @@ def reconcile(attempt: Attempt, backend: Inspector) -> Attempt:
         and attempt.intent.intended_id in (None, job.job_id),
         "job identity mismatch",
     )
+    if attempt.job_id is None:
+        _require(
+            backend.lookup(attempt.intent, job.job_id) == matches,
+            "ambiguous discovered ID",
+        )
     _require(
         job.state in ("pending", "running", "succeeded", "failed"), "unknown outcome"
     )
-    if attempt.state in ("succeeded", "failed"):
+    if attempt.state in ("succeeded", "failed", "cancelled"):
         _require(job.state == attempt.state, "terminal state changed")
     if job.state == "succeeded":
         if job.staged is None:
@@ -182,6 +188,7 @@ class Manifest:
     notes: Notes
     attempts: tuple[Attempt, ...] = ()
     last_budget: tuple[Balance, ...] = ()
+    preparing: Intent | None = None
 
 
 @dataclass(frozen=True)
@@ -203,13 +210,18 @@ class RestrictedStore(Protocol):
     """Broker contract for a restricted Cloud Storage object per run.
 
     Bind holder to authenticated identity and enforce run ACLs on every operation.
-    Create only if absent. Persist the lease, generation-fenced manifest and
-    submission intents across sessions, using server time and conditional writes.
+    Enforce a server-side maximum lease duration. Create only if absent.
+    Persist the lease, manifest and submission intents across sessions, using
+    server time and conditional writes against the object generation.
     Serialize acceptance with takeover and reject stale leases at acceptance.
     A client-side check followed by a network call cannot provide that fence.
     """
 
     def acquire(self, run_id: str, holder: str, ttl: int) -> Checkpoint: ...
+    def read(self, lease: Lease) -> Checkpoint:
+        """Refresh after a hold. Verified observations may advance the generation."""
+        ...
+
     def save(self, current: Checkpoint, notes: Notes) -> Checkpoint: ...
     def recover(self, current: Checkpoint) -> Checkpoint: ...
     def dispatch(self, current: Checkpoint, work: Work) -> Checkpoint:
@@ -232,6 +244,15 @@ class Accounting(Protocol):
     Hold ambiguous evidence. Delayed reporting requires a still-enforced bound.
     Only independent final receipts or verified cancellations replace a bound.
     """
+
+    def reservation(self, run: Run, intent: Intent) -> Reservation:
+        """Resolve interrupted preparation under the scope lock.
+
+        Absent requires definitive proof the reservation never committed.
+        Cancelled means verified non-execution and a final zero charge.
+        Raise Hold on uncertainty, including an in-flight reservation.
+        """
+        ...
 
     def check(self, manifest: Manifest, now: int) -> Exposure:
         """Match full attempt history and return settled plus outstanding usage."""
@@ -275,6 +296,7 @@ class MemoryAccounting:
         self.grants = {g.work.name: g for g in grants}
         self.reserved: dict[UUID, tuple[Intent, Amount]] = {}
         self.settled: dict[UUID, Amount] = {}
+        self.cancelled: set[UUID] = set()
         self.evidence_current = True
         _require(len(self.grants) == len(grants), "ambiguous grants")
         _require(
@@ -318,6 +340,21 @@ class MemoryAccounting:
                     "missing target",
                 )
 
+    def reservation(self, run: Run, intent: Intent) -> Reservation:
+        _require(run == self.run and self.evidence_current, "uncertain reservation")
+        key = intent.attempt_id
+        if key not in self.reserved:
+            _require(
+                key not in self.settled and key not in self.cancelled,
+                "missing reservation",
+            )
+            return "absent"
+        _require(self.reserved[key][0] == intent, "conflicting reservation")
+        if key in self.cancelled:
+            _require(self.settled.get(key) == Amount(0), "unverified cancellation")
+            return "cancelled"
+        return "reserved"
+
     def check(self, manifest: Manifest, now: int) -> Exposure:
         _require(
             manifest.run == self.run
@@ -330,11 +367,27 @@ class MemoryAccounting:
         _require(
             tuple(a.intent for a in manifest.attempts)
             == tuple(i for i, _ in self.reserved.values())
-            and self.settled.keys() <= self.reserved.keys(),
+            and all(
+                key == intent.attempt_id for key, (intent, _) in self.reserved.items()
+            )
+            and self.cancelled <= self.settled.keys() <= self.reserved.keys(),
             "accounting history mismatch",
         )
+        for intent, bound in self.reserved.values():
+            grant = self.grants.get(intent.work.name)
+            _require(
+                grant is not None
+                and grant.work == intent.work
+                and grant.maximum == bound,
+                "reservation bound mismatch",
+            )
         for attempt in manifest.attempts:
-            if attempt.intent.attempt_id in self.settled:
+            status = self.reservation(manifest.run, attempt.intent)
+            _require(
+                (status == "cancelled") == (attempt.state == "cancelled"),
+                "cancellation mismatch",
+            )
+            if status != "cancelled" and attempt.intent.attempt_id in self.settled:
                 _require(
                     attempt.state in ("succeeded", "failed"), "premature settlement"
                 )
@@ -360,7 +413,8 @@ class MemoryAccounting:
             raise Hold("outside approved scope")
         prior = [a for a in manifest.attempts if a.intent.work == intent.work]
         _require(
-            len(prior) < grant.max_attempts and all(a.state == "failed" for a in prior),
+            len(prior) < grant.max_attempts
+            and all(a.state in ("failed", "cancelled") for a in prior),
             "duplicate work or attempt limit",
         )
         _require(intent.attempt_id not in self.reserved, "duplicate attempt")
@@ -405,7 +459,9 @@ class MemoryStore:
         clock: Callable[[], int],
         accounting: Accounting,
         backend: MemoryBackend,
+        max_ttl: int = 300,
     ) -> None:
+        self._max_ttl = max_ttl
         self._lock = Lock()
         self._manifest = manifest
         self._writers = writers
@@ -422,11 +478,19 @@ class MemoryStore:
                 "access denied",
             )
             now = self._clock()
-            _require(type(ttl) is int and ttl > 0, "invalid lease duration")
+            _require(
+                type(ttl) is int and 0 < ttl <= self._max_ttl, "invalid lease duration"
+            )
             _require(self._lease is None or now >= self._lease.expires_at, "busy")
             self._lease = Lease(run_id, holder, uuid4(), now + ttl)
             self._generation += 1
             return Checkpoint(self._lease, self._generation, self._manifest)
+
+    def read(self, lease: Lease) -> Checkpoint:
+        with self._lock:
+            current = Checkpoint(lease, self._generation, self._manifest)
+            self._guard(current)
+            return current
 
     def _guard(self, current: Checkpoint) -> int:
         now = self._clock()
@@ -450,7 +514,7 @@ class MemoryStore:
         with self._lock:
             return self._write(current, replace(self._manifest, notes=notes))
 
-    def _budget(self, current: Checkpoint, manifest: Manifest) -> tuple[Balance, ...]:
+    def _budget(self, current: Checkpoint, manifest: Manifest) -> Exposure:
         snapshot = self._accounting.check(manifest, self._guard(current))
         routes = {b.route for b in snapshot.balances}
         _require(
@@ -461,39 +525,113 @@ class MemoryStore:
             "incomplete or conflicting balances",
         )
         _require(self._guard(current) < snapshot.valid_until, "expired authority")
-        return snapshot.balances
+        return snapshot
 
-    def _inspect(self, current: Checkpoint) -> Manifest:
+    def _resolve_preparation(self, current: Checkpoint) -> Checkpoint:
+        manifest = current.manifest
+        intent = manifest.preparing
+        if intent is None:
+            return current
+        status = self._accounting.reservation(manifest.run, intent)
+        attempts = manifest.attempts
+        if status == "absent":
+            _require(
+                not self._backend.lookup(intent, intent.intended_id), "unreserved job"
+            )
+        else:
+            attempts = (*attempts, Attempt(intent, intent.intended_id))
+        return self._write(
+            current, replace(manifest, attempts=attempts, preparing=None)
+        )
+
+    def _observe(self, run: Run, attempt: Attempt) -> Attempt:
+        if attempt.state in ("unknown", "cancelled") and not self._backend.lookup(
+            attempt.intent, attempt.job_id
+        ):
+            status = self._accounting.reservation(run, attempt.intent)
+            _require(
+                status == "cancelled" and attempt.output_digest is None,
+                "missing submission",
+            )
+            return replace(attempt, state="cancelled")
+        return reconcile(attempt, self._backend)
+
+    def _inspect(self, current: Checkpoint) -> Checkpoint:
         self._guard(current)
-        attempts = tuple(reconcile(a, self._backend) for a in self._manifest.attempts)
-        observed = replace(self._manifest, attempts=attempts)
-        budget = self._budget(current, observed)
-        return replace(observed, last_budget=budget)
+        # Keep verified observations even if another job or accounting is held.
+        observed = []
+        problems = []
+        try:
+            current = self._resolve_preparation(current)
+        except Hold as exc:
+            problems.append(exc)
+        for attempt in current.manifest.attempts:
+            try:
+                observed.append(self._observe(current.manifest.run, attempt))
+            except Hold as exc:
+                observed.append(attempt)
+                problems.append(exc)
+        if tuple(observed) != current.manifest.attempts:
+            current = self._write(
+                current, replace(current.manifest, attempts=tuple(observed))
+            )
+        if problems:
+            raise problems[0]
+        budget = self._budget(current, current.manifest).balances
+        if budget != current.manifest.last_budget:
+            current = self._write(
+                current, replace(current.manifest, last_budget=budget)
+            )
+        return current
 
     def recover(self, current: Checkpoint) -> Checkpoint:
         with self._lock:
-            return self._write(current, self._inspect(current))
+            return self._inspect(current)
 
     def dispatch(self, current: Checkpoint, work: Work) -> Checkpoint:
         with self._lock:
-            manifest = self._inspect(current)
+            current = self._inspect(current)
+            manifest = current.manifest
             intent = Intent(work, uuid4())
-            fresh = self._accounting.reserve(manifest, intent, self._guard(current))
-            _require(fresh is True, "reservation replay")
+            _require(
+                all(
+                    a.intent.attempt_id != intent.attempt_id for a in manifest.attempts
+                ),
+                "duplicate attempt",
+            )
+            current = self._write(current, replace(manifest, preparing=intent))
+            try:
+                fresh = self._accounting.reserve(manifest, intent, self._guard(current))
+                _require(fresh is True, "reservation replay")
+            except Hold:
+                self._resolve_preparation(current)
+                raise
             pending = Attempt(intent, intent.intended_id)
             planned = replace(manifest, attempts=(*manifest.attempts, pending))
             current = self._write(current, planned)
             job = Observation(intent, pending.job_id or str(uuid4()), "pending")
-            # Linearize both lease and approval checks at the same simulated
-            # acceptance instant, with takeover excluded by the service lock.
+            _require(
+                self._accounting.reservation(manifest.run, intent) == "reserved",
+                "missing reservation",
+            )
             budget = self._budget(current, planned)
+            _require(
+                any(
+                    b.route == work.route and b.outstanding > 0 and b.charged.units > 0
+                    for b in budget.balances
+                ),
+                "missing charge",
+            )
+            current = self._write(
+                current, replace(planned, last_budget=budget.balances)
+            )
+            # The broker serializes this acceptance instant with takeover.
+            _require(self._guard(current) < budget.valid_until, "expired authority")
             self._backend.jobs.append(job)
             if self._backend.lose_ack:
                 raise Hold("lost acknowledgement")
             bound = replace(pending, job_id=job.job_id, state=job.state)
             return self._write(
                 current,
-                replace(
-                    planned, attempts=(*manifest.attempts, bound), last_budget=budget
-                ),
+                replace(current.manifest, attempts=(*manifest.attempts, bound)),
             )
