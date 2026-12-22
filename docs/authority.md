@@ -13,7 +13,10 @@ only synthetic records in a disposable PostgreSQL 16 cluster.
    no shared service login, no owner rights for applications and no access
    from research projections. Never use trust authentication outside CI.
 2. As owner, call the installer below exactly once. It uses the packaged
-   migration in a transaction. An existing schema is an error. Verify the
+   migration in a transaction. An existing schema is an error. Use a fresh
+   owner connection with autocommit enabled or explicitly commit any outer
+   transaction after installation. Commit enrollment changes separately.
+   From a new connection, verify that the
    owner-only `SELECT version, script_digest FROM authority.migration`
    returns exactly one row with version 1 and the SHA-256 of the reviewed
    SQL file bytes. Stop on any mismatch before enrolling anyone.
@@ -30,7 +33,8 @@ only synthetic records in a disposable PostgreSQL 16 cluster.
    Use a new login for a model change. Keep historical principals, disable
    them with `enabled = false` and revoke access when retired. Do not reuse
    names or update identity fields. Only enroll designated approvers,
-   independent accountants and independent reviewers. Producers get no
+   independent accountants, independent reviewers and the producers whose
+   work they review. Enrolling a producer for attribution grants no
    privileges. Retired producer identities remain available for attribution.
    Enrollment binds the authenticated login by name and role OID.
 4. Repeat the role denials and accounting checks in
@@ -54,7 +58,7 @@ seconds, and the following integer limits. Round rates and durations up.
 
 | Route | Ceiling and per-attempt bound | Required independent source |
 | --- | --- | --- |
-| slurm | Total CPU-seconds and GPU-seconds, each from allocated count times enforced wall time. One hour is 3,600 seconds. | Scheduler accounting |
+| slurm | Total CPU-seconds and GPU-seconds, each from allocated count times enforced wall time including grace and overrun. Verify that requeue is disabled. One hour is 3,600 seconds. | Scheduler accounting |
 | batch | USD millionths for all capped resources, billable duration, fixed charges and all tries | Reconciled backend and billing records |
 | model | Enforced total tokens across the main session and delegates, including all billable token classes | Provider or independent administrator meter |
 
@@ -92,7 +96,10 @@ if a bound becomes uncertain. An administrator can set `scope.held = true`.
 Commit the result even on `conflict` or `overrun`. These outcomes hold
 affected scopes for independent investigation. An overrun records actual
 usage. A conflicting receipt preserves the first settlement. Retain the
-conflicting evidence separately. `settled` replaces a bound with actual usage
+conflicting evidence separately. A disputed source and receipt ID remains
+blocked, even when reported before its first valid use. A later claim
+holds its scope without releasing the original reservation.
+`settled` replaces a bound with actual usage
 once and `replay` changes no usage. Inspect `authority.exposure` for charges
 and outstanding counts. Expiry and crashes never release funds.
 

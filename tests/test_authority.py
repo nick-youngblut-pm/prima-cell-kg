@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from hashlib import sha256
 from importlib.resources import files
 from threading import Barrier
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import psycopg
@@ -48,7 +49,15 @@ def logins() -> Iterator[dict[str, Connection]]:
     database = "fixture_" + uuid4().hex
     roles = {
         duty: database + "_" + duty
-        for duty in ("owner", "approver", "accountant", "reviewer", "producer", "peer")
+        for duty in (
+            "owner",
+            "approver",
+            "accountant",
+            "reviewer",
+            "producer",
+            "peer",
+            "alternate",
+        )
     }
     with psycopg.connect(os.environ["TEST_DATABASE_URL"], autocommit=True) as admin:
         created = []
@@ -72,12 +81,21 @@ def logins() -> Iterator[dict[str, Connection]]:
                 }
                 owner = sessions["owner"]
                 install_authority(owner)
-                for duty in ("approver", "accountant", "reviewer", "producer", "peer"):
+                for duty in (
+                    "approver",
+                    "accountant",
+                    "reviewer",
+                    "producer",
+                    "peer",
+                    "alternate",
+                ):
                     owner.execute(
                         "SELECT authority.enroll(%s, %s, %s, '1')",
                         (
                             roles[duty],
-                            "reviewer" if duty == "peer" else duty,
+                            {"peer": "reviewer", "alternate": "approver"}.get(
+                                duty, duty
+                            ),
                             "independent" if duty == "reviewer" else "original",
                         ),
                     )
@@ -165,6 +183,10 @@ def test_access(logins: dict[str, Connection], scope: str) -> None:
 
 def test_route_limits(logins: dict[str, Connection], scope: str) -> None:
     approver, accountant = logins["approver"], logins["accountant"]
+    with pytest.raises(errors.RaiseException, match="wrong approver"):
+        logins["alternate"].execute(ALLOW, (scope, "batch", 10, 0))
+    with pytest.raises(errors.RaiseException, match="wrong approver"):
+        logins["alternate"].execute(PROMOTE, (scope, HASH))
     with pytest.raises(errors.NoDataFound):
         accountant.execute(RESERVE, (scope, "v1", uuid4(), "batch", HASH, 1, 0))
     with pytest.raises(errors.CheckViolation):
@@ -334,6 +356,12 @@ def test_overlapping_settlements(logins: dict[str, Connection], scope: str) -> N
     accountant.execute(RESERVE, (scope, "v1", uuid4(), "slurm", HASH, 3, 1))
     now = accountant.execute("SELECT clock_timestamp()").fetchall()[0][0]
     receipt = (attempt, "meter", scope, now, 4, 1, False)
+    with (
+        pytest.raises(errors.RaiseException, match="requires read committed"),
+        accountant.transaction(),
+    ):
+        accountant.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        accountant.execute(SETTLE, receipt)
     with connect(accountant.info.dbname, accountant.info.user) as second:
         with accountant.transaction():
             assert accountant.execute(SETTLE, receipt).fetchall() == [("settled",)]
@@ -376,27 +404,96 @@ def test_historical_attribution_and_adjudication(
         )
 
 
-def test_expiry_during_verdict(logins: dict[str, Connection], scope: str) -> None:
+def wait_for_lock(blocker: Connection, waiter: Connection) -> None:
+    until = monotonic() + 3
+    while monotonic() < until:
+        if blocker.execute(
+            "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))",
+            (waiter.info.backend_pid,),
+        ).fetchall() == [(True,)]:
+            return
+        sleep(0.01)
+    pytest.fail("expected the second transaction to block")
+
+
+@pytest.mark.parametrize("kind", ["verdict", "promotion", "route"])
+def test_expiry_during_write(
+    logins: dict[str, Connection], scope: str, kind: str
+) -> None:
     owner = logins["owner"]
-    reviewer = logins["reviewer"]
-    args = (scope, HASH, logins["producer"].info.user, HASH)
+    writer = logins["reviewer" if kind == "verdict" else "approver"]
     with ThreadPoolExecutor(max_workers=1) as pool:
         with owner.transaction():
-            owner.execute(
-                "SELECT * FROM authority.principal WHERE duty = 'producer' FOR UPDATE"
-            )
-            with connect(owner.info.dbname, owner.info.user) as clock:
-                clock.execute(
-                    "UPDATE authority.scope SET expires_at = clock_timestamp() + interval '300 milliseconds' WHERE scope_id = %s",
-                    (scope,),
+            if kind == "verdict":
+                owner.execute(
+                    "SELECT * FROM authority.principal WHERE duty = 'producer' FOR UPDATE"
                 )
-            future = pool.submit(reviewer.execute, VERDICT, args)
-            owner.execute("SELECT pg_sleep(0.35)")
+            else:
+                owner.execute(
+                    sql.SQL("LOCK TABLE authority.{} IN ACCESS EXCLUSIVE MODE").format(
+                        sql.Identifier(kind)
+                    )
+                )
+            with connect(owner.info.dbname, owner.info.user) as clock:
+                deadline = clock.execute(
+                    "UPDATE authority.scope SET expires_at = clock_timestamp() + interval '1 second' WHERE scope_id = %s RETURNING expires_at",
+                    (scope,),
+                ).fetchall()[0][0]
+            if kind == "verdict":
+                future = pool.submit(
+                    writer.execute,
+                    VERDICT,
+                    (scope, HASH, logins["producer"].info.user, HASH),
+                )
+            elif kind == "promotion":
+                future = pool.submit(writer.execute, PROMOTE, (scope, HASH))
+            else:
+                future = pool.submit(writer.execute, ALLOW, (scope, "model", 100, 0))
+            wait_for_lock(owner, writer)
+            owner.execute("SELECT pg_sleep_until(%s)", (deadline,))
         with pytest.raises(errors.RaiseException, match="inactive"):
             future.result()
-    assert (
-        owner.execute(
-            "SELECT * FROM authority.verdict WHERE scope_id = %s", (scope,)
-        ).fetchall()
-        == []
-    )
+    assert owner.execute(
+        sql.SQL("SELECT count(*) FROM authority.{} WHERE scope_id = %s").format(
+            sql.Identifier(kind)
+        ),
+        (scope,),
+    ).fetchall() == [(1 if kind == "route" else 0,)]
+
+
+@pytest.mark.parametrize("order", ["before", "after", "overlap"])
+def test_disputed_receipt_order(
+    logins: dict[str, Connection], scope: str, order: str
+) -> None:
+    first, approver = logins["accountant"], logins["approver"]
+    other = uuid4().hex
+    approver.execute(APPROVE, (other,))
+    approver.execute(ALLOW, (other, "slurm", 10, 4))
+    a, b = uuid4(), uuid4()
+    for key, attempt in ((scope, a), (other, b)):
+        first.execute(RESERVE, (key, "v1", attempt, "slurm", HASH, 2, 0))
+    now = first.execute("SELECT clock_timestamp()").fetchall()[0][0]
+    changed = (a, "meter", other, now, 1, 0, False)
+    original = (b, "meter", other, now, 1, 0, False)
+    if order != "after":
+        first.execute(SETTLE, (a, "meter", scope, now, 1, 0, False))
+    if order == "before":
+        assert first.execute(SETTLE, changed).fetchall() == [("conflict",)]
+        assert first.execute(SETTLE, original).fetchall() == [("conflict",)]
+        assert first.execute(BALANCE, (other, "slurm")).fetchall() == [(2, 0, 1)]
+    elif order == "after":
+        first.execute(SETTLE, original)
+        assert first.execute(SETTLE, changed).fetchall() == [("conflict",)]
+    else:
+        with (
+            connect(first.info.dbname, first.info.user) as second,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            with first.transaction():
+                first.execute(SETTLE, original)
+                future = pool.submit(second.execute, SETTLE, changed)
+                wait_for_lock(first, second)
+            assert future.result().fetchall() == [("conflict",)]
+    for key in (scope, other):
+        with pytest.raises(errors.RaiseException, match="inactive"):
+            first.execute(RESERVE, (key, "v1", uuid4(), "slurm", HASH, 1, 0))

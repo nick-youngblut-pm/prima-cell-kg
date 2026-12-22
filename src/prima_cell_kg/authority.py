@@ -24,7 +24,7 @@ def _positive(*values: int) -> None:
 
 
 def slurm_bound(*, cpus: int, gpus: int, seconds: int) -> tuple[int, int]:
-    """Use total allocated resources and enforced wall time for one attempt."""
+    """Require disabled requeue and include grace time in the enforced duration."""
     _positive(cpus, seconds)
     if type(gpus) is not int or gpus < 0:
         raise ValueError("expected nonnegative GPU count")

@@ -125,6 +125,7 @@ BEGIN
     END IF;
     INSERT INTO route (scope_id, route, ceiling, gpu_seconds_ceiling, source_id, max_age_seconds)
     VALUES (scope_key, channel, cap, gpu_cap, trusted_source, max_age_seconds);
+    PERFORM check_scope(budget);
 END
 $$;
 
@@ -143,6 +144,7 @@ BEGIN
     END IF;
     INSERT INTO promotion (scope_id, candidate, approver)
     VALUES (scope_key, candidate_digest, session_user);
+    PERFORM check_scope(budget);
 END
 $$;
 
@@ -223,14 +225,15 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION authority.hold_conflict(scope_key text, source_key text, receipt_key text)
-RETURNS void LANGUAGE sql SET search_path = pg_catalog, authority, pg_temp AS $$
-    UPDATE authority.scope SET held = true
-    WHERE scope_id = scope_key OR scope_id IN (
-        SELECT r.scope_id FROM authority.reservation r JOIN authority.receipt c USING (attempt_id)
-        WHERE c.source_id = source_key AND c.receipt_id = receipt_key
-    );
-$$;
+-- Claim the key even when a changed report disputes it before the first
+-- valid use. A unique index arbitrates concurrent claims across scopes.
+CREATE TABLE authority.receipt_claim (
+    source_id text CHECK (btrim(source_id) <> ''),
+    receipt_id text CHECK (btrim(receipt_id) <> ''),
+    first_attempt uuid NOT NULL REFERENCES authority.reservation,
+    disputed boolean NOT NULL,
+    PRIMARY KEY (source_id, receipt_id)
+);
 
 CREATE FUNCTION authority.settle(
     attempt uuid, source_key text, receipt_key text, observed timestamptz,
@@ -241,6 +244,7 @@ DECLARE
     pending reservation;
     limits route;
     prior receipt;
+    claim receipt_claim;
     seen timestamptz;
 BEGIN
     PERFORM actor('accountant');
@@ -251,14 +255,24 @@ BEGIN
     SELECT * INTO STRICT pending FROM reservation WHERE attempt_id = attempt;
     PERFORM lock_scope(pending.scope_id);
     SELECT * INTO prior FROM receipt WHERE attempt_id = attempt;
-    IF FOUND THEN
-        IF (prior.source_id, prior.receipt_id, prior.observed_at, prior.used_units,
-            prior.used_gpu_seconds, prior.cancelled)
-           IS DISTINCT FROM (source_key, receipt_key, observed, units, gpu_seconds, cancellation) THEN
-            PERFORM hold_conflict(pending.scope_id, source_key, receipt_key);
-            RETURN 'conflict';
-        END IF;
+    IF FOUND AND (prior.source_id, prior.receipt_id, prior.observed_at, prior.used_units,
+                  prior.used_gpu_seconds, prior.cancelled)
+       IS NOT DISTINCT FROM (source_key, receipt_key, observed, units, gpu_seconds, cancellation) THEN
         RETURN 'replay';
+    END IF;
+
+    -- The scope lock rules out another settlement of this attempt. All
+    -- remaining key collisions are disputes, including changed reports.
+    INSERT INTO receipt_claim (source_id, receipt_id, first_attempt, disputed)
+    VALUES (source_key, receipt_key, attempt, prior.attempt_id IS NOT NULL)
+    ON CONFLICT (source_id, receipt_id) DO UPDATE SET disputed = true
+    RETURNING * INTO claim;
+    IF claim.disputed THEN
+        UPDATE scope SET held = true
+        WHERE scope_id = pending.scope_id OR scope_id = (
+            SELECT r.scope_id FROM reservation r WHERE r.attempt_id = claim.first_attempt
+        );
+        RETURN 'conflict';
     END IF;
 
     SELECT * INTO STRICT limits FROM route
@@ -271,12 +285,7 @@ BEGIN
     INSERT INTO receipt (attempt_id, source_id, receipt_id, observed_at,
                          used_units, used_gpu_seconds, cancelled, accountant, received_at)
     VALUES (attempt, source_key, receipt_key, observed, units, gpu_seconds,
-            cancellation, session_user, seen)
-    ON CONFLICT (source_id, receipt_id) DO NOTHING;
-    IF NOT FOUND THEN
-        PERFORM hold_conflict(pending.scope_id, source_key, receipt_key);
-        RETURN 'conflict';
-    END IF;
+            cancellation, session_user, seen);
     -- Preserve real charges even on a broken external bound and stop new work.
     IF units > pending.max_units OR gpu_seconds > pending.max_gpu_seconds THEN
         UPDATE scope SET held = true WHERE scope_id = pending.scope_id;
