@@ -13,8 +13,11 @@ only synthetic records in a disposable PostgreSQL 16 cluster.
    no shared service login, no owner rights for applications and no access
    from research projections. Never use trust authentication outside CI.
 2. Apply the protected Alembic history to an existing empty database or
-   upgrade from `p000_base`. Use the administrator login pinned in independent
-   private configuration. Never infer the expected login from the connection
+   upgrade from `p000_base`. Connect as the dedicated non-superuser owner.
+   The administrator pins that owner login as `protected_admin` in independent
+   private configuration. The migration login owns the SECURITY DEFINER
+   functions. Never use a superuser or personal administrator login.
+   Never infer the expected login from the connection
    or accept a value supplied by a producer. The authenticated and effective
    roles must both match. The owner needs migration privileges on the
    target database. Applications need no database creation privileges.
@@ -101,9 +104,16 @@ observed_at, used_units, used_gpu_seconds, cancelled)` only with independent
 final evidence. Cancellation requires verified zero liability. Use the
 source observation time, never substitute ingestion time. A late observation
 after scope expiry can settle if fresh. Missing or stale evidence leaves
-the full bound charged. Require fresh confirmation if the source is stale.
+the full bound charged. A stale overrun from the trusted source returns
+`conflict` and holds the scope because the bound no longer suffices.
+Require fresh confirmation if the source is stale.
 Keep external limits in force until settlement. Hold the scope immediately
 if a bound becomes uncertain. An administrator can set `scope.held = true`.
+
+Persist the exact settlement arguments before calling. After an unknown
+outcome, check `authority.receipt` by attempt ID. Retry only with the
+original values, including the source observation timestamp. A new
+observation time for a settled attempt is a conflict and holds the scope.
 
 Commit the result even on `conflict` or `overrun`. These outcomes hold
 affected scopes for independent investigation. An overrun records actual

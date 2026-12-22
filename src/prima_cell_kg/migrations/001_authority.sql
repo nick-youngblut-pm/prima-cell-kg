@@ -204,6 +204,7 @@ BEGIN
            IS DISTINCT FROM (scope_key, channel, request_hash, units, gpu_seconds) THEN
             RAISE EXCEPTION 'attempt mismatch';
         END IF;
+        PERFORM check_scope(budget);
         RETURN false;
     END IF;
 
@@ -241,6 +242,7 @@ DECLARE
     prior receipt;
     claim receipt_claim;
     seen timestamptz;
+    exceeded boolean;
 BEGIN
     PERFORM actor('accountant');
     -- Conflict handling must see other scopes' recently committed receipts.
@@ -274,19 +276,31 @@ BEGIN
     WHERE scope_id = pending.scope_id AND route = pending.route;
     seen := clock_timestamp();
     IF source_key IS DISTINCT FROM limits.source_id OR observed < pending.reserved_at
-       OR observed > seen OR seen - observed > make_interval(secs => limits.max_age_seconds) THEN
+       OR observed > seen THEN
         RAISE EXCEPTION 'untrusted or stale receipt';
     END IF;
-    INSERT INTO receipt (attempt_id, source_id, receipt_id, observed_at,
-                         used_units, used_gpu_seconds, cancelled, accountant, received_at)
-    VALUES (attempt, source_key, receipt_key, observed, units, gpu_seconds,
-            cancellation, session_user, seen);
-    -- A table lock can delay the insert beyond the admissible window.
-    IF clock_timestamp() - observed > make_interval(secs => limits.max_age_seconds) THEN
-        RAISE EXCEPTION 'receipt expired during settlement';
-    END IF;
-    -- Preserve real charges even on a broken external bound and stop new work.
-    IF units > pending.max_units OR gpu_seconds > pending.max_gpu_seconds THEN
+    exceeded := units > pending.max_units OR gpu_seconds > pending.max_gpu_seconds;
+    BEGIN
+        INSERT INTO receipt (attempt_id, source_id, receipt_id, observed_at,
+                             used_units, used_gpu_seconds, cancelled, accountant, received_at)
+        VALUES (attempt, source_key, receipt_key, observed, units, gpu_seconds,
+                cancellation, session_user, seen);
+        -- Check freshness after any insert wait. Roll back stale usage
+        -- without losing the ability to hold a broken external bound.
+        IF clock_timestamp() - observed > make_interval(secs => limits.max_age_seconds) THEN
+            RAISE SQLSTATE 'P0101' USING MESSAGE = 'stale final receipt';
+        END IF;
+    EXCEPTION WHEN SQLSTATE 'P0101' THEN
+        IF NOT exceeded THEN
+            RAISE EXCEPTION 'untrusted or stale receipt';
+        END IF;
+        UPDATE receipt_claim SET disputed = true
+        WHERE source_id = source_key AND receipt_id = receipt_key;
+        UPDATE scope SET held = true WHERE scope_id = pending.scope_id;
+        RETURN 'conflict';
+    END;
+    -- Preserve fresh charges even on a broken external bound and stop new work.
+    IF exceeded THEN
         UPDATE scope SET held = true WHERE scope_id = pending.scope_id;
         RETURN 'overrun';
     END IF;

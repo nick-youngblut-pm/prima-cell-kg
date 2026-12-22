@@ -44,8 +44,12 @@ def connect(database: str, user: str) -> Connection:
 
 
 @pytest.fixture(scope="module")
-def logins() -> Iterator[dict[str, Connection]]:
-    database = "fixture_" + uuid4().hex
+def database() -> str:
+    return "fixture_" + uuid4().hex
+
+
+@pytest.fixture(scope="module")
+def logins(database: str) -> Iterator[dict[str, Connection]]:
     roles = {
         duty: database + "_" + duty
         for duty in (
@@ -79,7 +83,9 @@ def logins() -> Iterator[dict[str, Connection]]:
                     for duty, role in roles.items()
                 }
                 owner = sessions["owner"]
-                admin_login = owner.info.user
+                admin_login = roles["owner"]
+                with pytest.raises(PermissionError):
+                    install_authority(owner, protected_admin=roles["producer"])
                 with pytest.raises(PermissionError):
                     install_authority(sessions["producer"], protected_admin=admin_login)
                 upgrade(owner, "protected", "p000_base", protected_admin=admin_login)
@@ -137,12 +143,12 @@ def scope(logins: dict[str, Connection]) -> str:
     return key
 
 
-def test_access(logins: dict[str, Connection], scope: str) -> None:
+def test_access(logins: dict[str, Connection], scope: str, database: str) -> None:
     producer = logins["producer"]
     reviewer = logins["reviewer"]
     owner = logins["owner"]
     args = (scope, HASH, producer.info.user, "b" * 64)
-    install_authority(owner, protected_admin=owner.info.user)
+    install_authority(owner, protected_admin=database + "_owner")
     assert verify_revision(owner, "protected", AUTHORITY_REVISION) == AUTHORITY_REVISION
     assert owner.execute("SELECT id FROM upgrade_seed").fetchall() == [(1,)]
     assert owner.execute(
@@ -177,9 +183,15 @@ def test_access(logins: dict[str, Connection], scope: str) -> None:
         if conn != logins["approver"]:
             with pytest.raises(errors.InsufficientPrivilege):
                 conn.execute(PROMOTE, (scope, HASH))
+            with pytest.raises(errors.InsufficientPrivilege):
+                conn.execute(APPROVE, (uuid4().hex,))
+            with pytest.raises(errors.InsufficientPrivilege):
+                conn.execute(ALLOW, (scope, "model", 1, 0))
         if conn != logins["accountant"]:
             with pytest.raises(errors.InsufficientPrivilege):
                 conn.execute(RESERVE, (scope, "v1", uuid4(), "slurm", HASH, 1, 0))
+            with pytest.raises(errors.InsufficientPrivilege):
+                conn.execute(SETTLE, (uuid4(), "meter", scope, None, 1, 0, False))
 
     # Even an accidental function grant cannot turn a producer into a reviewer.
     with owner.transaction():
@@ -455,12 +467,17 @@ def wait_for_lock(blocker: Connection, waiter: Connection) -> None:
     pytest.fail("expected the second transaction to block")
 
 
-@pytest.mark.parametrize("kind", ["verdict", "promotion", "route"])
+@pytest.mark.parametrize("kind", ["verdict", "promotion", "route", "reservation"])
 def test_expiry_during_write(
     logins: dict[str, Connection], scope: str, kind: str
 ) -> None:
     owner = logins["owner"]
-    writer = logins["reviewer" if kind == "verdict" else "approver"]
+    writer = logins[
+        {"reservation": "accountant", "verdict": "reviewer"}.get(kind, "approver")
+    ]
+    replay = (scope, "v1", uuid4(), "slurm", HASH, 1, 0)
+    if kind == "reservation":
+        writer.execute(RESERVE, replay)
     with ThreadPoolExecutor(max_workers=1) as pool:
         with owner.transaction():
             if kind == "verdict":
@@ -484,6 +501,8 @@ def test_expiry_during_write(
                     VERDICT,
                     (scope, HASH, logins["producer"].info.user, HASH),
                 )
+            elif kind == "reservation":
+                future = pool.submit(writer.execute, RESERVE, replay)
             elif kind == "promotion":
                 future = pool.submit(writer.execute, PROMOTE, (scope, HASH))
             else:
@@ -497,7 +516,7 @@ def test_expiry_during_write(
             sql.Identifier(kind)
         ),
         (scope,),
-    ).fetchall() == [(1 if kind == "route" else 0,)]
+    ).fetchall() == [(1 if kind in ("route", "reservation") else 0,)]
 
 
 @pytest.mark.parametrize("order", ["before", "after", "overlap"])
@@ -538,7 +557,10 @@ def test_disputed_receipt_order(
             first.execute(RESERVE, (key, "v1", uuid4(), "slurm", HASH, 1, 0))
 
 
-def test_stale_during_settlement(logins: dict[str, Connection], scope: str) -> None:
+@pytest.mark.parametrize("usage", [(1, 0), (6, 1), (2, 3)])
+def test_stale_during_settlement(
+    logins: dict[str, Connection], scope: str, usage: tuple[int, int]
+) -> None:
     owner, accountant = logins["owner"], logins["accountant"]
     attempt = uuid4()
     owner.execute(
@@ -549,18 +571,28 @@ def test_stale_during_settlement(logins: dict[str, Connection], scope: str) -> N
         with owner.transaction():
             owner.execute("LOCK TABLE authority.receipt IN SHARE MODE")
             observed = owner.execute("SELECT clock_timestamp()").fetchall()[0][0]
-            args = (attempt, "meter", scope, observed, 1, 0, False)
+            args = (attempt, "meter", scope, observed, *usage, False)
             future = pool.submit(accountant.execute, SETTLE, args)
             wait_for_lock(owner, accountant)
             owner.execute(
                 "SELECT pg_sleep_until(%s + interval '1 second')", (observed,)
             )
-        with pytest.raises(errors.RaiseException, match="expired during settlement"):
-            future.result()
+        if usage == (1, 0):
+            with pytest.raises(errors.RaiseException, match="stale receipt"):
+                future.result()
+            assert (
+                owner.execute(
+                    "SELECT * FROM authority.receipt_claim WHERE first_attempt = %s",
+                    (attempt,),
+                ).fetchall()
+                == []
+            )
+        else:
+            assert future.result().fetchall() == [("conflict",)]
+            with pytest.raises(errors.RaiseException, match="inactive"):
+                accountant.execute(RESERVE, (scope, "v1", uuid4(), "slurm", HASH, 1, 0))
+            assert owner.execute(
+                "SELECT disputed FROM authority.receipt_claim WHERE first_attempt = %s",
+                (attempt,),
+            ).fetchall() == [(True,)]
     assert accountant.execute(BALANCE, (scope, "slurm")).fetchall() == [(5, 2, 1)]
-    assert (
-        owner.execute(
-            "SELECT * FROM authority.receipt_claim WHERE first_attempt = %s", (attempt,)
-        ).fetchall()
-        == []
-    )
