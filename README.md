@@ -105,6 +105,11 @@ and the new index. Until a release exists, the other histories start at
 their empty baselines. When shipping a release, pin its revisions for the
 next upgrade test.
 
+## Independent evidence review
+
+[Reproduce a synthetic review](docs/evidence_review.md) and verify batch and
+individual decisions against protected verdicts. This check grants no admission.
+
 ## Synthetic review calibration
 
 See [synthetic review calibration](docs/calibration.md) to rehearse sampling

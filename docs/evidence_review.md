@@ -22,7 +22,8 @@ The reviewer gets only the privileges granted by the authority enrollment.
    audience, provider)` to fingerprint the current decisions for commercial
    use, model use and transfer, including upstream artifacts. The initial
    interface supports only public inputs with no required notices or controls.
-   Retain the findings separately. Qualify any other use separately.
+   The result is a pair of fingerprint and assessment. Retain the assessment
+   that accompanies the fingerprint. Qualify any other use separately.
 2. Build an `Access` with that fingerprint, a unique scope, data class
    `synthetic`, exact audience and provider, and enrolled producer and reviewer
    logins, canonical models, versions and prompt digests. The independent
@@ -35,8 +36,10 @@ The reviewer gets only the privileges granted by the authority enrollment.
    Provide every row once in ascending stable ID order. Use the source
    locator, canonical endpoint and context IDs, predicate and registered
    sign rule, explicit caveats and strength. Use 1 for activation, -1 for
-   inhibition and `None` only when permitted. Include state and site
-   qualifiers in the stable identity where relevant.
+   inhibition and `None` only when permitted. Provide mechanism and each
+   endpoint state explicitly, with `None` for absent optional values.
+   Modifications also require a sequence, residue, positive site, mechanism
+   and distinct starting and final target states.
 4. Derive mapping changes, context gaps, exceptions and interpretations
    from the trusted import process. A missing context dimension can still
    have a canonical scope. Check every row for eligibility, schema,
@@ -57,6 +60,7 @@ For a synthetic rehearsal, use this sequence in a trusted harness.
 
 ```python
 from prima_cell_kg.evidence_review import (
+    Review,
     check_access,
     record_review,
     simulate_review,
@@ -67,15 +71,19 @@ check_access(readers, batch)
 record = simulate_review(batch, reconstruct, inspect)
 retain_immutable(record.digest, record.encode())
 record_review(reviewer_connection, readers, record)
-coverage = verify_review(readers, independently_rebuilt_batch, record)
+loaded = Review.decode(load_immutable(record.digest), record.digest)
+coverage = verify_review(readers, independently_rebuilt_batch, loaded)
 ```
 
 The harness supplies the callbacks and restricted content store.
 `reconstruct(source, locator)` receives only the pinned artifact and locator
-and returns a `Claim`. All reconstructions finish before `inspect(batch,
+and returns a `Claim` or `Unavailable(locator, reason)` for quarantine.
+All reconstructions finish before `inspect(batch,
 sample)` sees any proposals. It returns an `Inspection` naming the checked
 adapter, mapping and diff digests and exact selected IDs. Check each sample
-against the source. Link each problem code and reason to a sampled row.
+against the source. Link each problem code and reason to a sampled row or,
+for a component defect, supply no row and name the pinned `adapter`,
+`mapping` or `release_diff`.
 Any problem rejects the batch. Differences on any claim field, including
 an omitted required sign on both sides, quarantine that claim. The record
 retains both interpretations, differing fields and source locators.
@@ -85,14 +93,24 @@ one batch verdict and a distinct subject for each individual comparison
 through `authority.record_verdict` in one transaction. Each individual
 subject binds the batch digest and row ID. All decisions pin the same
 complete record. Commit any outer transaction before verification.
-Preserve rejections separately from evidence. Correct the inputs and
-repeat review with the prior digest in the history. This version uses
-quarantine and offers no adjudication override.
+Preserve rejections separately from evidence. This version uses quarantine
+and offers no adjudication override.
+
+Dedicate one scope to one batch and its retries. Keep the approved access
+and seed fixed. Supply all prior digests in `Batch.previous_records` and
+the corresponding decoded records in order as `previous=` to both
+`record_review` and `verify_review`. A disputed component needs a new digest.
+A disputed claim needs a new staged digest and correction or removal of the
+claim. The verifier checks the entire scope, including all earlier rejections.
+It detects changes to disputed inputs. The reviewer must still establish
+that the changes correct the defects. Never open a new scope to erase a
+rejection. Cross-scope tracking remains a responsibility of admission.
 
 ## Verification boundary
 
-Rebuild the expected batch independently and load the retained record
-into the typed constructors. Treat every exception as a hold.
+Rebuild the expected batch independently. Decode retained bytes with
+the expected ledger digest. This checks exact canonical encoding, including
+the rule, verdicts and version. Treat every exception as a hold.
 `verify_review` checks the current authorization, rights and predicate
 rules and requires exactly the expected protected acceptances. A missing,
 extra, stale or conflicting verdict blocks coverage. Use a fresh

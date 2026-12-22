@@ -14,6 +14,7 @@ from prima_cell_kg.evidence_review import (
     Claim,
     Problem,
     Readers,
+    Review,
     check_access,
     record_review,
     review_rights,
@@ -23,7 +24,15 @@ from prima_cell_kg.evidence_review import (
 from prima_cell_kg.rights import Artifact
 from prima_cell_kg.schema import upgrade, verify_revision
 from tests import test_authority
-from tests.test_evidence_review import BATCH, SOURCE, batch_for, inspect, reconstruct
+from tests.test_evidence_review import (
+    BATCH,
+    SOURCE,
+    batch_for,
+    inspect,
+    reconstruct,
+    reversed_mapping,
+    unavailable,
+)
 
 pytestmark = [
     pytest.mark.postgres,
@@ -79,7 +88,7 @@ def approve(sessions: Sessions, readers: Readers, *, route: bool = True) -> Batc
         "team",
         "offline",
         "synthetic",
-        review_rights(readers.working, SOURCE, "team", "offline"),
+        review_rights(readers.working, SOURCE, "team", "offline")[0],
     )
     sessions["approver"].execute(
         "SELECT authority.approve_scope(%s, %s, clock_timestamp() + interval '1 day')",
@@ -118,7 +127,7 @@ def test_authenticated_complete_verdicts(sessions: Sessions, readers: Readers) -
         verify_review(readers, replace(batch, staged_sha256="b" * 64), record)
     with pytest.raises(ValueError, match="staging"):
         verify_review(readers, approve(sessions, readers), record)
-    with pytest.raises(errors.UniqueViolation):
+    with pytest.raises(PermissionError, match="conflicting"):
         record_review(sessions["reviewer"], readers, record)
     with owner.transaction(force_rollback=True):
         owner.execute(
@@ -135,12 +144,47 @@ def test_authenticated_complete_verdicts(sessions: Sessions, readers: Readers) -
         """)
         with pytest.raises(PermissionError, match="Source"):
             verify_review(readers, batch, record)
+    with owner.transaction(force_rollback=True):
+        owner.execute(
+            "UPDATE authority.scope SET held=true WHERE scope_id=%s",
+            (batch.access.scope_id,),
+        )
+        with pytest.raises(PermissionError, match="unavailable"):
+            verify_review(readers, batch, record)
+    with owner.transaction(force_rollback=True):
+        owner.execute(
+            "UPDATE authority.scope SET approved_at=now()-interval '2 days', expires_at=now()-interval '1 day' WHERE scope_id=%s",
+            (batch.access.scope_id,),
+        )
+        with pytest.raises(PermissionError, match="unavailable"):
+            verify_review(readers, batch, record)
+    with owner.transaction(force_rollback=True):
+        owner.execute(
+            "UPDATE authority.principal SET enabled=false WHERE duty='approver'"
+        )
+        with pytest.raises(PermissionError, match="unavailable"):
+            verify_review(readers, batch, record)
+    with owner.transaction(force_rollback=True):
+        owner.execute("ALTER TABLE authority.verdict ENABLE ROW LEVEL SECURITY")
+        owner.execute("ALTER TABLE authority.verdict FORCE ROW LEVEL SECURITY")
+        with pytest.raises(PermissionError, match="unavailable"):
+            verify_review(readers, batch, record)
+    with readers.working.transaction(force_rollback=True):
+        readers.working.execute("""
+            INSERT INTO license_decision
+            (artifact_id, terms_version, decision_version, evaluator, status, audience,
+             effective_at, cost, permissions, providers, notices, required_controls)
+            VALUES ('atlas', 1, 2, 'tester', 'approved', 'team', now(), 'free',
+                    ARRAY['commercial','model_use','model_transfer'], ARRAY['offline'], '{}', '{}')
+        """)
+        with pytest.raises(PermissionError, match="Changed rights"):
+            verify_review(readers, batch, record)
     # An additional conflicting decision must not be hidden by selecting accepts.
     sessions["reviewer"].execute(
-        "SELECT authority.record_verdict(%s, %s, 'individual', %s, 'reject', %s)",
+        "SELECT authority.record_verdict(%s, %s, 'individual', %s, 'quarantine', %s)",
         (
             batch.access.scope_id,
-            batch.digest,
+            "e" * 64,
             batch.access.producer.login,
             record.digest,
         ),
@@ -189,7 +233,7 @@ def test_partial_or_fabricated_record(sessions: Sessions, readers: Readers) -> N
         "SELECT authority.record_verdict(%s, %s, 'individual', %s, 'accept', %s)",
         (batch.access.scope_id, individual, batch.access.producer.login, "f" * 64),
     )
-    with pytest.raises(errors.UniqueViolation):
+    with pytest.raises(PermissionError, match="conflicting"):
         record_review(sessions["reviewer"], readers, record)
     assert owner.execute(
         "SELECT subject FROM authority.verdict WHERE scope_id = %s",
@@ -232,23 +276,64 @@ def test_quarantine_unsampled_ambiguity(sessions: Sessions, readers: Readers) ->
 
 
 def test_rejections_stay_on_record(sessions: Sessions, readers: Readers) -> None:
-    batch = approve(sessions, readers)
-    record = simulate_review(batch, reconstruct, inspect)
-    error = Problem(
-        record.sample.selected[0], "systematic", "Mapping reverses all pairs"
+    original = replace(
+        batch_for("agree", "contrary", "second", "original"),
+        access=approve(sessions, readers).access,
     )
-    failed = replace(record, inspection=replace(record.inspection, problems=(error,)))
+    batch = reversed_mapping(original)
+    failed = simulate_review(batch, reconstruct, inspect)
     record_review(sessions["reviewer"], readers, failed)
     with pytest.raises(PermissionError, match="Rejected"):
         verify_review(readers, batch, failed)
-    with pytest.raises(PermissionError, match="conflicting"):
-        verify_review(readers, batch, record)
-    fixed = replace(batch, mapping_sha256="a" * 64, previous_records=(failed.digest,))
+    history = (Review.decode(failed.encode(), failed.digest),)
+    fixed = replace(original, previous_records=(failed.digest,))
     retry = simulate_review(fixed, reconstruct, inspect)
-    with pytest.raises(PermissionError, match="Missing"):
+    with pytest.raises(ValueError, match="history"):
         verify_review(readers, fixed, retry)
-    record_review(sessions["reviewer"], readers, retry)
-    assert verify_review(readers, fixed, retry) == retry.sample
+    with pytest.raises(PermissionError, match="conflicting"):
+        record_review(
+            sessions["reviewer"],
+            readers,
+            simulate_review(original, reconstruct, inspect),
+        )
+    for attempted in (
+        replace(batch, previous_records=(failed.digest,)),
+        replace(batch, seed="new", previous_records=(failed.digest,)),
+    ):
+        with pytest.raises(ValueError, match="Uncorrected"):
+            record_review(
+                sessions["reviewer"],
+                readers,
+                simulate_review(attempted, reconstruct, inspect),
+                previous=history,
+            )
+    with pytest.raises(ValueError, match="history"):
+        record_review(
+            sessions["reviewer"],
+            readers,
+            simulate_review(
+                replace(fixed, previous_records=("a" * 64,)), reconstruct, inspect
+            ),
+            previous=history,
+        )
+    with pytest.raises(PermissionError, match="Missing"):
+        verify_review(readers, fixed, retry, previous=history)
+    record_review(sessions["reviewer"], readers, retry, previous=history)
+    loaded = Review.decode(retry.encode(), retry.digest)
+    assert verify_review(readers, fixed, loaded, previous=history) == retry.sample
+
+
+def test_component_and_source_rejections(sessions: Sessions, readers: Readers) -> None:
+    batch = approve(sessions, readers)
+    checked = simulate_review(batch, unavailable, inspect)
+    issue = Problem(None, "systematic", "Adapter drops unmapped rows", "adapter")
+    record = replace(checked, inspection=replace(checked.inspection, problems=(issue,)))
+    assert record.verdicts()[0][2] == "reject"
+    assert record.verdicts()[1][2] == "quarantine"
+    assert Review.decode(record.encode(), record.digest) == record
+    record_review(sessions["reviewer"], readers, record)
+    with pytest.raises(PermissionError, match="Rejected"):
+        verify_review(readers, batch, record)
 
 
 def test_stale_reader_revision(sessions: Sessions, readers: Readers) -> None:

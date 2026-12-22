@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, fields
 
 import psycopg
 
-from prima_cell_kg.rights import Artifact, Operation, Use, assess_rights
+from prima_cell_kg.rights import Artifact, Assessment, Operation, Use, assess_rights
 from prima_cell_kg.schema import verify_revision
 
 type Database = psycopg.Connection[tuple[object, ...]]
@@ -87,6 +87,13 @@ class Claim:
     locator: str
     caveats: str
     strength: str
+    mechanism: str | None
+    source_state: str | None
+    target_state: str | None
+    sequence_ref: str | None = None
+    residue: str | None = None
+    site: int | None = None
+    after_state: str | None = None
 
     def __post_init__(self) -> None:
         _text(
@@ -102,6 +109,33 @@ class Claim:
             type(self.sign) is not int or self.sign not in (-1, 1)
         ):
             raise ValueError("Invalid sign")
+        for value in (
+            self.mechanism,
+            self.source_state,
+            self.target_state,
+            self.sequence_ref,
+            self.after_state,
+        ):
+            if value is not None:
+                _text(value)
+        if self.predicate == "modifies":
+            if (
+                not self.mechanism
+                or not self.target_state
+                or not self.after_state
+                or self.target_state == self.after_state
+                or not self.sequence_ref
+                or type(self.residue) is not str
+                or not re.fullmatch("[A-Z]", self.residue)
+                or type(self.site) is not int
+                or not 1 <= self.site <= 2147483647
+            ):
+                raise ValueError("Missing or invalid modification identity")
+        elif any(
+            v is not None
+            for v in (self.sequence_ref, self.residue, self.site, self.after_state)
+        ):
+            raise ValueError("Unexpected modification identity")
 
 
 def _valid_sign(rule: str, claim: Claim) -> bool:
@@ -228,12 +262,32 @@ class Batch:
 
 @dataclass(frozen=True)
 class Problem:
-    row_id: str
+    row_id: str | None
     code: str
+    reason: str
+    component: str = "sample"
+
+    def __post_init__(self) -> None:
+        _text(self.code, self.reason)
+        if self.component == "sample":
+            if self.row_id is None:
+                raise ValueError("Missing sample link")
+            _text(self.row_id)
+        elif self.row_id is not None or self.component not in (
+            "adapter",
+            "mapping",
+            "release_diff",
+        ):
+            raise ValueError("Unknown problem target")
+
+
+@dataclass(frozen=True)
+class Unavailable:
+    locator: str
     reason: str
 
     def __post_init__(self) -> None:
-        _text(self.row_id, self.code, self.reason)
+        _text(self.locator, self.reason)
 
 
 @dataclass(frozen=True)
@@ -248,11 +302,15 @@ class Inspection:
 @dataclass(frozen=True)
 class Comparison:
     row_id: str
-    reconstruction: Claim
+    reconstruction: Claim | Unavailable
     differences: tuple[str, ...]
 
 
-def _compare(row: Row, claim: Claim) -> Comparison:
+def _compare(row: Row, claim: Claim | Unavailable) -> Comparison:
+    if isinstance(claim, Unavailable):
+        if claim.locator != row.locator:
+            raise ValueError("Unlinked reconstruction failure")
+        return Comparison(row.row_id, claim, ("unavailable",))
     if type(claim) is not Claim:
         raise ValueError("Missing reconstruction")
     differences = [
@@ -292,10 +350,54 @@ class Review:
         ):
             raise ValueError("Incomplete batch inspection")
         if type(check.problems) is not tuple or any(
-            type(p) is not Problem or p.row_id not in check.checked_ids
+            type(p) is not Problem
+            or (p.row_id is not None and p.row_id not in check.checked_ids)
             for p in check.problems
         ):
             raise ValueError("Unlinked sample problem")
+
+    @classmethod
+    def decode(cls, data: bytes, expected_digest: str) -> "Review":
+        """Rebuild typed values and check the exact canonical byte representation."""
+        if hashlib.sha256(data).hexdigest() != expected_digest:
+            raise ValueError("Wrong record digest")
+        try:
+            _, _, body, _ = json.loads(data)
+            batch = body["batch"]
+            access = batch["access"]
+            for role in ("producer", "reviewer"):
+                access[role] = Agent(**access[role])
+            batch["access"] = Access(**access)
+            batch["source"] = Artifact(**batch["source"])
+            batch["previous_records"] = tuple(batch["previous_records"])
+            for row in batch["rows"]:
+                row["proposal"] = Claim(**row["proposal"])
+            batch["rows"] = tuple(Row(**r) for r in batch["rows"])
+            sample = body["sample"]
+            for item in body["comparisons"]:
+                claim = item["reconstruction"]
+                item["reconstruction"] = (
+                    Unavailable(**claim) if "reason" in claim else Claim(**claim)
+                )
+                item["differences"] = tuple(item["differences"])
+            check = body["inspection"]
+            check["checked_ids"] = tuple(check["checked_ids"])
+            check["problems"] = tuple(Problem(**p) for p in check["problems"])
+            record = cls(
+                Batch(**batch),
+                Sample(
+                    tuple((k, tuple(v)) for k, v in sample["strata"]),
+                    tuple(sample["selected"]),
+                    tuple(sample["individual"]),
+                ),
+                tuple(Comparison(**v) for v in body["comparisons"]),
+                Inspection(**check),
+            )
+        except (TypeError, KeyError, ValueError) as error:
+            raise ValueError("Invalid review record") from error
+        if data != record.encode():
+            raise ValueError("Noncanonical or unsupported review record")
+        return record
 
     def encode(self) -> bytes:
         """Immutable external record to retain by digest before persistence."""
@@ -328,7 +430,7 @@ def _individual(batch_digest: str, row_id: str) -> str:
 
 def simulate_review(
     batch: Batch,
-    reconstruct: Callable[[Artifact, str], Claim],
+    reconstruct: Callable[[Artifact, str], Claim | Unavailable],
     inspect: Callable[[Batch, Sample], Inspection],
 ) -> Review:
     """Offline only. Reconstruct from source before revealing sampled proposals."""
@@ -348,7 +450,13 @@ class Readers:
     protected: Database
 
 
-def record_review(connection: Database, readers: Readers, record: Review) -> None:
+def record_review(
+    connection: Database,
+    readers: Readers,
+    record: Review,
+    *,
+    previous: tuple[Review, ...] = (),
+) -> None:
     """Use a dedicated authenticated reviewer session after retaining the record."""
     access = record.batch.access
     with connection.transaction():
@@ -358,6 +466,7 @@ def record_review(connection: Database, readers: Readers, record: Review) -> Non
             raise PermissionError("Wrong reviewer login")
         verify_revision(connection, "protected")
         check_access(readers, record.batch)
+        _check_ledger(readers.protected, record, previous, writing=True)
         digest = record.digest
         for subject, kind, decision in record.verdicts():
             connection.execute(
@@ -375,14 +484,14 @@ def record_review(connection: Database, readers: Readers, record: Review) -> Non
 
 def review_rights(
     connection: Database, source: Artifact, audience: str, provider: str
-) -> str:
+) -> tuple[str, Assessment]:
     """Fingerprint current decisions, excluding the variable assessment time."""
     verify_revision(connection, "working")
     use = Use(audience, frozenset({Operation.MODEL_TRANSFER}), provider)
     result = assess_rights(connection, source, use)
     if not result.allowed:
         raise PermissionError("Source unavailable for model review")
-    return _digest([asdict(f) for f in result.findings])
+    return _digest([asdict(f) for f in result.findings]), result
 
 
 def check_access(readers: Readers, batch: Batch) -> None:
@@ -390,10 +499,10 @@ def check_access(readers: Readers, batch: Batch) -> None:
     verify_revision(readers.protected, "protected")
     access = batch.access
     producer, reviewer = access.producer, access.reviewer
-    if (
-        review_rights(readers.working, batch.source, access.audience, access.provider)
-        != access.rights_sha256
-    ):
+    fingerprint, _ = review_rights(
+        readers.working, batch.source, access.audience, access.provider
+    )
+    if fingerprint != access.rights_sha256:
         raise PermissionError("Changed rights")
     current = readers.protected.execute(
         """
@@ -408,6 +517,7 @@ def check_access(readers: Readers, batch: Batch) -> None:
         JOIN active p ON p.duty = 'producer' AND p.login::text = %s
         JOIN active v ON v.duty = 'reviewer' AND v.login::text = %s
         WHERE s.scope_id = %s AND s.policy_version = %s
+          AND NOT pg_catalog.row_security_active('authority.verdict'::text)
           AND NOT s.held AND s.expires_at > clock_timestamp()
           AND r.route = 'model' AND p.model = %s AND p.model_version = %s
           AND v.model = %s AND v.model_version = %s
@@ -432,36 +542,67 @@ def check_access(readers: Readers, batch: Batch) -> None:
         raise ValueError("Unregistered predicate or sign rule")
 
 
-def verify_review(readers: Readers, expected: Batch, record: Review) -> Sample:
-    """Recheck a trusted staging projection against *all* relevant ledger entries."""
-    if expected.digest != record.batch.digest:
-        raise ValueError("Review does not match staging")
-    check_access(readers, expected)
-    for row in expected.rows:
-        if not _valid_sign(row.sign_rule, row.proposal):
-            raise ValueError("Sign violates predicate rule")
-    access = expected.access
+def _require_correction(prior: Review, batch: Batch) -> None:
+    old = prior.batch
+    if not prior.inspection.problems and not any(
+        c.differences for c in prior.comparisons
+    ):
+        raise ValueError("Cannot supersede an accepted review")
+    for problem in prior.inspection.problems:
+        if problem.component != "sample":
+            field = problem.component + "_sha256"
+            if getattr(old, field) == getattr(batch, field):
+                raise ValueError("Uncorrected review component")
+    # Require a revised staging artifact and an actual correction or removal
+    # at each disputed source location. Renaming a row or resampling cannot help.
+    disputed = {p.row_id for p in prior.inspection.problems if p.row_id is not None}
+    disputed.update(c.row_id for c in prior.comparisons if c.differences)
+    if disputed:
+        rejected = {row.proposal for row in old.rows if row.row_id in disputed}
+        if old.staged_sha256 == batch.staged_sha256 or any(
+            row.proposal in rejected for row in batch.rows
+        ):
+            raise ValueError("Uncorrected disputed claims")
+
+
+def _check_ledger(
+    connection: Database, record: Review, previous: tuple[Review, ...], *, writing: bool
+) -> None:
+    """One dedicated scope per retry chain. Compare all verdicts, including negatives."""
+    access = record.batch.access
     producer, reviewer = access.producer, access.reviewer
-    digest = record.digest
-    required = {
-        (
-            subject,
-            kind,
-            decision,
-            digest,
-            producer.login,
-            producer.model,
-            producer.version,
-            reviewer.login,
-            reviewer.model,
-            reviewer.version,
-            True,
+    history: list[str] = []
+    required: set[tuple[object, ...]] = set()
+    for index, attempt in enumerate((*previous, record)):
+        if attempt.batch.access != access or attempt.batch.previous_records != tuple(
+            history
+        ):
+            raise ValueError("Incorrect retry history")
+        if index == len(previous) and writing:
+            break
+        digest = attempt.digest
+        history.append(digest)
+        required.update(
+            (
+                subject,
+                kind,
+                decision,
+                digest,
+                producer.login,
+                producer.model,
+                producer.version,
+                reviewer.login,
+                reviewer.model,
+                reviewer.version,
+                True,
+            )
+            for subject, kind, decision in attempt.verdicts()
         )
-        for subject, kind, decision in record.verdicts()
-    }
-    batch_id = expected.digest
-    subjects = [batch_id, *(_individual(batch_id, row.row_id) for row in expected.rows)]
-    actual = readers.protected.execute(
+    for prior in previous:
+        _require_correction(prior, record.batch)
+        if prior.batch.seed != record.batch.seed:
+            raise ValueError("Changed retry seed")
+    actual = connection.execute(
         """
         SELECT subject, kind, decision, record_digest,
                producer, producer_model, producer_version,
@@ -469,13 +610,29 @@ def verify_review(readers: Readers, expected: Batch, record: Review) -> Sample:
                recorded_at >= r.approved_at
         FROM authority.verdict v
         JOIN authority.route r USING (scope_id)
-        WHERE scope_id = %s AND r.route = 'model' AND subject::text = ANY(%s)
-          AND NOT row_security_active('authority.verdict')
+        WHERE scope_id = %s AND r.route = 'model'
         """,
-        (access.scope_id, subjects),
+        (access.scope_id,),
     ).fetchall()
     if set(actual) != required:
         raise PermissionError("Missing or conflicting protected verdicts")
+
+
+def verify_review(
+    readers: Readers,
+    expected: Batch,
+    record: Review,
+    *,
+    previous: tuple[Review, ...] = (),
+) -> Sample:
+    """Recheck a trusted staging projection against *all* relevant ledger entries."""
+    if expected.digest != record.batch.digest:
+        raise ValueError("Review does not match staging")
+    check_access(readers, expected)
+    for row in expected.rows:
+        if not _valid_sign(row.sign_rule, row.proposal):
+            raise ValueError("Sign violates predicate rule")
+    _check_ledger(readers.protected, record, previous, writing=False)
     if any(decision != "accept" for _, _, decision in record.verdicts()):
         raise PermissionError("Rejected batch or quarantined claim")
     return record.sample

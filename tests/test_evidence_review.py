@@ -14,8 +14,10 @@ from prima_cell_kg.evidence_review import (
     Claim,
     Inspection,
     Problem,
+    Review,
     Row,
     Sample,
+    Unavailable,
     simulate_review,
 )
 from prima_cell_kg.rights import Artifact
@@ -54,6 +56,9 @@ def reconstruct(source: Artifact, locator: str) -> Claim:
         locator,
         "one assay",
         "direct",
+        DATA["predicate"]["mechanism"],
+        DATA["proteins"].get(claim["regulator"], {}).get("state"),
+        DATA["proteins"][claim["target"]]["state"],
     )
 
 
@@ -63,7 +68,12 @@ def inspect(batch: Batch, sample: Sample) -> Inspection:
         batch.mapping_sha256,
         batch.release_diff_sha256,
         sample.selected,
-        (),
+        tuple(
+            Problem(item.row_id, "systematic", "Mapped endpoints differ from source")
+            for item in batch.rows
+            if item.row_id in sample.selected
+            and item.proposal != reconstruct(batch.source, item.locator)
+        ),
     )
 
 
@@ -185,6 +195,9 @@ def test_wrong_or_missing_signed_regulation() -> None:
         "locator",
         "caveats",
         "strength",
+        "mechanism",
+        "source_state",
+        "target_state",
     ],
 )
 def test_disagreement_outside_sample(field: str) -> None:
@@ -207,19 +220,88 @@ def test_disagreement_outside_sample(field: str) -> None:
         )
 
 
-def test_systematic_sample_error() -> None:
-    record = simulate_review(BATCH, reconstruct, inspect)
-    problem = Problem("contrary", "systematic", "Adapter reverses the endpoints")
-    failed = replace(record, inspection=replace(record.inspection, problems=(problem,)))
-    assert failed.verdicts()[0] == (BATCH.digest, "batch", "reject")
-    assert failed.digest != record.digest
-    with pytest.raises(ValueError):
+def reversed_mapping(batch: Batch) -> Batch:
+    rows = tuple(
         replace(
-            record,
-            inspection=replace(
-                record.inspection, problems=(replace(problem, row_id="absent"),)
+            item,
+            proposal=replace(
+                item.proposal,
+                source_id=item.proposal.target_id,
+                target_id=item.proposal.source_id,
             ),
         )
+        for item in batch.rows
+    )
+    return replace(batch, rows=rows, staged_sha256="b" * 64, mapping_sha256="a" * 64)
+
+
+def test_systematic_sample_error() -> None:
+    broken = reversed_mapping(BATCH)
+    failed = simulate_review(broken, reconstruct, inspect)
+    assert tuple(p.row_id for p in failed.inspection.problems) == failed.sample.selected
+    assert failed.verdicts()[0] == (broken.digest, "batch", "reject")
+    with pytest.raises(ValueError):
+        replace(
+            failed,
+            inspection=replace(
+                failed.inspection, problems=(Problem("absent", "bad", "error"),)
+            ),
+        )
+
+
+def test_site_and_state_identity() -> None:
+    base = row("link")
+    claim = replace(
+        base.proposal,
+        predicate="modifies",
+        sign=None,
+        sequence_ref="seq",
+        residue="A",
+        site=3,
+        after_state="modified",
+    )
+    modified = replace(base, proposal=claim, sign_rule="none")
+    batch = replace(BATCH, rows=(modified,))
+    for field in (
+        "target_state",
+        "mechanism",
+        "sequence_ref",
+        "residue",
+        "site",
+        "after_state",
+    ):
+        with pytest.raises(ValueError, match="modification"):
+            Claim(**{**asdict(claim), field: None})
+    for other in (
+        replace(claim, site=4),
+        replace(claim, target_state="different"),
+        replace(claim, after_state="other"),
+    ):
+
+        def changed(source: Artifact, locator: str, result: Claim = other) -> Claim:
+            return result
+
+        record = simulate_review(batch, changed, inspect)
+        assert record.verdicts()[1][2] == "quarantine"
+
+
+def test_reload_canonical_record() -> None:
+    record = simulate_review(BATCH, reconstruct, inspect)
+    assert Review.decode(record.encode(), record.digest) == record
+    with pytest.raises(ValueError, match="digest"):
+        Review.decode(record.encode(), "f" * 64)
+    for altered in (
+        record.encode() + b" ",
+        record.encode().replace(b"record-v1", b"record-v2"),
+        record.encode().replace(b'"accept"', b'"reject"'),
+        b"[]",
+    ):
+        with pytest.raises(ValueError):
+            Review.decode(altered, hashlib.sha256(altered).hexdigest())
+
+
+def unavailable(source: Artifact, locator: str) -> Unavailable:
+    return Unavailable(locator, "Source cannot resolve the endpoint")
 
 
 def test_model_independence() -> None:
