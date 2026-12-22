@@ -1,0 +1,213 @@
+import tomllib
+from pathlib import Path
+from typing import LiteralString
+
+import psycopg
+import pytest
+
+from prima_cell_kg.identity import install_identity
+
+pytestmark = pytest.mark.postgres
+type Database = psycopg.Connection[tuple[object, ...]]
+
+
+@pytest.fixture
+def graph(db: Database) -> Database:
+    install_identity(db)
+    fixture = tomllib.loads(
+        (Path(__file__).parent / "fixtures/evidence.toml").read_text()
+    )
+    for name in sorted(fixture["proteins"]):
+        db.execute(
+            """INSERT INTO kg.entity(stable_id, kind, taxon, display_name)
+            VALUES (%s, 'protein', 1, %s)""",
+            (name, name),
+        )
+    db.execute("""
+        INSERT INTO kg.entity(stable_id, kind, taxon, display_name) VALUES
+        ('assembly','complex',1,'assembly'), ('conversion','reaction',1,'conversion'),
+        ('marker','gene',1,'shared'), ('isoform','transcript',1,'shared')
+    """)
+    return db
+
+
+def rejects(graph: Database, query: LiteralString, *args: object) -> None:
+    with pytest.raises(psycopg.IntegrityError), graph.transaction():
+        graph.execute(query, args)
+
+
+def test_alias_history(graph: Database) -> None:
+    graph.execute("""
+        INSERT INTO kg.identifier(namespace, accession, source_release, kind, taxon, obsolete)
+        VALUES ('alias','shared','r1','protein',1,true);
+        INSERT INTO kg.entity_mapping VALUES
+        (1,'protein',NULL,1,'v1','crosswalk','r1','ambiguous');
+        INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id)
+        VALUES (1,'v1','protein',1,1), (1,'v1','protein',1,3);
+        INSERT INTO kg.entity_mapping VALUES
+        (1,'protein',1,1,'v2','crosswalk','r2','resolved');
+        UPDATE kg.entity SET display_name = 'renamed' WHERE id = 1
+    """)
+    assert graph.execute("""
+        SELECT stable_id FROM kg.mapping_candidate c JOIN kg.entity e ON c.entity_id=e.id
+        ORDER BY stable_id
+    """).fetchall() == [("alpha",), ("gamma",)]
+    rejects(graph, "UPDATE kg.entity SET stable_id='different' WHERE id = 1")
+    for entity, taxon, version in [(6, 1, "v3"), (1, 2, "v3"), (3, 1, "v1")]:
+        rejects(
+            graph,
+            """INSERT INTO kg.entity_mapping VALUES
+            (1,'protein',%s,%s,%s,'crosswalk','r1','resolved')""",
+            entity,
+            taxon,
+            version,
+        )
+
+
+def test_local_unknowns(graph: Database) -> None:
+    for kind in ("small_molecule", "family", "phenotype"):
+        for release in ("one", "two"):
+            graph.execute(
+                """WITH i AS (
+                   INSERT INTO kg.identifier(namespace,accession,source_release,kind)
+                   VALUES ('local','item',%s,%s) RETURNING id,kind
+                ) INSERT INTO kg.entity_mapping
+                SELECT id,kind,NULL,0,'v1','lookup','source','unmapped' FROM i""",
+                (release, kind),
+            )
+    assert graph.execute(
+        "SELECT count(*),count(entity_id) FROM kg.entity_mapping"
+    ).fetchone() == (6, 0)
+
+
+EDGE = """INSERT INTO kg.assertion
+(stable_id,predicate,source_id,source_kind,target_id,target_kind,scope_id,symmetric,sign_rule,sign)
+VALUES (%s,%s,%s,%s,%s,%s,'rest',%s,%s,%s)"""
+
+
+def test_canonical_edges_and_membership(graph: Database) -> None:
+    pair = ("physically_interacts_with", 1, "protein", 2, "protein", True, "none", None)
+    graph.execute(EDGE, ("pair", *pair))
+    rejects(graph, EDGE, "duplicate", *pair)
+    rejects(
+        graph, EDGE, "reverse", pair[0], 2, "protein", 1, "protein", True, "none", None
+    )
+    rejects(graph, EDGE, "false-direction", *pair[:5], False, "none", None)
+    rejects(
+        graph, EDGE, "missing", pair[0], 1, "protein", 99, "protein", True, "none", None
+    )
+    for i in range(1, 4):
+        graph.execute(
+            EDGE,
+            (
+                f"member-{i}",
+                "member_of",
+                i,
+                "protein",
+                4,
+                "complex",
+                False,
+                "none",
+                None,
+            ),
+        )
+    assert graph.execute("SELECT count(*) FROM kg.assertion").fetchone() == (4,)
+    for name in ("has_member", "member_of"):
+        rejects(
+            graph, EDGE, "bad", name, 4, "complex", 1, "protein", False, "none", None
+        )
+    rejects(
+        graph,
+        EDGE,
+        "wrong-type",
+        "member_of",
+        6,
+        "protein",
+        4,
+        "complex",
+        False,
+        "none",
+        None,
+    )
+    assert graph.execute(
+        "SELECT inverse FROM kg.predicate WHERE name='member_of'"
+    ).fetchone() == ("has_member",)
+
+
+def test_modification_is_separate_from_regulation(graph: Database) -> None:
+    graph.execute("""
+        INSERT INTO kg.reaction(entity_id,source_release,original_id,event_type,inferred)
+            VALUES (5,'r1','event','modification',true);
+        INSERT INTO kg.participant VALUES
+            (5,2,'protein','input',1,'before','region'),
+            (5,2,'protein','output',1,'after','region'),
+            (5,1,'protein','catalyst',1,'native','region'),
+            (5,3,'protein','regulator',1,'native','region');
+        INSERT INTO kg.assertion(stable_id,predicate,source_id,source_kind,target_id,target_kind,
+            scope_id,symmetric,sign_rule,mechanism,target_state,sequence_ref,residue,site,after_state)
+        VALUES ('site','modifies',1,'protein',2,'protein','rest',false,'none',
+            'phosphorylation','before','isoform-1','S',52,'after')
+    """)
+    assert graph.execute("SELECT predicate,sign FROM kg.assertion").fetchall() == [
+        ("modifies", None)
+    ]
+    rejects(
+        graph,
+        "INSERT INTO kg.participant VALUES (5,1,'protein','other',1,'native','region')",
+    )
+    rejects(
+        graph,
+        EDGE,
+        "partial",
+        "modifies",
+        1,
+        "protein",
+        2,
+        "protein",
+        False,
+        "none",
+        None,
+    )
+    effect = ("regulates", 1, "protein", 2, "protein", False, "required")
+    for sign in (None, 0, 2):
+        rejects(graph, EDGE, "invalid", *effect, sign)
+    for sign in (-1, 1):
+        graph.execute(EDGE, (f"signed-{sign}", *effect, sign))
+    graph.execute(
+        EDGE,
+        (
+            "inference",
+            "inferred_to_regulate",
+            1,
+            "protein",
+            2,
+            "protein",
+            False,
+            "optional",
+            None,
+        ),
+    )
+
+
+def test_fixture_exact_scope(graph: Database) -> None:
+    data = tomllib.loads((Path(__file__).parent / "fixtures/evidence.toml").read_text())
+    for name in ("up", "down", "reverse", "other"):
+        claim = data["claims"][name]
+        graph.execute(
+            """INSERT INTO kg.assertion
+            (stable_id,predicate,source_id,source_kind,target_id,target_kind,scope_id,
+             symmetric,sign_rule,sign)
+            SELECT %s,'regulates',a.id,a.kind,b.id,b.kind,%s,false,'required',%s
+            FROM kg.entity a CROSS JOIN kg.entity b
+            WHERE a.stable_id = %s AND b.stable_id = %s""",
+            (
+                name,
+                claim["context"],
+                {"activate": 1, "inhibit": -1}[claim["sign"]],
+                claim["regulator"],
+                claim["target"],
+            ),
+        )
+    assert graph.execute("""
+        SELECT scope_id,sign FROM kg.assertion ORDER BY scope_id,sign
+    """).fetchall() == [("pulse", -1), ("pulse", 1), ("rest", -1), ("rest", 1)]

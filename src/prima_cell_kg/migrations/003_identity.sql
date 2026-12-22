@@ -1,0 +1,176 @@
+-- Apply once in a transaction. The schema owner maintains the vocabulary.
+CREATE SCHEMA kg;
+CREATE DOMAIN kg.label AS text CHECK (VALUE = btrim(VALUE) AND VALUE <> '');
+CREATE TYPE kg.kind AS ENUM (
+    'gene', 'transcript', 'protein', 'complex', 'module', 'pathway',
+    'small_molecule', 'family', 'phenotype', 'reaction', 'condition'
+);
+
+CREATE TABLE kg.entity (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    stable_id kg.label UNIQUE NOT NULL,
+    kind kg.kind NOT NULL,
+    taxon integer CHECK (taxon > 0),
+    taxon_key integer GENERATED ALWAYS AS (coalesce(taxon, 0)) STORED,
+    UNIQUE (id, kind, taxon_key),
+    display_name kg.label NOT NULL,
+    UNIQUE (id, kind),
+    CHECK (kind NOT IN ('gene','transcript','protein') OR taxon IS NOT NULL)
+);
+
+-- A mapping describes a particular source identifier in a particular release.
+-- Unresolved rows retain their source-local identity without a resolved endpoint.
+CREATE TABLE kg.identifier (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    namespace kg.label NOT NULL,
+    accession kg.label NOT NULL,
+    source_release kg.label NOT NULL,
+    version kg.label,
+    kind kg.kind NOT NULL,
+    taxon integer CHECK (taxon > 0),
+    taxon_key integer GENERATED ALWAYS AS (coalesce(taxon, 0)) STORED,
+    UNIQUE (id, kind, taxon_key),
+    obsolete boolean NOT NULL DEFAULT false,
+    UNIQUE NULLS NOT DISTINCT (namespace, accession, source_release, version, kind, taxon),
+    UNIQUE (id, kind)
+);
+
+CREATE TABLE kg.entity_mapping (
+    identifier_id bigint NOT NULL,
+    kind kg.kind NOT NULL,
+    entity_id bigint,
+    taxon_key integer NOT NULL,
+    mapping_release kg.label NOT NULL,
+    method kg.label NOT NULL,
+    origin kg.label NOT NULL,
+    status text NOT NULL CHECK (status IN ('resolved','ambiguous','unmapped','unknown')),
+    CHECK ((status = 'resolved') = (entity_id IS NOT NULL)),
+    FOREIGN KEY (identifier_id, kind, taxon_key) REFERENCES kg.identifier (id, kind, taxon_key),
+    FOREIGN KEY (entity_id, kind, taxon_key) REFERENCES kg.entity (id, kind, taxon_key),
+    PRIMARY KEY (identifier_id, mapping_release),
+    UNIQUE (identifier_id, mapping_release, status, kind, taxon_key)
+);
+
+CREATE TABLE kg.mapping_candidate (
+    identifier_id bigint NOT NULL,
+    mapping_release kg.label NOT NULL,
+    status text GENERATED ALWAYS AS ('ambiguous'::text) STORED,
+    kind kg.kind NOT NULL,
+    taxon_key integer NOT NULL,
+    entity_id bigint NOT NULL,
+    FOREIGN KEY (identifier_id, mapping_release, status, kind, taxon_key)
+        REFERENCES kg.entity_mapping (identifier_id, mapping_release, status, kind, taxon_key),
+    FOREIGN KEY (entity_id, kind, taxon_key) REFERENCES kg.entity (id, kind, taxon_key),
+    PRIMARY KEY (identifier_id, mapping_release, entity_id)
+);
+
+-- Store only the canonical predicate. Its inverse is a traversal label.
+CREATE TABLE kg.predicate (
+    name kg.label PRIMARY KEY,
+    inverse kg.label UNIQUE NOT NULL,
+    symmetric boolean NOT NULL,
+    sign_rule text NOT NULL CHECK (sign_rule IN ('none','optional','required')),
+    CHECK (symmetric = (name = inverse)),
+    UNIQUE (name, symmetric, sign_rule)
+);
+INSERT INTO kg.predicate VALUES
+    ('co_expressed_with','co_expressed_with',true,'none'),
+    ('co_regulated_with','co_regulated_with',true,'none'),
+    ('physically_interacts_with','physically_interacts_with',true,'none'),
+    ('member_of','has_member',false,'none'),
+    ('modifies','modified_by',false,'none'),
+    ('regulates','regulated_by',false,'required'),
+    ('inferred_to_regulate','inferred_to_be_regulated_by',false,'optional');
+
+CREATE TABLE kg.endpoint_rule (
+    predicate kg.label REFERENCES kg.predicate,
+    source_kind kg.kind NOT NULL,
+    target_kind kg.kind NOT NULL,
+    PRIMARY KEY (predicate, source_kind, target_kind)
+);
+INSERT INTO kg.endpoint_rule VALUES
+    ('co_expressed_with','gene','gene'),
+    ('co_regulated_with','gene','gene'),
+    ('physically_interacts_with','protein','protein'),
+    ('member_of','gene','module'),
+    ('member_of','protein','complex'),
+    ('member_of','protein','pathway'),
+    ('member_of','complex','pathway'),
+    ('modifies','protein','protein'),
+    ('regulates','protein','protein'),
+    ('regulates','protein','gene'),
+    ('regulates','small_molecule','protein'),
+    ('inferred_to_regulate','gene','gene'),
+    ('inferred_to_regulate','protein','protein');
+
+CREATE TABLE kg.assertion (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    stable_id kg.label UNIQUE NOT NULL,
+    predicate kg.label NOT NULL,
+    source_id bigint NOT NULL,
+    source_kind kg.kind NOT NULL,
+    target_id bigint NOT NULL,
+    target_kind kg.kind NOT NULL,
+    scope_id kg.label NOT NULL,
+    symmetric boolean NOT NULL,
+    sign_rule text NOT NULL,
+    sign smallint CHECK (sign IN (-1, 1)),
+    mechanism kg.label,
+    source_state kg.label,
+    target_state kg.label,
+    sequence_ref kg.label,
+    residue text CHECK (residue ~ '^[A-Z]$'),
+    site integer CHECK (site > 0),
+    after_state kg.label,
+    FOREIGN KEY (predicate, symmetric, sign_rule)
+        REFERENCES kg.predicate (name, symmetric, sign_rule),
+    FOREIGN KEY (predicate, source_kind, target_kind) REFERENCES kg.endpoint_rule,
+    FOREIGN KEY (source_id, source_kind) REFERENCES kg.entity (id, kind),
+    FOREIGN KEY (target_id, target_kind) REFERENCES kg.entity (id, kind),
+    CHECK (NOT symmetric OR source_id < target_id),
+    CHECK (sign_rule <> 'required' OR sign IS NOT NULL),
+    CHECK (sign_rule <> 'none' OR sign IS NULL),
+    CHECK (CASE WHEN predicate = 'modifies'
+        THEN num_nonnulls(sequence_ref, residue, site, after_state, mechanism, target_state) = 6
+        ELSE num_nonnulls(sequence_ref, residue, site, after_state) = 0 END),
+    UNIQUE NULLS NOT DISTINCT (source_id, target_id, predicate, scope_id, sign,
+        mechanism, source_state, target_state, sequence_ref, residue, site, after_state)
+);
+CREATE INDEX assertion_reverse ON kg.assertion (target_id, predicate, source_id);
+
+CREATE TABLE kg.reaction (
+    entity_id bigint PRIMARY KEY,
+    kind kg.kind GENERATED ALWAYS AS ('reaction'::kg.kind) STORED,
+    FOREIGN KEY (entity_id, kind) REFERENCES kg.entity (id, kind),
+    source_release kg.label NOT NULL,
+    original_id kg.label NOT NULL,
+    event_type kg.label NOT NULL,
+    inferred boolean NOT NULL,
+    UNIQUE (source_release, original_id)
+);
+
+CREATE TABLE kg.participant (
+    reaction_id bigint REFERENCES kg.reaction NOT NULL,
+    entity_id bigint NOT NULL,
+    kind kg.kind NOT NULL,
+    FOREIGN KEY (entity_id, kind) REFERENCES kg.entity (id, kind),
+    role text NOT NULL CHECK (role IN ('input','output','catalyst','regulator')),
+    stoichiometry numeric CHECK (stoichiometry > 0 AND stoichiometry < 'Infinity'),
+    molecular_state kg.label NOT NULL,
+    compartment kg.label NOT NULL,
+    CHECK (kind IN ('protein','complex','small_molecule','transcript','family')),
+    CHECK (role <> 'catalyst' OR kind IN ('protein','complex','transcript')),
+    PRIMARY KEY (reaction_id, entity_id, role, molecular_state, compartment)
+);
+CREATE INDEX participant_reverse ON kg.participant (entity_id, reaction_id);
+
+-- Correct a proposition by issuing a new stable identity. Display labels may change.
+CREATE FUNCTION kg.reject_identity_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'identity is immutable' USING ERRCODE = '23514';
+END;
+$$;
+CREATE TRIGGER immutable_entity BEFORE UPDATE OF id, stable_id, kind, taxon OR DELETE
+    ON kg.entity FOR EACH ROW EXECUTE FUNCTION kg.reject_identity_change();
+CREATE TRIGGER immutable_assertion BEFORE UPDATE OR DELETE
+    ON kg.assertion FOR EACH ROW EXECUTE FUNCTION kg.reject_identity_change();
