@@ -62,9 +62,11 @@ CREATE TABLE kg.mapping_candidate (
     kind kg.kind NOT NULL,
     taxon_key integer NOT NULL,
     entity_id bigint NOT NULL,
+    candidate_taxon_key integer NOT NULL,
+    CHECK (taxon_key = 0 OR taxon_key = candidate_taxon_key),
     FOREIGN KEY (identifier_id, mapping_release, status, kind, taxon_key)
         REFERENCES kg.entity_mapping (identifier_id, mapping_release, status, kind, taxon_key),
-    FOREIGN KEY (entity_id, kind, taxon_key) REFERENCES kg.entity (id, kind, taxon_key),
+    FOREIGN KEY (entity_id, kind, candidate_taxon_key) REFERENCES kg.entity (id, kind, taxon_key),
     PRIMARY KEY (identifier_id, mapping_release, entity_id)
 );
 
@@ -156,7 +158,7 @@ CREATE TABLE kg.assertion (
     CHECK (sign_rule <> 'required' OR sign IS NOT NULL),
     CHECK (sign_rule <> 'none' OR sign IS NULL),
     CHECK (CASE WHEN predicate = 'modifies'
-        THEN num_nonnulls(sequence_ref, residue, site, after_state, mechanism, target_state) = 6
+        THEN num_nonnulls(sequence_ref, residue, site, after_state, mechanism, target_state) = 6 AND target_state <> after_state
         ELSE num_nonnulls(sequence_ref, residue, site, after_state) = 0 END),
     UNIQUE NULLS NOT DISTINCT (source_id, target_id, predicate, scope_id, sign,
         mechanism, source_state, target_state, sequence_ref, residue, site, after_state)

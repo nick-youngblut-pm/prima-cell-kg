@@ -42,8 +42,8 @@ def test_alias_history(graph: Database) -> None:
         VALUES ('alias','shared','r1','protein',1,true);
         INSERT INTO kg.entity_mapping VALUES
         (1,'protein',NULL,1,'v1','crosswalk','r1','ambiguous',2);
-        INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id)
-        VALUES (1,'v1','protein',1,1), (1,'v1','protein',1,3);
+        INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id,candidate_taxon_key)
+        VALUES (1,'v1','protein',1,1,1), (1,'v1','protein',1,3,1);
         INSERT INTO kg.entity_mapping VALUES
         (1,'protein',1,1,'v2','crosswalk','r2','resolved');
         UPDATE kg.entity SET display_name = 'renamed' WHERE id = 1
@@ -63,7 +63,7 @@ def test_alias_history(graph: Database) -> None:
     rejects(
         graph,
         """INSERT INTO kg.mapping_candidate
-        (identifier_id,mapping_release,kind,taxon_key,entity_id) VALUES (1,'v1','protein',1,2)""",
+        (identifier_id,mapping_release,kind,taxon_key,entity_id,candidate_taxon_key) VALUES (1,'v1','protein',1,2,1)""",
     )
     for entity, taxon, version in [(6, 1, "v3"), (1, 2, "v3"), (3, 1, "v1")]:
         rejects(
@@ -316,8 +316,8 @@ def test_incomplete_sets(graph: Database) -> None:
             VALUES ('local','alias','r1','protein',1);
             INSERT INTO kg.entity_mapping VALUES
                 (1,'protein',NULL,1,'v1','lookup','r1','ambiguous',2);
-            INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id)
-                VALUES (1,'v1','protein',1,1);
+            INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id,candidate_taxon_key)
+                VALUES (1,'v1','protein',1,1,1);
             SET CONSTRAINTS ALL IMMEDIATE
         """)
     with pytest.raises(psycopg.errors.CheckViolation), graph.transaction():
@@ -359,3 +359,26 @@ def test_registry(graph: Database) -> None:
             None,
         ),
     )
+
+
+def test_unknown_source_taxon(graph: Database) -> None:
+    graph.execute("""
+        INSERT INTO kg.entity(stable_id,kind,taxon,display_name) VALUES ('other','protein',2,'shared');
+        INSERT INTO kg.identifier(namespace,accession,source_release,kind)
+        VALUES ('alias','shared','r1','protein');
+        INSERT INTO kg.entity_mapping VALUES
+        (1,'protein',NULL,0,'v1','crosswalk','r1','ambiguous',2);
+        INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id,candidate_taxon_key)
+        VALUES (1,'v1','protein',0,1,1), (1,'v1','protein',0,8,2);
+        SET CONSTRAINTS ALL IMMEDIATE
+    """)
+    assert graph.execute(
+        "SELECT candidate_taxon_key FROM kg.mapping_candidate ORDER BY 1"
+    ).fetchall() == [(1,), (2,)]
+    with pytest.raises(psycopg.errors.CheckViolation), graph.transaction():
+        graph.execute("""
+            INSERT INTO kg.assertion(stable_id,predicate,source_id,source_kind,target_id,target_kind,
+                scope_id,is_symmetric,sign_rule,mechanism,target_state,sequence_ref,residue,site,after_state)
+            VALUES ('no-change','modifies',1,'protein',2,'protein','rest',false,'none',
+                'phosphorylation','native','isoform-1','S',52,'native')
+        """)
