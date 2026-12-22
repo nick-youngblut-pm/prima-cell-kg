@@ -7,7 +7,7 @@ from typing import Literal
 
 import psycopg
 
-from prima_cell_kg.schema import Database, upgrade, verify_revision
+from prima_cell_kg.schema import Database, upgrade, verify_ledger
 
 type Missing = Literal["unknown", "unreported", "inapplicable", "withheld"]
 
@@ -65,7 +65,8 @@ def store_context(
     if terms.keys() & missing.keys():
         raise ValueError("a dimension cannot be both reported and missing")
     with connection.transaction():
-        verify_revision(connection, "working", "w004_context")
+        if verify_ledger(connection) not in {"w004_context", "w005_lineage"}:
+            raise RuntimeError("Unsupported context revision")
         try:
             with connection.transaction():
                 row = connection.execute(
