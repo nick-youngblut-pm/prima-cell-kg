@@ -84,10 +84,13 @@ class Intent:
 
 @dataclass(frozen=True)
 class Attempt:
+    """State is scheduler evidence. Only output_digest denotes verified bytes."""
+
     intent: Intent
     job_id: str | None
     state: State = "unknown"
     output_digest: str | None = None
+    expected_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -112,13 +115,16 @@ class Inspector(Protocol):
         For Batch, inspect the recorded project, region and intended job ID.
         Verify backend identity and request metadata independently. Report
         conflicting staged results even if the scheduler forgot the job.
+        Report pre-execution cancellation as cancelled. After execution starts,
+        use failed and account for usage from an independent final receipt.
         """
         ...
 
 
-def reconcile(attempt: Attempt, backend: Inspector) -> Attempt:
-    """Reconnect by attempt after a lost acknowledgement. Never submit here."""
-    matches = backend.lookup(attempt.intent, attempt.job_id)
+def _record(
+    attempt: Attempt, backend: Inspector, matches: tuple[Observation, ...]
+) -> Attempt:
+    """Bind the scheduler evidence independently of staging availability."""
     _require(len(matches) == 1, "missing or ambiguous submission")
     (job,) = matches
     _require(
@@ -133,27 +139,50 @@ def reconcile(attempt: Attempt, backend: Inspector) -> Attempt:
             backend.lookup(attempt.intent, job.job_id) == matches,
             "ambiguous discovered ID",
         )
-    _require(
-        job.state in ("pending", "running", "succeeded", "failed"), "unknown outcome"
-    )
     if attempt.state in ("succeeded", "failed", "cancelled"):
         _require(job.state == attempt.state, "terminal state changed")
-    if job.state == "succeeded":
+    if attempt.state == "running":
+        _require(
+            job.state in ("running", "succeeded", "failed"), "execution already started"
+        )
+    expected = attempt.expected_digest or job.expected_digest
+    if expected is None and job.staged is not None:
+        expected = sha256(job.staged).hexdigest()
+    return replace(
+        attempt, job_id=job.job_id, state=job.state, expected_digest=expected
+    )
+
+
+def _verify(record: Attempt, job: Observation) -> Attempt:
+    if record.state == "succeeded":
         if job.staged is None:
             raise Hold("missing output")
         digest = sha256(job.staged).hexdigest()
         _require(
-            job.expected_digest == digest and attempt.output_digest in (None, digest),
+            job.expected_digest == record.expected_digest == digest
+            and record.output_digest in (None, digest),
             "output mismatch",
         )
-    else:
-        _require(
-            job.staged is None
-            and job.expected_digest is None
-            and attempt.output_digest is None,
-            "conflicting output",
-        )
-    return Attempt(job.intent, job.job_id, job.state, job.expected_digest)
+        return replace(record, output_digest=digest)
+    _require(
+        record.state in ("pending", "running", "failed", "cancelled"), "unknown outcome"
+    )
+    _require(
+        job.staged is None
+        and job.expected_digest is None
+        and record.expected_digest is None
+        and record.output_digest is None,
+        "conflicting output",
+    )
+    return record
+
+
+def reconcile(attempt: Attempt, backend: Inspector) -> Attempt:
+    """Inspect one job and verify artifacts. Cancellation needs a separate receipt."""
+    matches = backend.lookup(attempt.intent, attempt.job_id)
+    record = _record(attempt, backend, matches)
+    _require(record.state != "cancelled", "independent cancellation required")
+    return _verify(record, matches[0])
 
 
 @dataclass(frozen=True)
@@ -355,15 +384,18 @@ class MemoryAccounting:
             return "cancelled"
         return "reserved"
 
-    def check(self, manifest: Manifest, now: int) -> Exposure:
+    def _active(self, run: Run, now: int) -> None:
         _require(
-            manifest.run == self.run
+            run == self.run
             and now < self.expires_at
             and self.evidence_current
             and "model" in self.ceilings
             and self.ceilings["model"].units > 0,
             "scope or accounting unavailable",
         )
+
+    def check(self, manifest: Manifest, now: int) -> Exposure:
+        self._active(manifest.run, now)
         _require(
             tuple(a.intent for a in manifest.attempts)
             == tuple(i for i, _ in self.reserved.values())
@@ -407,17 +439,21 @@ class MemoryAccounting:
         return Exposure(self.expires_at, tuple(balances))
 
     def reserve(self, manifest: Manifest, intent: Intent, now: int) -> bool:
-        balances = self.check(manifest, now).balances
+        self._active(manifest.run, now)
         grant = self.grants.get(intent.work.name)
         if grant is None or grant.work != intent.work:
             raise Hold("outside approved scope")
+        existing = self.reserved.get(intent.attempt_id)
+        if existing is not None:
+            _require(existing == (intent, grant.maximum), "conflicting replay")
+            return False
+        balances = self.check(manifest, now).balances
         prior = [a for a in manifest.attempts if a.intent.work == intent.work]
         _require(
             len(prior) < grant.max_attempts
             and all(a.state in ("failed", "cancelled") for a in prior),
             "duplicate work or attempt limit",
         )
-        _require(intent.attempt_id not in self.reserved, "duplicate attempt")
         for balance in balances:
             if balance.route == intent.work.route:
                 _require(
@@ -544,17 +580,15 @@ class MemoryStore:
             current, replace(manifest, attempts=attempts, preparing=None)
         )
 
-    def _observe(self, run: Run, attempt: Attempt) -> Attempt:
-        if attempt.state in ("unknown", "cancelled") and not self._backend.lookup(
-            attempt.intent, attempt.job_id
-        ):
-            status = self._accounting.reservation(run, attempt.intent)
-            _require(
-                status == "cancelled" and attempt.output_digest is None,
-                "missing submission",
-            )
-            return replace(attempt, state="cancelled")
-        return reconcile(attempt, self._backend)
+    def _confirmed_cancel(self, run: Run, attempt: Attempt) -> Attempt:
+        _require(
+            attempt.state in ("unknown", "pending", "cancelled")
+            and attempt.output_digest is None
+            and attempt.expected_digest is None
+            and self._accounting.reservation(run, attempt.intent) == "cancelled",
+            "missing submission or cancellation evidence",
+        )
+        return replace(attempt, state="cancelled")
 
     def _inspect(self, current: Checkpoint) -> Checkpoint:
         self._guard(current)
@@ -566,11 +600,17 @@ class MemoryStore:
         except Hold as exc:
             problems.append(exc)
         for attempt in current.manifest.attempts:
+            record = attempt
             try:
-                observed.append(self._observe(current.manifest.run, attempt))
+                matches = self._backend.lookup(attempt.intent, attempt.job_id)
+                if matches:
+                    record = _record(attempt, self._backend, matches)
+                    record = _verify(record, matches[0])
+                if not matches or record.state == "cancelled":
+                    record = self._confirmed_cancel(current.manifest.run, record)
             except Hold as exc:
-                observed.append(attempt)
                 problems.append(exc)
+            observed.append(record)
         if tuple(observed) != current.manifest.attempts:
             current = self._write(
                 current, replace(current.manifest, attempts=tuple(observed))

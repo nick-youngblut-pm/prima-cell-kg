@@ -210,7 +210,7 @@ def test_unresolved_submission_holds_even_unrelated_work(
     with pytest.raises(Hold):
         store.recover(current)
     with pytest.raises(Hold):
-        store.dispatch(current, BATCH)
+        store.dispatch(store.read(current.lease), BATCH)
     assert len(env.ledger.reserved) == 1
 
 
@@ -462,3 +462,93 @@ def test_verified_results_survive_a_hold(env: Fixture, hold: str) -> None:
     with pytest.raises(Hold, match="terminal"):
         store.dispatch(takeover, SLURM)
     assert len(env.backend.jobs) == 1
+
+
+@pytest.mark.parametrize("staged", [None, b"wrong"])
+def test_scheduler_success_remains_pinned_until_output_verifies(
+    env: Fixture, staged: bytes | None
+) -> None:
+    store = env.store()
+    env.backend.lose_ack = True
+    current = acquire(store)
+    with pytest.raises(Hold, match="lost"):
+        store.dispatch(current, SLURM)
+    job = env.backend.jobs[0]
+    digest = sha256(b"done").hexdigest()
+    success = replace(job, state="succeeded", expected_digest=digest, staged=staged)
+    env.backend.jobs[0] = success
+    with pytest.raises(Hold, match="missing output|output mismatch"):
+        store.recover(store.read(current.lease))
+    env.now = 10
+    takeover = acquire(store, "scheduled")
+    (observed,) = takeover.manifest.attempts
+    assert observed.job_id == job.job_id
+    assert observed.state == "succeeded"
+    assert observed.expected_digest == digest
+    assert observed.output_digest is None
+    env.backend.jobs[0] = replace(job, state="failed")
+    with pytest.raises(Hold, match="terminal"):
+        store.dispatch(takeover, SLURM)
+    env.backend.jobs[0] = replace(success, staged=b"done")
+    recovered = store.recover(takeover)
+    assert recovered.manifest.attempts[0].output_digest == digest
+    assert len(env.ledger.reserved) == len(env.backend.jobs) == 1
+
+
+@pytest.mark.parametrize("retained", [True, False])
+def test_queued_cancellation_needs_independent_zero_charge(
+    env: Fixture, retained: bool
+) -> None:
+    store = env.store()
+    current = store.dispatch(acquire(store), SLURM)
+    job = env.backend.jobs.pop()
+    if retained:
+        env.backend.jobs.append(replace(job, state="cancelled"))
+    with pytest.raises(Hold, match="cancellation"):
+        store.dispatch(current, SLURM)
+    key = job.intent.attempt_id
+    env.ledger.cancelled.add(key)
+    env.now = 10
+    fresh = acquire(store, "scheduled")
+    with pytest.raises(Hold, match="unverified"):
+        store.recover(fresh)
+    env.ledger.settled[key] = Amount(0)
+    retry = store.dispatch(fresh, SLURM)
+    assert retry.manifest.attempts[0].state == "cancelled"
+    assert retry.manifest.attempts[1].state == "pending"
+    assert (
+        Balance("slurm", CAPS["slurm"], Amount(300, 30), 1)
+        in retry.manifest.last_budget
+    )
+
+
+@pytest.mark.parametrize("conflict", ["started", "output", "duplicate"])
+def test_contradictory_cancellation_cannot_release_charge(
+    env: Fixture, conflict: str
+) -> None:
+    store = env.store()
+    current = store.dispatch(acquire(store), SLURM)
+    job = env.backend.jobs[0]
+    if conflict == "started":
+        env.backend.jobs[0] = replace(job, state="running")
+        current = store.recover(current)
+    if conflict == "duplicate":
+        env.backend.jobs.append(job)
+    env.backend.jobs[0] = replace(
+        job, state="cancelled", staged=b"done" if conflict == "output" else None
+    )
+    env.ledger.cancelled.add(job.intent.attempt_id)
+    env.ledger.settled[job.intent.attempt_id] = Amount(0)
+    with pytest.raises(Hold, match="execution|output|ambiguous"):
+        store.dispatch(current, SLURM)
+    assert len(env.ledger.reserved) == 1
+
+
+def test_exact_replay_is_idempotent_but_conflicting_reuse_holds(env: Fixture) -> None:
+    manifest = Manifest(RUN, NOTES)
+    intent = Intent(SLURM, uuid4())
+    assert env.ledger.reserve(manifest, intent, 0)
+    assert not env.ledger.reserve(manifest, intent, 1)
+    with pytest.raises(Hold, match="conflicting replay"):
+        env.ledger.reserve(manifest, replace(intent, work=BATCH), 1)
+    assert env.ledger.reserved == {intent.attempt_id: (intent, Amount(300, 30))}
