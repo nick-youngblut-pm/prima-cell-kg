@@ -24,6 +24,7 @@ CREATE TABLE kg.admission_batch (
     code_review_sha256 public.rights_digest NOT NULL,
     evidence_review_sha256 public.rights_digest NOT NULL,
     policy_sha256 public.rights_digest NOT NULL,
+    rules_sha256 public.rights_digest NOT NULL,
     scope_id kg.label NOT NULL,
     run_id kg.label NOT NULL,
     audience kg.label NOT NULL,
@@ -54,7 +55,6 @@ CREATE TABLE kg.admission_change (
     CHECK (evidence_id = version_sha256),
     CHECK (evidence_id IS NOT NULL OR previous_sha256 IS NOT NULL),
     UNIQUE (resource, record_id, batch_id),
-    UNIQUE (batch_id, assertion_id, artifact_id, locator, reporting_id),
     UNIQUE (resource, record_id, version_sha256),
     UNIQUE NULLS NOT DISTINCT (resource, record_id, previous_sha256),
     FOREIGN KEY (batch_id, resource, artifact_id, reporting_id)
@@ -64,6 +64,8 @@ CREATE TABLE kg.admission_change (
     FOREIGN KEY (evidence_id, assertion_id, artifact_id, locator, reporting_id)
         REFERENCES kg.evidence (stable_id, assertion_id, artifact_id, locator, reporting_id)
 );
+CREATE UNIQUE INDEX batch_observation ON kg.admission_change
+    (batch_id, assertion_id, artifact_id, locator, reporting_id) WHERE evidence_id IS NOT NULL;
 CREATE INDEX change_batch ON kg.admission_change (batch_id, assertion_id);
 CREATE INDEX change_predecessor ON kg.admission_change (previous_sha256);
 
@@ -119,7 +121,9 @@ CREATE VIEW kg.changed_assertion WITH (security_invoker = true) AS
 CREATE TABLE kg.admission_rejection (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     staged_sha256 public.rights_digest NOT NULL,
-    review_sha256 public.rights_digest NOT NULL,
+    stage text NOT NULL DEFAULT 'admission' CHECK (stage IN ('projection', 'admission')),
+    review_sha256 public.rights_digest,
+    CHECK ((stage = 'projection') = (review_sha256 IS NULL)),
     reason text NOT NULL CHECK (reason IN ('invalid','ineligible','integrity')),
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );

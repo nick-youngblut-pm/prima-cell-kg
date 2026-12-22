@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from prima_cell_kg.admission import parse_changes
+from prima_cell_kg.admission import _check_expansion, parse_changes, review_strength
 
 PRECISION = {
     "ci_low": "-0.01",
@@ -143,3 +143,28 @@ def test_invalid_null(value: object) -> None:
 def test_bad_observation_metadata(changes: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         parse_changes(staged(dict(FIRST, report=REPORT | changes)))
+
+
+def test_projection_limits() -> None:
+    with pytest.raises(ValueError, match="Too many changes"):
+        parse_changes(staged(*([{}] * 10_001)))
+    _check_expansion(100_000)
+    with pytest.raises(ValueError, match="expanded sample"):
+        _check_expansion(100_001)
+
+
+def test_reviewed_fields() -> None:
+    report = dict(
+        REPORT, experiment_ids=["study"], stance="qualified_null", precision=PRECISION
+    )
+    observation = parse_changes(staged(dict(FIRST, report=report)))[0].report
+    assert observation
+    expected = json.loads(review_strength(observation))
+    assert expected.pop("experiment_ids") == ["study"]
+    for key, value in PRECISION.items():
+        assert expected.pop(key) == value
+    assert expected == {
+        key: value
+        for key, value in report.items()
+        if key not in ("experiment_ids", "precision")
+    }

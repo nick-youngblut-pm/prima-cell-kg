@@ -12,7 +12,24 @@ Only this service may insert admission records. Producers supply staged bytes an
 cannot write working tables, approve scopes or record verdicts. The service loads
 the current run, adapter, source bytes and retained reviews independently.
 
-Call project_batch before review. Submit the same Inputs to admit after review.
+Call project_batch before review on an idle connection. A failed projection
+records stage 'projection' with no review digest. Admission failures record
+stage 'admission'. Only the staged digest and bounded diagnostics are retained.
+Limit a delta to 10,000 rows and 100,000 expanded sample rows before review.
+Each nontraceable report contributes one expanded row.
+Use review_strength on the independently reconstructed Observation, including
+resolved experiment IDs. Access pins reporting rights and the mapping digest
+pins origin rights. Exclude both Access.policy_version and the standing
+Adapter.rules_sha256 across all scopes authorized under those rules.
+
+Submit the same Inputs to admit after review. Keep retry histories in their
+original scopes. For a ledger with other model scopes, retrieve every negative
+evidence review and its matching adapter into Inputs.other_denials. Admission
+checks these records against the locked protected ledger. Link denials for the
+same reporting resource in manifest.notes.reviews and correct every dispute.
+Without retained records even an unrelated opaque denial requires a hold.
+Code verdicts use distinct routeless rules scopes and their own retry policy.
+
 A missing report is an explicit withdrawal with the previous version and claim.
 Inputs are deltas. Omitting a record leaves its last version in force.
 Use one reporting release (source and source_bytes) and one pinned observation
@@ -36,6 +53,8 @@ and the observation ancestry before grouping or publication.
 
 import json
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from hashlib import sha256
@@ -55,6 +74,7 @@ from prima_cell_kg.evidence_review import (
     Readers,
     Review,
     Row,
+    _require_correction,
 )
 from prima_cell_kg.lineage import trace_artifacts
 from prima_cell_kg.rights import Artifact, Operation, Use, assess_rights
@@ -80,6 +100,13 @@ class Observation:
     ci_high: Decimal | None
     margin_low: Decimal | None
     margin_high: Decimal | None
+
+
+def review_strength(report: Observation) -> str:
+    """Encode all report fields for blind comparison, including exact bounds."""
+    return json.dumps(
+        asdict(report), sort_keys=True, separators=(",", ":"), default=str
+    )
 
 
 @dataclass(frozen=True)
@@ -221,6 +248,8 @@ def parse_changes(payload: bytes) -> tuple[Change, ...]:
     rows = root["rows"]
     if root["schema"] != "association-v1" or type(rows) is not list or not rows:
         raise ValueError("Unknown schema or empty batch")
+    if len(rows) > 10_000:
+        raise ValueError("Too many changes")
     result: list[Change] = []
     for item in rows:
         row = _fields(item, "record", "previous", "assertion", "locator", "report")
@@ -259,6 +288,7 @@ class Inputs:
     origin: Artifact
     previous_reviews: tuple[Review, ...] = ()
     previous_adapters: tuple[Adapter, ...] = ()
+    other_denials: tuple[tuple[Review, Adapter], ...] = ()
 
 
 def _digest(*parts: object) -> str:
@@ -315,9 +345,7 @@ class _Entry:
                 if key.publication_id is None or not key.experiments:
                     raise ValueError("Unknown or unlinked publication")
                 caveats += f"/{report.independence}/{report.publication}"
-            strength = (
-                f"{report.epistemic_status}/{report.stance}/{report.quality_rule}"
-            )
+            strength = review_strength(report)
         claim = Claim(
             key.source,
             key.target,
@@ -349,6 +377,11 @@ class _Entry:
         )
 
 
+def _check_expansion(rows: int) -> None:
+    if rows > 100_000:
+        raise ValueError("Too many expanded sample rows")
+
+
 def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
     changes = parse_changes(inputs.staged)
     if sha256(inputs.source_bytes).hexdigest() != inputs.source.file_sha256:
@@ -361,10 +394,8 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
             SELECT i.record, s.resource, f.id AS artifact_id, a.id AS assertion_id,
                    x.stable_id AS source, y.stable_id AS target,
                    a.predicate, a.sign, a.sign_rule, a.scope_id AS scope,
-                   c.state <> 'specified' OR NOT EXISTS (
-                       SELECT FROM kg.context_term t
-                       WHERE t.context_id = c.id AND t.state = 'reported'
-                   ) AS missing, c.design::text AS design,
+                   kg.match_context(c.stable_id,c.stable_id) <> 'exact' AS missing,
+                   c.design::text AS design,
                    jsonb_build_array(encode(c.digest, 'hex'), x.kind, x.taxon,
                      y.kind, y.taxon, a.mechanism, a.source_state, a.target_state,
                      a.sequence_ref, a.residue, a.site, a.after_state)::text AS qualifiers,
@@ -410,20 +441,22 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
     # Resolve implicit selections before hashing. The exact staged bytes
     # and the canonical stored selection are both covered by the review.
     pins = trace_artifacts(db, inputs.origin.artifact_id)
-    available = {
-        str(r[0])
-        for r in db.execute(
-            """
-        SELECT DISTINCT e.stable_id FROM kg.experiment e
+    available = {}
+    for experiment, count in db.execute(
+        """
+        SELECT DISTINCT e.stable_id, e.sample_count FROM kg.experiment e
         JOIN kg.artifact_experiment ae ON ae.experiment_id = e.id
         JOIN kg.artifact a ON a.id = ae.artifact_id
         WHERE a.stable_id = ANY(%s) LIMIT 1001
         """,
-            ([pin.artifact_id for pin in pins],),
-        )
-    }
+        ([pin.artifact_id for pin in pins],),
+    ):
+        if type(count) is not int:
+            raise ValueError("Invalid sample count")
+        available[str(experiment)] = count
     entries = []
     mappings = []
+    expanded = 0
     for change, key in zip(changes, identities, strict=True):
         report = change.report
         if report and report.independence == "traceable":
@@ -436,9 +469,13 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
             if (
                 not selected
                 or len(available) > 1000
-                or not available.issuperset(selected)
+                or not set(selected) <= available.keys()
             ):
                 raise ValueError("Select the contributing experiments")
+            expanded += sum(available[name] for name in selected)
+        elif report:
+            expanded += 1
+        _check_expansion(expanded)
         mapping = (
             change.assertion,
             key.source,
@@ -483,7 +520,7 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
 
 def project_batch(db: Database, inputs: Inputs) -> Batch:
     """Construct the exact target for independent synthetic review."""
-    with db.transaction():
+    with _attempt(db, inputs, None):
         verify_revision(db, "working")
         return _project(db, inputs)[0]
 
@@ -493,7 +530,7 @@ def cutoff(db: Database) -> int:
     with db.transaction():
         verify_revision(db, "working")
         row = db.execute(
-            "SELECT coalesce(max(id), 0) FROM kg.admission_batch"
+            "SELECT coalesce(max(batch_id), 0) FROM kg.admission_change"
         ).fetchone()
     if row is None or type(row[0]) is not int:
         raise ValueError("Unavailable cutoff")
@@ -536,17 +573,67 @@ def _eligible(db: Database, inputs: Inputs, entries: list[_Entry]) -> None:
         WHERE f.stable_id = ANY(%s) AND (
             EXISTS (SELECT FROM kg.artifact_supersession s WHERE s.previous_id = f.id)
             OR EXISTS (SELECT FROM kg.artifact_exclusion x
-                       WHERE x.artifact_id = f.id AND x.policy_sha256 = %s)
+                       WHERE x.artifact_id = f.id AND x.policy_sha256 IN (%s,%s))
         )
     """,
             (
                 origins + [item.artifact.artifact_id for item in reporting.findings],
                 inputs.access.policy_version,
+                inputs.adapter.rules_sha256,
             ),
         ).fetchone()
         is not None
     ):
         raise PermissionError("Excluded or superseded input")
+
+
+def _check_other_scopes(
+    db: Database, inputs: Inputs, batch: Batch, manifest: Manifest
+) -> None:
+    # The protected ledger stores digests, not locators or proposal text. Match
+    # every negative before using retained records to decide which ones apply.
+    required = set(
+        db.execute(
+            """
+        SELECT v.scope_id, v.record_digest, v.subject, v.kind, v.decision
+        FROM authority.verdict v JOIN authority.route r USING (scope_id)
+        WHERE r.route = 'model' AND v.scope_id <> %s AND v.decision <> 'accept'
+        """,
+            (batch.access.scope_id,),
+        )
+    )
+    retained: set[tuple[str, str, str, str, str]] = set()
+    for prior, adapter in inputs.other_denials:
+        if prior.batch.adapter_sha256 != adapter.digest:
+            raise ValueError("Mismatched retained adapter")
+        digest = prior.digest
+        retained.update(
+            (prior.batch.access.scope_id, digest, subject, kind, decision)
+            for subject, kind, decision in prior.verdicts()
+            if decision != "accept"
+        )
+    if retained != required:
+        raise PermissionError("Incomplete cross-scope review history")
+
+    for prior, adapter in inputs.other_denials:
+        if any(p.component == "adapter" for p in prior.inspection.problems) and (
+            inputs.adapter.executable_digest == adapter.executable_digest
+        ):
+            raise ValueError("Uncorrected adapter from another scope")
+        pair = db.execute(
+            """
+            SELECT old.resource = current_source.resource FROM public.source_release old
+            CROSS JOIN public.source_release current_source
+            WHERE old.artifact_id = %s AND current_source.artifact_id = %s
+            """,
+            (prior.batch.source.artifact_id, batch.source.artifact_id),
+        ).fetchone()
+        if pair is None:
+            raise PermissionError("Unresolved earlier reporting resource")
+        if pair[0]:
+            _require_correction(prior, batch)
+            if prior.digest not in manifest.notes.reviews:
+                raise PermissionError("Missing linked rejection from another scope")
 
 
 def _changes(db: Database, entries: list[_Entry]) -> list[_Entry]:
@@ -583,17 +670,20 @@ def _changes(db: Database, entries: list[_Entry]) -> list[_Entry]:
 
 
 def _write(
-    db: Database, entries: list[_Entry], code: CodeReview, review: Review
+    db: Database,
+    key: _Identity,
+    entries: list[_Entry],
+    code: CodeReview,
+    review: Review,
 ) -> None:
     batch = review.batch
-    key = entries[0].identity
     receipt = db.execute(
         """
         INSERT INTO kg.admission_batch
             (batch_sha256, staged_sha256, adapter_sha256, mapping_sha256, diff_sha256,
              code_review_sha256, evidence_review_sha256, policy_sha256, scope_id,
-             run_id, audience, artifact_id, resource, reporting_id)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id
+             run_id, audience, artifact_id, resource, reporting_id, rules_sha256)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id
     """,
         (
             batch.digest,
@@ -610,9 +700,12 @@ def _write(
             key.artifact_id,
             key.resource,
             batch.source.artifact_id,
+            code.adapter.rules_sha256,
         ),
     ).fetchone()
     assert receipt is not None
+    if not entries:
+        return  # Keep a replay receipt without advancing the evidence cutoff.
     sampled = set(review.sample.selected)
     individual = set(review.sample.individual)
     reports = []
@@ -705,9 +798,43 @@ def _write(
 def _lock_ledger(db: Database) -> None:
     # One connection holds all locks through commit. A working-only database
     # fails here, before any admission writes or reads of protected controls.
+    db.execute("SELECT pg_catalog.pg_advisory_xact_lock_shared(735856, 1)")
     verify_revision(db, "working")
     verify_revision(db, "protected")
     db.execute("SELECT kg.lock_admission()")
+
+
+@contextmanager
+def _attempt(db: Database, inputs: Inputs, review: Review | None) -> Iterator[None]:
+    if db.info.transaction_status != TransactionStatus.IDLE:
+        raise ValueError("Admission must own its transaction")
+    try:
+        with db.transaction():
+            db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            db.execute("SET LOCAL row_security = off")
+            yield
+    except (ValueError, PermissionError, LookupError, IntegrityError) as exc:
+        if type(inputs.staged) is not bytes:
+            raise
+        reason = "invalid"
+        if isinstance(exc, PermissionError):
+            reason = "ineligible"
+        elif isinstance(exc, IntegrityError):
+            reason = "integrity"
+        with db.transaction():
+            db.execute(
+                """
+                INSERT INTO kg.admission_rejection (staged_sha256,review_sha256,reason,stage)
+                VALUES (%s,%s,%s,%s)
+            """,
+                (
+                    sha256(inputs.staged).hexdigest(),
+                    review.digest if review else None,
+                    reason,
+                    "admission" if review else "projection",
+                ),
+            )
+        raise
 
 
 def admit(
@@ -722,14 +849,29 @@ def admit(
     Replaying a committed batch rechecks authority and leaves later changes
     intact. An edited payload needs new review and the current predecessor.
     """
-    if db.info.transaction_status != TransactionStatus.IDLE:
-        raise ValueError("Admission must own its transaction")
-    try:
-        with db.transaction():
-            db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            db.execute("SET LOCAL row_security = off")
-            _lock_ledger(db)
-            batch, entries = _project(db, inputs)
+    with _attempt(db, inputs, review):
+        _lock_ledger(db)
+        batch, entries = _project(db, inputs)
+        verify_adapter(
+            Readers(db, db),
+            manifest,
+            inputs.adapter,
+            batch,
+            code,
+            review,
+            previous=inputs.previous_reviews,
+            previous_adapters=inputs.previous_adapters,
+        )
+        _eligible(db, inputs, entries)
+        _check_other_scopes(db, inputs, batch, manifest)
+        replay = db.execute(
+            "SELECT 1 FROM kg.admission_batch WHERE batch_sha256 = %s",
+            (batch.digest,),
+        ).fetchone()
+        if replay is None:
+            _write(db, entries[0].identity, _changes(db, entries), code, review)
+            db.execute("SET CONSTRAINTS kg.check_admission_change IMMEDIATE")
+            # Recheck expiring grants after all potentially blocking writes.
             verify_adapter(
                 Readers(db, db),
                 manifest,
@@ -741,38 +883,4 @@ def admit(
                 previous_adapters=inputs.previous_adapters,
             )
             _eligible(db, inputs, entries)
-            replay = db.execute(
-                "SELECT 1 FROM kg.admission_batch WHERE batch_sha256 = %s",
-                (batch.digest,),
-            ).fetchone()
-            if replay is None and (pending := _changes(db, entries)):
-                _write(db, pending, code, review)
-                db.execute("SET CONSTRAINTS kg.check_admission_change IMMEDIATE")
-                # Recheck expiring grants after all potentially blocking writes.
-                verify_adapter(
-                    Readers(db, db),
-                    manifest,
-                    inputs.adapter,
-                    batch,
-                    code,
-                    review,
-                    previous=inputs.previous_reviews,
-                    previous_adapters=inputs.previous_adapters,
-                )
-                _eligible(db, inputs, entries)
-            return cutoff(db)
-    except (ValueError, PermissionError, LookupError, IntegrityError) as exc:
-        reason = "invalid"
-        if isinstance(exc, PermissionError):
-            reason = "ineligible"
-        elif isinstance(exc, IntegrityError):
-            reason = "integrity"
-        with db.transaction():
-            db.execute(
-                """
-                INSERT INTO kg.admission_rejection (staged_sha256,review_sha256,reason)
-                VALUES (%s,%s,%s)
-            """,
-                (sha256(inputs.staged).hexdigest(), review.digest, reason),
-            )
-        raise
+        return cutoff(db)

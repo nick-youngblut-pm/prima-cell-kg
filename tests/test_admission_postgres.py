@@ -1,5 +1,6 @@
 """Authenticated review, transactional failure and reproducible cutoffs."""
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
@@ -13,10 +14,18 @@ from prima_cell_kg.adapter_validation import (
     record_adapter_evidence,
     record_code_review,
 )
-from prima_cell_kg.admission import Inputs, _lock_ledger, admit, cutoff, project_batch
+from prima_cell_kg.admission import (
+    Inputs,
+    Observation,
+    _lock_ledger,
+    admit,
+    cutoff,
+    project_batch,
+    review_strength,
+)
 from prima_cell_kg.checkpoint import Manifest
 from prima_cell_kg.context import store_context
-from prima_cell_kg.evidence import group_reports, load_reports
+from prima_cell_kg.evidence import Stance, group_reports, load_reports
 from prima_cell_kg.evidence_review import (
     Access,
     Agent,
@@ -35,7 +44,7 @@ from prima_cell_kg.schema import upgrade, verify_revision
 from tests import test_authority
 from tests.test_adapter_validation import evaluate, implementation
 from tests.test_adapter_validation_postgres import approve_rules, checkpoint
-from tests.test_admission import FIRST, REPORT, SECOND, staged
+from tests.test_admission import FIRST, PRECISION, REPORT, SECOND, staged
 from tests.test_evidence_review import BATCH
 from tests.test_evidence_review_postgres import Sessions
 
@@ -93,6 +102,13 @@ def graph(logins: Sessions) -> Sessions:
     upgrade(db, "protected", protected_admin=db.info.user)
     upgrade(db, "working", "w004_context")
     store_context(db, "rest", terms={"taxon": "toy"}, design="observational")
+    store_context(
+        db,
+        "partial",
+        terms={"taxon": "toy"},
+        missing={"cell_line": "unknown"},
+        design="observational",
+    )
     upgrade(db, "working")
     for pin in (SOURCE, OTHER, ORIGIN):
         db.execute(
@@ -139,7 +155,7 @@ def graph(logins: Sessions) -> Sessions:
         INSERT INTO kg.assertion
           (stable_id,predicate,source_id,source_kind,target_id,target_kind,scope_id,
            is_symmetric,sign_rule,mechanism,source_state,target_state,sequence_ref,residue,site,after_state)
-        VALUES ('modified','modifies',1,'protein',2,'protein','rest',false,'none',
+        VALUES ('modified','modifies',1,'protein',2,'protein','partial',false,'none',
                 'transfer','active','native','ref','S',7,'modified');
         INSERT INTO kg.assertion_artifact
         VALUES (1,1,'alpha','atlas'),(1,1,'beta','atlas'),(2,1,'corrected','atlas'),
@@ -152,12 +168,29 @@ def graph(logins: Sessions) -> Sessions:
 def reconstruct(source: Artifact, locator: str) -> Claim:
     assert source in (SOURCE, OTHER) and locator.encode() in ORIGINAL
     sign = 1 if locator.encode() + b":+" in ORIGINAL else -1
-    caveats, strength = "activity/rest", "observed/support/assay-v1"
-    if locator == "alpha":
-        # Reconstruct the corrected interpretation of the original report.
-        strength = "observed/inconclusive/assay-v1"
-    if locator == "mention":
-        caveats += "/publication_only/p1"
+    citation = locator == "mention"
+    caveats = "activity/rest" + ("/publication_only/p1" if citation else "")
+    strength = review_strength(
+        Observation(
+            source_form="study",
+            study_design="observational",
+            method="direct",
+            epistemic_status="observed",
+            quality_rule="assay-v1",
+            quality_assessment="pass",
+            sample_size=1,
+            experiment_ids=() if citation else ("shared",),
+            readout="activity",
+            conditions="rest",
+            independence="publication_only" if citation else "traceable",
+            publication="p1" if citation else None,
+            stance=Stance.INCONCLUSIVE if locator == "alpha" else Stance.SUPPORT,
+            ci_low=None,
+            ci_high=None,
+            margin_low=None,
+            margin_high=None,
+        )
+    )
     if locator == "retired":
         caveats = strength = "withdrawal"
     return Claim(
@@ -197,7 +230,13 @@ def inspect(batch: Batch, sample: Sample) -> Inspection:
 
 
 def prepare(
-    graph: Sessions, payload: bytes, *, persist: bool = True, source: Artifact = SOURCE
+    graph: Sessions,
+    payload: bytes,
+    *,
+    persist: bool = True,
+    source: Artifact = SOURCE,
+    reader: Callable[[Artifact, str], Claim] = reconstruct,
+    rules: str | None = None,
 ) -> Attempt:
     db, reviewer = graph["owner"], graph["reviewer"]
     access = Access(
@@ -219,11 +258,13 @@ def prepare(
         "SELECT authority.allow_route(%s,'model',10,0,'meter',60)", (access.scope_id,)
     )
     adapter = implementation(replace(BATCH, access=access, source=source))
+    if rules is not None:
+        adapter = replace(adapter, rules_sha256=rules)
     approve_rules(graph, adapter)
     inputs = Inputs(access, source, ORIGINAL, payload, adapter, origin=ORIGIN)
     batch = project_batch(db, inputs)
     code = evaluate(adapter, batch)
-    review = simulate_review(batch, reconstruct, inspect)
+    review = simulate_review(batch, reader, inspect)
     if persist:
         record_code_review(reviewer, Readers(db, db), batch, code)
         record_adapter_evidence(reviewer, Readers(db, db), adapter, review, code=code)
@@ -248,16 +289,17 @@ def test_atomic_lifecycle(graph: Sessions) -> None:
     first = prepare(graph, payload)
     inputs, manifest, code, review = first
     modification = staged(dict(FIRST, assertion="modified", locator="site"))
-    proposal = project_batch(db, replace(inputs, staged=modification)).rows[0].proposal
-    assert proposal == Claim(
+    row = project_batch(db, replace(inputs, staged=modification)).rows[0]
+    assert row.missing_context
+    assert row.proposal == Claim(
         "x",
         "y",
         "modifies",
         None,
-        "rest",
+        "partial",
         "site",
         "activity/rest",
-        "observed/support/assay-v1",
+        reconstruct(SOURCE, "beta").strength,
         "transfer",
         "active",
         "native",
@@ -266,6 +308,19 @@ def test_atomic_lifecycle(graph: Sessions) -> None:
         7,
         "modified",
     )
+    for invalid in (
+        staged(FIRST, dict(SECOND, report=dict(REPORT, cells=[1]))),
+        staged(FIRST, dict(SECOND, assertion="absent")),
+    ):
+        with pytest.raises(ValueError):
+            project_batch(db, replace(inputs, staged=invalid))
+        assert db.execute(
+            """
+            SELECT review_sha256, reason FROM kg.admission_rejection
+            WHERE staged_sha256 = %s AND stage = 'projection'
+        """,
+            (sha256(invalid).hexdigest(),),
+        ).fetchall() == [(None, "invalid")]
     for bad in (
         replace(inputs, staged=staged(FIRST, dict(SECOND, cells=[1]))),
         replace(inputs, staged=staged(FIRST, dict(SECOND, assertion="absent"))),
@@ -299,7 +354,21 @@ def test_atomic_lifecycle(graph: Sessions) -> None:
         admit(db, *duplicate)
     assert cutoff(db) == 0
     assert db.execute("SELECT * FROM kg.evidence").fetchall() == []
-    assert db.execute("SELECT count(*) FROM kg.admission_rejection").fetchone() == (11,)
+    assert db.execute(
+        "SELECT count(*) FROM kg.admission_rejection WHERE stage='admission'"
+    ).fetchone() == (11,)
+    standing = sha256(b"excluded rules").hexdigest()
+    db.execute(
+        """
+        INSERT INTO kg.artifact_exclusion(policy_sha256,artifact_id,reason)
+        SELECT %s,id,'excluded' FROM kg.artifact WHERE stable_id = 'panel'
+    """,
+        (standing,),
+    )
+    for _ in range(2):
+        excluded = prepare(graph, payload, rules=standing)
+        with pytest.raises(PermissionError, match="Excluded"):
+            admit(db, *excluded)
 
     with (
         test_authority.connect(db.info.dbname, db.info.user) as other,
@@ -320,7 +389,8 @@ def test_atomic_lifecycle(graph: Sessions) -> None:
     reports = load_reports(db, frozenset(original.values()))
     assert len(group_reports(list(reports.values())).groups) == 1
     explicit = dict(SECOND, report=dict(REPORT, experiment_ids=["shared"]))
-    assert admit(db, *prepare(graph, staged(explicit))) == at
+    noop = prepare(graph, staged(explicit))
+    assert admit(db, *noop) == at
     with pytest.raises(ValueError, match="contributing"):
         prepare(
             graph, staged(dict(SECOND, report=dict(REPORT, experiment_ids=["outside"])))
@@ -407,6 +477,22 @@ def test_atomic_lifecycle(graph: Sessions) -> None:
         (end,),
     ).fetchall() == [("p1",)]
 
+    def retiring(source: Artifact, locator: str) -> Claim:
+        return replace(
+            reconstruct(source, locator), caveats="withdrawal", strength="withdrawal"
+        )
+
+    renumbered = staged(
+        dict(SECOND, previous=original["beta"], report=None),
+        dict(SECOND, record="d"),
+    )
+    moved = admit(db, *prepare(graph, renumbered, reader=retiring))
+    assert moved > end and admit(db, *noop) == moved
+    assert db.execute(
+        "SELECT stable_id FROM kg.admitted_at(%s) WHERE locator = 'beta'", (moved,)
+    ).fetchall() == [(population(db, moved)["beta"],)]
+    assert population(db, moved)["beta"] != original["beta"]
+
     mirror = prepare(graph, staged(SECOND), source=OTHER)
     end = admit(db, *mirror)
     ids = frozenset(
@@ -432,3 +518,65 @@ def test_atomic_lifecycle(graph: Sessions) -> None:
     with pytest.raises(PermissionError, match="admission rights"):
         admit(db, *prepare(graph, staged(SECOND), source=OTHER))
     assert cutoff(db) == end
+
+    decision(db, 3, True)
+    decision(db, 3, True, ORIGIN)
+    _check_quarantine_and_retry(graph, end)
+
+
+def _check_quarantine_and_retry(graph: Sessions, before: int) -> None:
+    db = graph["owner"]
+    head = db.execute("""
+        SELECT version_sha256 FROM kg.admission_change
+        WHERE record_id='a' AND evidence_id IS NULL
+    """).fetchone()
+    assert head is not None
+    row = dict(FIRST, previous=head[0], locator="corrected", assertion="down")
+    wrong = staged(dict(row, report=dict(REPORT, quality_assessment="fail")))
+    inputs, manifest, code, quarantine = prepare(graph, wrong)
+    assert quarantine.comparisons[0].differences == ("strength",)
+    with pytest.raises(PermissionError):
+        admit(db, inputs, manifest, code, quarantine)
+
+    # A separately approved scope cannot silently drop or override the dispute.
+    def disagree(source: Artifact, locator: str) -> Claim:
+        claim = reconstruct(source, locator)
+        return replace(claim, strength=claim.strength.replace('"pass"', '"fail"'))
+
+    other, record, accepted, evidence = prepare(graph, wrong, reader=disagree)
+    assert not evidence.comparisons[0].differences
+    with pytest.raises(PermissionError, match="cross-scope"):
+        admit(db, other, record, accepted, evidence)
+    other = replace(other, other_denials=((quarantine, inputs.adapter),))
+    with pytest.raises(ValueError, match="Uncorrected disputed"):
+        admit(db, other, record, accepted, evidence)
+    assert cutoff(db) == before
+
+    for changes in (
+        {"sample_size": 2},
+        {"independence": "unknown"},
+        {"precision": PRECISION},
+    ):
+        altered = replace(inputs, staged=staged(dict(row, report=REPORT | changes)))
+        comparison = simulate_review(project_batch(db, altered), reconstruct, inspect)
+        assert comparison.comparisons[0].differences == ("strength",)
+    retry = replace(
+        inputs,
+        staged=staged(row),
+        previous_reviews=(quarantine,),
+        previous_adapters=(inputs.adapter,),
+    )
+    batch = project_batch(db, retry)
+    fixed = simulate_review(batch, reconstruct, inspect)
+    record_adapter_evidence(
+        graph["reviewer"],
+        Readers(db, db),
+        retry.adapter,
+        fixed,
+        code=code,
+        previous=retry.previous_reviews,
+        previous_adapters=retry.previous_adapters,
+    )
+    history = replace(manifest.notes, reviews=(*manifest.notes.reviews, fixed.digest))
+    after = admit(db, retry, replace(manifest, notes=history), code, fixed)
+    assert after > before and "corrected" in population(db, after)
