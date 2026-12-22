@@ -60,7 +60,9 @@ Require a separate infrastructure allowance and change approval for setup.
 Include backup, storage, transfer, restore, monitoring and idle costs. Pin the
 private image by digest, record the worker conversion digest and bind each
 workload to its own short-lived identity. Scope Secret Manager access to
-the named credential version's intended consumer. Never put credential
+a dedicated ingestion credential. Request only its pinned version through
+the private API. Test access with a synthetic credential and verify denial
+for all other identities. Never put credential
 contents, service keys or static database passwords in configuration or logs.
 
 - Use a private network with no public SQL endpoint. Require encrypted
@@ -88,7 +90,10 @@ contents, service keys or static database passwords in configuration or logs.
 - In the separate authority database, an independent administrator installs
   the versioned `001_authority.sql` once as dedicated owner through the
   protected installer. Verify the migration version and script digest.
-  Use its owner-only enrollment interface for the producer, reviewer,
+  Create the producer IAM database user solely to bind a login name and
+  role ID. Grant it neither instance connection nor IAM login permissions
+  nor database CONNECT. Verify actual connection attempts fail.
+  Use the owner-only enrollment interface for the producer, reviewer,
   approver and accountant. Record authenticated logins, role IDs, distinct
   producer and reviewer model identities and versions, the accountable
   approver and policy version. Never use run state as the authority store.
@@ -102,7 +107,7 @@ including writes, deletes, grant changes and role assumption.
 | --- | --- |
 | Producer (main agent) | Submit bounded requests and edit separate run state only. No database or bucket access here. |
 | External worker | Pull approved registry images and create unique staging objects. No database access. |
-| Ingestion | Insert into working `staging.candidate`. |
+| Ingestion | Read the dedicated managed credential and approved staging objects. Insert into working `staging.candidate`. |
 | Independent reviewer | Record verdicts through the authority interface using separately scoped review material. |
 | Designated approver | Approve scope, routes and candidate digest through authority functions only. |
 | Accountant | Read authority exposure, scope, route, reservation and receipt. Reserve and settle only through authority functions. |
@@ -110,6 +115,11 @@ including writes, deletes, grant changes and role assumption.
 | Builder | Read authorized frozen objects. Load only a closed generation via separately approved temporary access, then revoke. |
 | Reader and sibling reader | Each connects only to its own database and selects its `sdk.projection`. |
 | Provisioner | Approved infrastructure changes only. No standing application data access. |
+
+Batch limits are proposals only. The recovery workload needs a separately
+approved submitter, runtime identity, job and account-use grants, logging,
+registry pull and staging paths. Keep Batch closed until those bindings,
+paths, denials and accounting have been verified under its recovery plan.
 
 Use separate restricted buckets per audience and rights partition, uniform
 access and public access prevention. Restrict create and get to exact
@@ -169,11 +179,18 @@ isolate the target, revoke bindings and drain sessions before investigating.
    workers have no SQL path in this design. Before transfer, the owner must
    approve and verify the external cluster link to the VPC (VPN or private
    interconnect), DNS, firewall and private API routing for storage and
-   registry. Verify private SQL routing and DNS inside the VPC separately.
-   All paths remain pending. Deny other routes and
+   registry. Require owner-approved workload identity federation with exact
+   issuer, audience and subject binding to the worker account. Test private
+   routing for token exchange and scoped impersonation, and denial for a
+   different cluster principal. Hold if keyless authentication is unavailable.
+   Within the VPC verify private SQL routing and DNS separately. Require
+   private API paths for staging reads by ingestion and publisher, release
+   writes by publisher, release reads by builder and credential retrieval by
+   ingestion. All paths remain pending. Deny other routes and
    model transfers by default. Verify rights including commercial use and
    provider transfer before admitting any source. Test a tiny synthetic
-   upload and authorized read, compare size and digest, verify wrong-prefix,
+   worker upload and authorized reads by ingestion and publisher. Compare
+   size and digest, verify wrong-prefix,
    wrong-identity, overwrite and delete denials, then arrange approved cleanup.
 4. **Connection.** From each approved origin verify private routing, encrypted
    connector negotiation and `SELECT session_user, current_user, current_database()`.
@@ -188,13 +205,15 @@ isolate the target, revoke bindings and drain sessions before investigating.
    restricted catalog outside immutable manifests. Separate evaluation and
    inference. Activate only after membership, exclusion, digest, SDK parity
    and denial checks. On retirement block new opens, honor holds, drain and
-   revoke before removing only the verified exclusive copy. On withdrawal
+   revoke, then verify the frozen manifest, all referenced objects, checksums
+   and reconstruction dependencies. Block deletion if anything is missing or
+   unverifiable. Remove only the verified exclusive copy. On withdrawal
    invalidate sessions and caches immediately. Restore only with current
    rights and exact parity from frozen artifacts. Test working backups and
    point-in-time recovery separately.
 
 Run `uv run --locked pytest tests/test_development.py -m 'not postgres'` for
 offline checks. Follow the [disposable PostgreSQL instructions](../README.md#postgresql-checks)
-for rollback-only grant tests. These check local permissions with synthetic
-roles in one database at a time. Real logins, network paths, token renewal,
+for grant tests. Each case creates and drops a unique test database and
+rolls back the grants and synthetic roles inside it. Real logins, network paths, token renewal,
 provider policies, accounting administration and deployment remain pending.

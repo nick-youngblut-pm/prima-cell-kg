@@ -12,7 +12,7 @@ release_prefix = "" # one segment without a trailing slash, for create and get
 retention_seconds = 0 # the irreversible lock requires separate approval
 registry = ""
 managed_credential_version = 0
-managed_credential_name = ""
+managed_credential_name = "" # dedicated to ingestion only
 max_parallel_jobs = 0
 max_attempts = 0
 

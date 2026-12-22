@@ -169,6 +169,8 @@ def development_plan(
     databases = _distinct(
         config["databases"], set(_CONNECTIONS), r"[a-z][a-z0-9_]{0,62}"
     )
+    if {"postgres", "template0", "template1"} & set(databases.values()):
+        raise ValueError("Application databases required")
     accounts = _distinct(config["accounts"], _ACCOUNTS, _PROJECT)
     logins = {duty: f"{account}@{project}.iam" for duty, account in accounts.items()}
     if any(len(login) > 63 for login in logins.values()):
@@ -185,6 +187,7 @@ def development_plan(
         "managed_credential": {
             "project": project,
             "name": config["managed_credential_name"],
+            "consumer": "ingestion",
             "version": config["managed_credential_version"],
         },
         "service_accounts": {
@@ -209,13 +212,13 @@ def development_plan(
                 "bucket": config["staging_bucket"],
                 "object_prefix": config["staging_prefix"] + "/",
                 "create": "worker",
-                "get": "publisher",
+                "get": ["ingestion", "publisher"],
             },
             "release": {
                 "bucket": config["release_bucket"],
                 "object_prefix": config["release_prefix"] + "/",
                 "create": "publisher",
-                "get": "builder",
+                "get": ["builder"],
                 "if_generation_match": 0,
                 "retention_seconds": config["retention_seconds"],
                 "retention_lock": "pending separate approval",

@@ -1,7 +1,10 @@
 """Private configuration contract using only synthetic inputs."""
 
+import os
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import psycopg
 import pytest
@@ -51,6 +54,7 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert result["project"] == PROJECT
     assert result["project_flag"] == f"--project={PROJECT}"
     assert result["managed_credential"]["project"] == PROJECT
+    assert result["managed_credential"]["consumer"] == "ingestion"
     assert result["network"].startswith(f"projects/{PROJECT}/")
     assert result["registry"].startswith(f"test-region-docker.pkg.dev/{PROJECT}/")
     database = result["sql"]
@@ -66,13 +70,13 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
             "bucket": "test-staging-bucket",
             "object_prefix": "test-staging-prefix/",
             "create": "worker",
-            "get": "publisher",
+            "get": ["ingestion", "publisher"],
         },
         "release": {
             "bucket": "test-release-bucket",
             "object_prefix": "test-release-prefix/",
             "create": "publisher",
-            "get": "builder",
+            "get": ["builder"],
             "if_generation_match": 0,
             "retention_seconds": 10,
             "retention_lock": "pending separate approval",
@@ -143,6 +147,9 @@ def test_no_plan_on_mismatch(
         ('"test-sibling-reader"', '"test-reader"'),
         ('"test-release-bucket"', '"test-staging-bucket"'),
         ('"sibling"', '"snapshot"'),
+        ('"snapshot"', '"postgres"'),
+        ('"working"', '"template0"'),
+        ('"authority"', '"template1"'),
         ('"snapshot"', '"a/b"'),
         ('"test-instance"', '"other-project:region:instance"'),
         ('"test-release-prefix"', '""'),
@@ -176,6 +183,25 @@ def test_independent_inputs(settings: Path, pin: Path) -> None:
         plan(settings, pin)
 
 
+@pytest.fixture
+def application_db() -> Iterator[psycopg.Connection[tuple[object, ...]]]:
+    """Exercise database ACLs away from the test server's maintenance database."""
+    dsn = os.environ.get("TEST_DATABASE_URL")
+    if not dsn:
+        pytest.fail("Set TEST_DATABASE_URL or select -m 'not postgres'")
+    name = "test_" + uuid4().hex
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            with (
+                psycopg.connect(dsn, dbname=name) as connection,
+                connection.transaction(force_rollback=True),
+            ):
+                yield connection
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+
+
 @pytest.mark.postgres
 @pytest.mark.parametrize(
     ("tier", "allowed"),
@@ -187,13 +213,13 @@ def test_independent_inputs(settings: Path, pin: Path) -> None:
     ],
 )
 def test_database_grants(
-    db: psycopg.Connection[tuple[object, ...]],
+    application_db: psycopg.Connection[tuple[object, ...]],
     settings: Path,
     pin: Path,
     tier: str,
     allowed: set[str],
 ) -> None:
-    # Each parameter uses one isolated, rolled-back database transaction.
+    db = application_db
     settings.write_text(
         settings.read_text().replace(f'"{tier}"', f'"{db.info.dbname}"')
     )
