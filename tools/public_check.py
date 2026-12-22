@@ -79,42 +79,5 @@ if __name__ == "__main__":
         if reason := violation(result.stdout):
             sys.exit(f"Output withheld. Check for {reason} locally.")
         if result.returncode:
-            for name in (
-                "test_upgrade_preserves_pins_and_constraints",
-                "test_trace_assertion_and_exclude_study",
-                "test_pooled_inputs_and_rights",
-                "test_no_mutating_or_incomplete_lineage",
-                "test_history",
-                "test_concurrent_cycle",
-                "test_shared_parent_and_staging_table",
-                "test_primary_input_covers_multiple_experiments",
-                "test_reference_input_and_declared_order",
-                "test_late_publication",
-                "test_reject_unknown_and_filtered_history",
-                "test_revision_changes_before_traversal",
-                "test_context_writer_blocks_migration",
-                "test_unbound_scopes_block_upgrade",
-                "test_fixture_scopes",
-                "test_missing_is_never_universal",
-                "test_exact_scope",
-                "test_component_digest_and_missing_actions",
-                "test_combination_replay",
-                "test_source_and_technical_variants",
-                "test_confounding_requires_flag",
-                "test_missing_source_values",
-                "test_units_across_batches",
-                "test_invalid_exposures",
-                "test_scope_integrity",
-                "test_histories_packaged",
-                "test_empty_target",
-                "test_seeded_upgrade",
-                "test_protected_requires_both_roles",
-                "test_stale_snapshot_cannot_mix_histories",
-                "test_revision_changes_between_preflight_and_assessment",
-                "test_revision_security_is_a_hold",
-                "test_search_path_must_match_requested_namespace",
-            ):
-                if b"::" + name.encode() in result.stdout:
-                    print(name)
             sys.exit("Validation failed. Reproduce the check locally.")
         print("Validation and output scan passed.")

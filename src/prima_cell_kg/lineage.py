@@ -63,6 +63,6 @@ def trace_artifacts(
         pins = tuple(cursor)
     if not pins:
         raise LookupError("Unknown artifact, incomplete visibility or changed revision")
-    if len(pins) > MAX_ARTIFACTS:
+    if len(pins) > limit:
         raise ValueError("Artifact traversal exceeds the limit")
     return pins
