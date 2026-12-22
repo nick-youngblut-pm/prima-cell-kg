@@ -1,0 +1,778 @@
+"""Transactional admission of synthetic, normalized associations.
+
+This offline integration requires both independently migrated tracks in one
+disposable PostgreSQL database. The working migration alone installs no
+protected objects. The development topology separates these databases and
+cannot use this transaction until a cross-database transaction boundary and
+access path have been independently verified. Never grant ownership to a
+producer or reader to bridge that gap.
+
+Use a dedicated trusted writer with full ledger visibility and an idle connection.
+Only this service may insert admission records. Producers supply staged bytes and
+cannot write working tables, approve scopes or record verdicts. The service loads
+the current run, adapter, source bytes and retained reviews independently.
+
+Call project_batch before review. Submit the same Inputs to admit after review.
+A missing report is an explicit withdrawal with the previous version and claim.
+Inputs are deltas. Omitting a record leaves its last version in force.
+Use one reporting release (source and source_bytes) and one pinned observation
+artifact (origin) per batch. Pre-register their joint assertion links and locators.
+The review sees the reporting release. Origin bytes stay outside this interface.
+A publication_only observation references a publication stable ID and requires
+every linked experiment in the authorized observation ancestry.
+It contributes coverage only. A traceable observation uses a null publication
+and selects the contributing experiment IDs in sorted order. Only an artifact
+with one ancestral experiment permits implicit selection. Quality and sample
+size belong to the immutable observation. Apply the quality rule when scoring.
+
+For candidate freeze, capture cutoff(connection) and read kg.admitted_at(cutoff)
+within a consistent snapshot. It returns kg.evidence rows with stable_id equal
+to the immutable version digest. kg.admission_change joins versions to source
+record IDs, predecessor versions and batch receipts, including withdrawals.
+kg.changed_assertion lists both sides of corrections. Filter the population
+again by current rights, scope and exclusions on both the reporting release
+and the observation ancestry before grouping or publication.
+"""
+
+import json
+import re
+from dataclasses import asdict, dataclass, field, replace
+from decimal import Decimal
+from hashlib import sha256
+
+from psycopg import IntegrityError
+from psycopg.pq import TransactionStatus
+from psycopg.rows import class_row
+
+from prima_cell_kg.adapter_validation import Adapter, CodeReview, verify_adapter
+from prima_cell_kg.checkpoint import Manifest
+from prima_cell_kg.evidence import RULE, Stance, load_reports
+from prima_cell_kg.evidence_review import (
+    Access,
+    Batch,
+    Claim,
+    Database,
+    Readers,
+    Review,
+    Row,
+)
+from prima_cell_kg.lineage import trace_artifacts
+from prima_cell_kg.rights import Artifact, Operation, Use, assess_rights
+from prima_cell_kg.schema import verify_revision
+
+
+@dataclass(frozen=True)
+class Observation:
+    source_form: str
+    study_design: str
+    method: str
+    epistemic_status: str
+    quality_rule: str
+    quality_assessment: str
+    sample_size: int | None
+    experiment_ids: tuple[str, ...]
+    readout: str
+    conditions: str
+    independence: str
+    publication: str | None
+    stance: Stance
+    ci_low: Decimal | None
+    ci_high: Decimal | None
+    margin_low: Decimal | None
+    margin_high: Decimal | None
+
+
+@dataclass(frozen=True)
+class Change:
+    record: str
+    previous: str | None
+    assertion: str
+    locator: str
+    report: Observation | None
+
+
+def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate field")
+    return result
+
+
+def _fields(value: object, *keys: str) -> dict[str, object]:
+    if type(value) is not dict or value.keys() != set(keys):
+        raise ValueError("Unexpected or missing fields")
+    return value
+
+
+def _label(value: object) -> str:
+    if type(value) is not str or not re.fullmatch(
+        r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}", value
+    ):
+        raise ValueError("Expected a bounded identifier")
+    return value
+
+
+def _choice(value: object, *allowed: str) -> str:
+    if type(value) is not str or value not in allowed:
+        raise ValueError("Unknown observation category")
+    return value
+
+
+def _number(value: object) -> Decimal:
+    # Fixed-point decimal strings avoid rounding a wide interval into a null.
+    if type(value) is not str or not re.fullmatch(
+        r"-?(0|[1-9][0-9]{0,11})(\.[0-9]{1,12})?", value
+    ):
+        raise ValueError("Expected a bounded decimal")
+    return Decimal(value)
+
+
+def _observation(value: object) -> Observation:
+    fields = _fields(
+        value,
+        "source_form",
+        "study_design",
+        "method",
+        "epistemic_status",
+        "quality_rule",
+        "quality_assessment",
+        "sample_size",
+        "experiment_ids",
+        "readout",
+        "conditions",
+        "stance",
+        "precision",
+        "independence",
+        "publication",
+    )
+    independence = _choice(
+        fields["independence"], "traceable", "publication_only", "unknown"
+    )
+    selected = fields["experiment_ids"]
+    if type(selected) is not list or len(selected) > 1000:
+        raise ValueError("Expected an experiment ID array")
+    experiments = tuple(_label(value) for value in selected)
+    if experiments != tuple(sorted(set(experiments))) or (
+        experiments and independence != "traceable"
+    ):
+        raise ValueError("Invalid experiment selection")
+    size = fields["sample_size"]
+    if size is not None and (type(size) is not int or not 1 <= size <= 2147483647):
+        raise ValueError("Invalid sample size")
+    publication = fields["publication"]
+    if (independence == "publication_only") != (publication is not None):
+        raise ValueError("Expected a publication exactly for citation-only coverage")
+    status = _choice(fields["epistemic_status"], "observed", "inferred", "hypothesis")
+    # Stance on the report's own proposition. Opposition is query-relative.
+    stance = Stance(
+        _choice(fields["stance"], "support", "qualified_null", "inconclusive")
+    )
+    if status == "hypothesis" and stance != Stance.INCONCLUSIVE:
+        raise ValueError("A hypothesis cannot vote")
+    low = high = left = right = None
+    if fields["precision"] is not None:
+        stats = _fields(
+            fields["precision"], "ci_low", "ci_high", "margin_low", "margin_high"
+        )
+        low, high = _number(stats["ci_low"]), _number(stats["ci_high"])
+        left, right = _number(stats["margin_low"]), _number(stats["margin_high"])
+        if low > high or not left < 0 < right:
+            raise ValueError("Invalid precision bounds")
+    if stance == Stance.NULL and not (
+        low is not None
+        and high is not None
+        and left is not None
+        and right is not None
+        and left <= low <= high <= right
+    ):
+        raise ValueError("Unqualified null")
+    return Observation(
+        _choice(fields["source_form"], "curated", "study", "analysis"),
+        _choice(
+            fields["study_design"], "observational", "interventional", "unreported"
+        ),
+        _choice(fields["method"], "direct", "inference", "interpretation"),
+        status,
+        _label(fields["quality_rule"]),
+        _choice(fields["quality_assessment"], "pass", "fail", "unavailable"),
+        size,
+        experiments,
+        _label(fields["readout"]),
+        _label(fields["conditions"]),
+        independence,
+        _label(publication) if publication is not None else None,
+        stance,
+        low,
+        high,
+        left,
+        right,
+    )
+
+
+def parse_changes(payload: bytes) -> tuple[Change, ...]:
+    """Decode a versioned JSON delta. Reject the entire input on any bad row."""
+    if type(payload) is not bytes:
+        raise ValueError("Expected staged bytes")
+    try:
+        raw = json.loads(payload.decode("utf-8"), object_pairs_hook=_object)
+    except RecursionError as exc:
+        raise ValueError("Excessive nesting") from exc
+    root = _fields(raw, "schema", "rows")
+    rows = root["rows"]
+    if root["schema"] != "association-v1" or type(rows) is not list or not rows:
+        raise ValueError("Unknown schema or empty batch")
+    result: list[Change] = []
+    for item in rows:
+        row = _fields(item, "record", "previous", "assertion", "locator", "report")
+        record = _label(row["record"])
+        if result and result[-1].record >= record:
+            raise ValueError("Expected unique records in ID order")
+        previous = row["previous"]
+        if previous is not None and (
+            type(previous) is not str or not re.fullmatch("[0-9a-f]{64}", previous)
+        ):
+            raise ValueError("Invalid predecessor")
+        report = None if row["report"] is None else _observation(row["report"])
+        if report is None and previous is None:
+            raise ValueError("Withdrawal requires a predecessor")
+        result.append(
+            Change(
+                record,
+                previous,
+                _label(row["assertion"]),
+                _label(row["locator"]),
+                report,
+            )
+        )
+    return tuple(result)
+
+
+@dataclass(frozen=True)
+class Inputs:
+    """Trusted pins and current bytes, independently retrieved for each attempt."""
+
+    access: Access
+    source: Artifact
+    source_bytes: bytes = field(repr=False)
+    staged: bytes = field(repr=False)
+    adapter: Adapter
+    origin: Artifact
+    previous_reviews: tuple[Review, ...] = ()
+    previous_adapters: tuple[Adapter, ...] = ()
+
+
+def _digest(*parts: object) -> str:
+    raw = json.dumps(parts, sort_keys=True, separators=(",", ":"), default=str)
+    return sha256(raw.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class _Identity:
+    record: str
+    resource: str
+    artifact_id: int
+    assertion_id: int
+    source: str
+    target: str
+    predicate: str
+    sign: int | None
+    sign_rule: str
+    scope: str
+    missing: bool
+    design: str
+    qualifiers: str
+    mechanism: str | None
+    source_state: str | None
+    target_state: str | None
+    sequence_ref: str | None
+    residue: str | None
+    site: int | None
+    after_state: str | None
+    publication_id: int | None
+    experiments: list[str]
+
+
+@dataclass(frozen=True)
+class _Entry:
+    change: Change
+    identity: _Identity
+    content: str
+    version: str
+
+    def review_row(self) -> Row:
+        row, key = self.change, self.identity
+        report = row.report
+        if report is None:
+            caveats = strength = "withdrawal"
+        else:
+            if (
+                key.design in ("observational", "interventional")
+                and key.design != report.study_design
+            ):
+                raise ValueError("Inconsistent study design")
+            caveats = f"{report.readout}/{report.conditions}"
+            if report.publication is not None:
+                if key.publication_id is None or not key.experiments:
+                    raise ValueError("Unknown or unlinked publication")
+                caveats += f"/{report.independence}/{report.publication}"
+            strength = (
+                f"{report.epistemic_status}/{report.stance}/{report.quality_rule}"
+            )
+        claim = Claim(
+            key.source,
+            key.target,
+            key.predicate,
+            key.sign,
+            key.scope,
+            row.locator,
+            caveats,
+            strength,
+            key.mechanism,
+            key.source_state,
+            key.target_state,
+            key.sequence_ref,
+            key.residue,
+            key.site,
+            key.after_state,
+        )
+        return Row(
+            row.record,
+            row.locator,
+            claim,
+            key.sign_rule,
+            "changed" if row.previous else "new",
+            # Only canonical assertions with resolved endpoints reach this path.
+            ambiguous=False,
+            missing_context=key.missing,
+            exception=row.previous is not None,
+            interpreted=report is not None and report.method == "interpretation",
+        )
+
+
+def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
+    changes = parse_changes(inputs.staged)
+    if sha256(inputs.source_bytes).hexdigest() != inputs.source.file_sha256:
+        raise ValueError("Changed source bytes")
+    # Resolve each exact assertion, scope and locator from immutable graph
+    # identities. Never accept a caller's projection, risk flags or sample.
+    with db.cursor(row_factory=class_row(_Identity)) as cursor:
+        cursor.execute(
+            """
+            SELECT i.record, s.resource, f.id AS artifact_id, a.id AS assertion_id,
+                   x.stable_id AS source, y.stable_id AS target,
+                   a.predicate, a.sign, a.sign_rule, a.scope_id AS scope,
+                   c.state <> 'specified' OR NOT EXISTS (
+                       SELECT FROM kg.context_term t
+                       WHERE t.context_id = c.id AND t.state = 'reported'
+                   ) AS missing, c.design::text AS design,
+                   jsonb_build_array(encode(c.digest, 'hex'), x.kind, x.taxon,
+                     y.kind, y.taxon, a.mechanism, a.source_state, a.target_state,
+                     a.sequence_ref, a.residue, a.site, a.after_state)::text AS qualifiers,
+                   a.mechanism, a.source_state, a.target_state,
+                   a.sequence_ref, a.residue, a.site, a.after_state,
+                   p.id AS publication_id,
+                   ARRAY(SELECT e.stable_id::text FROM kg.experiment_publication ep
+                         JOIN kg.experiment e ON e.id = ep.experiment_id
+                         WHERE ep.publication_id = p.id
+                         ORDER BY e.stable_id COLLATE "C") AS experiments
+            FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[]) WITH ORDINALITY
+                AS i(record, assertion, locator, publication, pos)
+            LEFT JOIN kg.publication p ON p.stable_id = i.publication
+            JOIN kg.assertion a ON a.stable_id = i.assertion
+            JOIN kg.entity x ON x.id = a.source_id
+            JOIN kg.entity y ON y.id = a.target_id
+            JOIN kg.context c ON c.stable_id = a.scope_id AND c.digest IS NOT NULL
+            JOIN kg.assertion_artifact o ON o.assertion_id = a.id AND o.locator = i.locator
+            JOIN kg.artifact f ON f.id = o.artifact_id
+            JOIN public.source_release s ON s.artifact_id = o.reporting_id
+            JOIN public.source_release origin ON origin.artifact_id = f.stable_id
+            WHERE s.artifact_id = %s AND s.release_version = %s AND s.file_sha256 = %s
+              AND origin.artifact_id = %s AND origin.release_version = %s
+              AND origin.file_sha256 = %s
+            ORDER BY i.pos
+        """,
+            (
+                [r.record for r in changes],
+                [r.assertion for r in changes],
+                [r.locator for r in changes],
+                [r.report.publication if r.report else None for r in changes],
+                inputs.source.artifact_id,
+                inputs.source.release_version,
+                inputs.source.file_sha256,
+                inputs.origin.artifact_id,
+                inputs.origin.release_version,
+                inputs.origin.file_sha256,
+            ),
+        )
+        identities = cursor.fetchall()
+    if len(identities) != len(changes):
+        raise ValueError("Missing canonical assertion, context or lineage")
+    # Resolve implicit selections before hashing. The exact staged bytes
+    # and the canonical stored selection are both covered by the review.
+    pins = trace_artifacts(db, inputs.origin.artifact_id)
+    available = {
+        str(r[0])
+        for r in db.execute(
+            """
+        SELECT DISTINCT e.stable_id FROM kg.experiment e
+        JOIN kg.artifact_experiment ae ON ae.experiment_id = e.id
+        JOIN kg.artifact a ON a.id = ae.artifact_id
+        WHERE a.stable_id = ANY(%s) LIMIT 1001
+        """,
+            ([pin.artifact_id for pin in pins],),
+        )
+    }
+    entries = []
+    mappings = []
+    for change, key in zip(changes, identities, strict=True):
+        report = change.report
+        if report and report.independence == "traceable":
+            selected = report.experiment_ids
+            if not selected and len(available) == 1:
+                selected = tuple(available)
+                change = replace(
+                    change, report=replace(report, experiment_ids=selected)
+                )
+            if (
+                not selected
+                or len(available) > 1000
+                or not available.issuperset(selected)
+            ):
+                raise ValueError("Select the contributing experiments")
+        mapping = (
+            change.assertion,
+            key.source,
+            key.target,
+            key.predicate,
+            key.sign,
+            key.sign_rule,
+            key.scope,
+            key.qualifiers,
+            key.experiments,
+        )
+        mappings.append(mapping)
+        content = _digest(
+            "observation-v1",
+            asdict(inputs.source),
+            asdict(inputs.origin),
+            mapping,
+            change.locator,
+            asdict(change.report) if change.report else None,
+        )
+        version = _digest(
+            "version-v1", key.resource, change.record, change.previous, content
+        )
+        entries.append(_Entry(change, key, content, version))
+    # Access pins the reporting decisions. Bind the independent observation
+    # rights chain to review as well, even when both versions remain allowed.
+    origin = assess_rights(db, inputs.origin, _use(inputs.access))
+    batch = Batch(
+        inputs.access,
+        inputs.source,
+        sha256(inputs.staged).hexdigest(),
+        inputs.adapter.run.revision,
+        inputs.adapter.digest,
+        "canonical-v1",
+        _digest("canonical-v1", mappings, [asdict(item) for item in origin.findings]),
+        _digest("delta-v1", [e.version for e in entries]),
+        tuple(e.review_row() for e in entries),
+        tuple(r.digest for r in inputs.previous_reviews),
+    )
+    return batch, entries
+
+
+def project_batch(db: Database, inputs: Inputs) -> Batch:
+    """Construct the exact target for independent synthetic review."""
+    with db.transaction():
+        verify_revision(db, "working")
+        return _project(db, inputs)[0]
+
+
+def cutoff(db: Database) -> int:
+    """Return a committed high water mark for kg.admitted_at, or zero if empty."""
+    with db.transaction():
+        verify_revision(db, "working")
+        row = db.execute(
+            "SELECT coalesce(max(id), 0) FROM kg.admission_batch"
+        ).fetchone()
+    if row is None or type(row[0]) is not int:
+        raise ValueError("Unavailable cutoff")
+    return row[0]
+
+
+def _use(access: Access) -> Use:
+    return Use(access.audience, frozenset({Operation.RETENTION, Operation.ADAPTATION}))
+
+
+def _eligible(db: Database, inputs: Inputs, entries: list[_Entry]) -> None:
+    use = _use(inputs.access)
+    reporting = assess_rights(db, inputs.source, use)
+    origin = assess_rights(db, inputs.origin, use)
+    if not reporting.allowed or not origin.allowed:
+        raise PermissionError("Insufficient admission rights")
+    pins = trace_artifacts(db, inputs.origin.artifact_id)
+    if pins != tuple(item.artifact for item in origin.findings):
+        raise ValueError("Inconsistent lineage")
+    # A paper can link several independent experiments. Never treat a
+    # convenient subset of them as the citation's complete provenance.
+    cited = {name for entry in entries for name in entry.identity.experiments}
+    origins = [pin.artifact_id for pin in pins]
+    if cited:
+        covered = db.execute(
+            """
+            SELECT DISTINCT e.stable_id FROM kg.experiment e
+            JOIN kg.artifact_experiment ae ON ae.experiment_id = e.id
+            JOIN kg.artifact a ON a.id = ae.artifact_id
+            WHERE e.stable_id = ANY(%s) AND a.stable_id = ANY(%s)
+            """,
+            (sorted(cited), origins),
+        )
+        if cited != {row[0] for row in covered}:
+            raise PermissionError("Publication outside authorized lineage")
+    if (
+        db.execute(
+            """
+        SELECT 1 FROM kg.artifact f
+        WHERE f.stable_id = ANY(%s) AND (
+            EXISTS (SELECT FROM kg.artifact_supersession s WHERE s.previous_id = f.id)
+            OR EXISTS (SELECT FROM kg.artifact_exclusion x
+                       WHERE x.artifact_id = f.id AND x.policy_sha256 = %s)
+        )
+    """,
+            (
+                origins + [item.artifact.artifact_id for item in reporting.findings],
+                inputs.access.policy_version,
+            ),
+        ).fetchone()
+        is not None
+    ):
+        raise PermissionError("Excluded or superseded input")
+
+
+def _changes(db: Database, entries: list[_Entry]) -> list[_Entry]:
+    heads = {
+        record: (version, content, assertion, evidence)
+        for record, version, content, assertion, evidence in db.execute(
+            """
+            SELECT DISTINCT ON (record_id)
+                record_id, version_sha256, content_sha256, assertion_id, evidence_id
+            FROM kg.admission_change
+            WHERE resource = %s AND record_id = ANY(%s)
+            ORDER BY record_id, batch_id DESC
+        """,
+            (entries[0].identity.resource, [e.change.record for e in entries]),
+        )
+    }
+    changed = []
+    for entry in entries:
+        item = entry.change
+        version, content, assertion, evidence = heads.get(
+            item.record, (None, None, None, None)
+        )
+        if version == entry.version:
+            continue
+        if version != item.previous:
+            raise ValueError("Stale predecessor")
+        if item.report is None and (
+            not evidence or assertion != entry.identity.assertion_id
+        ):
+            raise ValueError("Invalid withdrawal")
+        if entry.content != content:
+            changed.append(entry)
+    return changed
+
+
+def _write(
+    db: Database, entries: list[_Entry], code: CodeReview, review: Review
+) -> None:
+    batch = review.batch
+    key = entries[0].identity
+    receipt = db.execute(
+        """
+        INSERT INTO kg.admission_batch
+            (batch_sha256, staged_sha256, adapter_sha256, mapping_sha256, diff_sha256,
+             code_review_sha256, evidence_review_sha256, policy_sha256, scope_id,
+             run_id, audience, artifact_id, resource, reporting_id)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id
+    """,
+        (
+            batch.digest,
+            batch.staged_sha256,
+            batch.adapter_sha256,
+            batch.mapping_sha256,
+            batch.release_diff_sha256,
+            code.digest,
+            review.digest,
+            batch.access.policy_version,
+            batch.access.scope_id,
+            code.adapter.run.run_id,
+            batch.access.audience,
+            key.artifact_id,
+            key.resource,
+            batch.source.artifact_id,
+        ),
+    ).fetchone()
+    assert receipt is not None
+    sampled = set(review.sample.selected)
+    individual = set(review.sample.individual)
+    reports = []
+    changes = []
+    for entry in entries:
+        item, key = entry.change, entry.identity
+        report = item.report
+        coverage = (
+            "individual"
+            if item.record in individual
+            else "sample"
+            if item.record in sampled
+            else "batch"
+        )
+        changes.append(
+            (
+                entry.version,
+                entry.content,
+                key.resource,
+                item.record,
+                receipt[0],
+                key.artifact_id,
+                key.assertion_id,
+                item.locator,
+                item.previous,
+                entry.version if report else None,
+                coverage,
+                batch.source.artifact_id,
+            )
+        )
+        if report:
+            reports.append(
+                (
+                    entry.version,
+                    key.assertion_id,
+                    key.artifact_id,
+                    item.locator,
+                    report.source_form,
+                    report.study_design,
+                    report.method,
+                    report.epistemic_status,
+                    report.quality_rule,
+                    report.stance.value,
+                    report.ci_low,
+                    report.ci_high,
+                    report.margin_low,
+                    report.margin_high,
+                    report.readout,
+                    report.conditions,
+                    RULE,
+                    {
+                        "traceable": "selected experiments",
+                        "publication_only": "citation only",
+                        "unknown": "unresolved observation units",
+                    }[report.independence],
+                    report.independence,
+                    key.publication_id,
+                    batch.source.artifact_id,
+                    report.quality_assessment,
+                    report.sample_size,
+                    list(report.experiment_ids),
+                )
+            )
+    with db.cursor() as cursor:
+        if reports:
+            cursor.executemany(
+                """
+                INSERT INTO kg.evidence
+                   (stable_id, assertion_id, artifact_id, locator, source_form, study_design,
+                    method, epistemic_status, quality_rule, stance, ci_low, ci_high, margin_low,
+                    margin_high, readout, conditions, grouping_rule, grouping_reason, independence, publication_id, reporting_id,
+                    quality_assessment, sample_size, experiment_ids)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                        %s,%s,%s,%s,%s,%s,%s)
+            """,
+                reports,
+            )
+            load_reports(db, frozenset(e.version for e in entries if e.change.report))
+        cursor.executemany(
+            """
+            INSERT INTO kg.admission_change
+                (version_sha256,content_sha256,resource,record_id,batch_id,artifact_id,
+                 assertion_id,locator,previous_sha256,evidence_id,coverage,reporting_id)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        """,
+            changes,
+        )
+
+
+def _lock_ledger(db: Database) -> None:
+    # One connection holds all locks through commit. A working-only database
+    # fails here, before any admission writes or reads of protected controls.
+    verify_revision(db, "working")
+    verify_revision(db, "protected")
+    db.execute("SELECT kg.lock_admission()")
+
+
+def admit(
+    db: Database,
+    inputs: Inputs,
+    manifest: Manifest,
+    code: CodeReview,
+    review: Review,
+) -> int:
+    """Commit a complete delta or retain only a rejection receipt. Return cutoff.
+
+    Replaying a committed batch rechecks authority and leaves later changes
+    intact. An edited payload needs new review and the current predecessor.
+    """
+    if db.info.transaction_status != TransactionStatus.IDLE:
+        raise ValueError("Admission must own its transaction")
+    try:
+        with db.transaction():
+            db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            db.execute("SET LOCAL row_security = off")
+            _lock_ledger(db)
+            batch, entries = _project(db, inputs)
+            verify_adapter(
+                Readers(db, db),
+                manifest,
+                inputs.adapter,
+                batch,
+                code,
+                review,
+                previous=inputs.previous_reviews,
+                previous_adapters=inputs.previous_adapters,
+            )
+            _eligible(db, inputs, entries)
+            replay = db.execute(
+                "SELECT 1 FROM kg.admission_batch WHERE batch_sha256 = %s",
+                (batch.digest,),
+            ).fetchone()
+            if replay is None and (pending := _changes(db, entries)):
+                _write(db, pending, code, review)
+                db.execute("SET CONSTRAINTS kg.check_admission_change IMMEDIATE")
+                # Recheck expiring grants after all potentially blocking writes.
+                verify_adapter(
+                    Readers(db, db),
+                    manifest,
+                    inputs.adapter,
+                    batch,
+                    code,
+                    review,
+                    previous=inputs.previous_reviews,
+                    previous_adapters=inputs.previous_adapters,
+                )
+                _eligible(db, inputs, entries)
+            return cutoff(db)
+    except (ValueError, PermissionError, LookupError, IntegrityError) as exc:
+        reason = "invalid"
+        if isinstance(exc, PermissionError):
+            reason = "ineligible"
+        elif isinstance(exc, IntegrityError):
+            reason = "integrity"
+        with db.transaction():
+            db.execute(
+                """
+                INSERT INTO kg.admission_rejection (staged_sha256,review_sha256,reason)
+                VALUES (%s,%s,%s)
+            """,
+                (sha256(inputs.staged).hexdigest(), review.digest, reason),
+            )
+        raise

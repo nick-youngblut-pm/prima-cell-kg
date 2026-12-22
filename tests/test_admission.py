@@ -1,0 +1,145 @@
+"""Synthetic delta format and negative cases for each schema level."""
+
+import json
+from decimal import Decimal
+
+import pytest
+
+from prima_cell_kg.admission import parse_changes
+
+PRECISION = {
+    "ci_low": "-0.01",
+    "ci_high": "0.01",
+    "margin_low": "-0.1",
+    "margin_high": "0.1",
+}
+REPORT: dict[str, object] = {
+    "source_form": "study",
+    "study_design": "observational",
+    "method": "direct",
+    "epistemic_status": "observed",
+    "quality_rule": "assay-v1",
+    "quality_assessment": "pass",
+    "sample_size": 1,
+    "experiment_ids": [],
+    "readout": "activity",
+    "conditions": "rest",
+    "stance": "support",
+    "precision": None,
+    "independence": "traceable",
+    "publication": None,
+}
+FIRST: dict[str, object] = {
+    "record": "a",
+    "assertion": "up",
+    "previous": None,
+    "locator": "alpha",
+    "report": REPORT,
+}
+SECOND = dict(FIRST, record="b", locator="beta")
+
+
+def staged(*rows: dict[str, object]) -> bytes:
+    return json.dumps({"schema": "association-v1", "rows": rows}).encode()
+
+
+def test_precision_and_withdrawal() -> None:
+    report = dict(REPORT, stance="qualified_null", precision=PRECISION)
+    changes = parse_changes(
+        staged(dict(FIRST, report=report), dict(SECOND, previous="a" * 64, report=None))
+    )
+    assert changes[0].report and changes[0].report.ci_high == Decimal("0.01")
+    assert changes[1].report is None
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "cells",
+        "cell_id",
+        "expression",
+        "expression_matrix",
+        "deg_list",
+        "response_vector",
+        "ranked_signature",
+        "extensions",
+    ],
+)
+def test_prohibited_payload_anywhere_rejects_batch(field: str) -> None:
+    extra = {field: [1, 2]}
+    for row in (
+        SECOND | extra,
+        dict(SECOND, report=REPORT | extra),
+        dict(SECOND, report=dict(REPORT, precision=PRECISION | extra)),
+        dict(SECOND, report=dict(REPORT, conditions=extra)),
+    ):
+        with pytest.raises(ValueError):
+            parse_changes(staged(FIRST, row))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"\xff",
+        b"[]",
+        staged(),
+        staged(FIRST, FIRST),
+        staged(SECOND, FIRST),
+        staged(FIRST).replace(b'"rows":', b'"cells": [], "rows":'),
+        staged(FIRST).replace(b'"conditions":', b'"conditions": [1], "conditions":'),
+        staged(dict(FIRST, report=None)),
+        staged(dict(FIRST, report=dict(REPORT, publication="p1"))),
+        staged(dict(FIRST, report=dict(REPORT, independence="publication_only"))),
+        staged(
+            dict(
+                FIRST,
+                report=dict(
+                    REPORT, independence="publication_only", publication=["p1"]
+                ),
+            )
+        ),
+        staged(dict(FIRST, previous=True)),
+        staged(dict(FIRST, assertion=["gene"])),
+        staged(dict(FIRST, locator="a,1,2")),
+        staged(dict(FIRST, report=dict(REPORT, stance="qualified_null"))),
+        staged(dict(FIRST, report=dict(REPORT, epistemic_status="hypothesis"))),
+        staged(dict(FIRST, report=dict(REPORT, source_form="cells"))),
+    ],
+)
+def test_invalid_structure(payload: bytes) -> None:
+    with pytest.raises(ValueError):
+        parse_changes(payload)
+
+
+@pytest.mark.parametrize(
+    "value", [None, [], True, 0.1, "NaN", "Infinity", "0.100000000001", "-1", "1e9"]
+)
+def test_invalid_null(value: object) -> None:
+    report = dict(
+        REPORT, stance="qualified_null", precision=dict(PRECISION, ci_high=value)
+    )
+    with pytest.raises(ValueError):
+        parse_changes(staged(dict(FIRST, report=report)))
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"sample_size": 0},
+        {"sample_size": True},
+        {"sample_size": 2**31},
+        {"quality_assessment": "unchecked"},
+        {"experiment_ids": ["z", "a"]},
+        {"experiment_ids": ["a", "a"]},
+        {"experiment_ids": [[1]]},
+        {"independence": "unknown", "experiment_ids": ["a"]},
+        {
+            "independence": "publication_only",
+            "publication": "p1",
+            "experiment_ids": ["a"],
+        },
+    ],
+)
+def test_bad_observation_metadata(changes: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        parse_changes(staged(dict(FIRST, report=REPORT | changes)))
