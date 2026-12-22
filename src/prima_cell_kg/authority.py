@@ -1,21 +1,18 @@
-"""Install the protected accounting schema on a fresh database."""
-
-from hashlib import sha256
-from importlib.resources import files
+"""Protected accounting revision and conservative reservation bounds."""
 
 import psycopg
 
+from prima_cell_kg.schema import upgrade, verify_revision
 
-def install_authority(connection: psycopg.Connection[tuple[object, ...]]) -> None:
-    """Apply once as an independent owner. Never commit a caller's transaction."""
-    script = files("prima_cell_kg").joinpath("migrations", "001_authority.sql")
-    content = script.read_bytes()
-    with connection.transaction():
-        connection.execute(content.decode("utf-8"))
-        connection.execute(
-            "INSERT INTO authority.migration VALUES (1, %s)",
-            (sha256(content).hexdigest(),),
-        )
+AUTHORITY_REVISION = "p001_authority"
+
+
+def install_authority(
+    connection: psycopg.Connection[tuple[object, ...]], *, protected_admin: str
+) -> None:
+    """Apply the protected revision and verify it on the owner's connection."""
+    upgrade(connection, "protected", AUTHORITY_REVISION, protected_admin=protected_admin)
+    verify_revision(connection, "protected", AUTHORITY_REVISION)
 
 
 def _positive(*values: int) -> None:

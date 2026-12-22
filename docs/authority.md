@@ -12,20 +12,27 @@ only synthetic records in a disposable PostgreSQL 16 cluster.
    pooling. Require distinct authenticated logins, no cross-role assumption,
    no shared service login, no owner rights for applications and no access
    from research projections. Never use trust authentication outside CI.
-2. As owner, call the installer below exactly once. It uses the packaged
-   migration in a transaction. An existing schema is an error. Use a fresh
-   owner connection with autocommit enabled or explicitly commit any outer
-   transaction after installation. Commit enrollment changes separately.
-   From a new connection, verify that the
-   owner-only `SELECT version, script_digest FROM authority.migration`
-   returns exactly one row with version 1 and the SHA-256 of the reviewed
-   SQL file bytes. Stop on any mismatch before enrolling anyone.
+2. Apply the protected Alembic history to an existing empty database or
+   upgrade from `p000_base`. Use the administrator login pinned in independent
+   private configuration. Never infer the expected login from the connection
+   or accept a value supplied by a producer. The authenticated and effective
+   roles must both match. The owner needs migration privileges on the
+   target database. Applications need no database creation privileges.
+   Commit the upgrade before verifying from a fresh owner connection.
 
    ```python
-   from prima_cell_kg.authority import install_authority
+   from prima_cell_kg.authority import AUTHORITY_REVISION, install_authority
+   from prima_cell_kg.schema import verify_revision
 
-   install_authority(owner_connection)
+   install_authority(owner_connection, protected_admin=configured_login)
+   owner_connection.commit()
+   verify_revision(fresh_connection, "protected", AUTHORITY_REVISION)
    ```
+
+   The expected revision is `p001_authority`. Stop on any mismatch before
+   enrollment or use. Reapplying this revision preserves existing records.
+   Never run the SQL file directly, stamp an unmanaged database or downgrade
+   a protected ledger. Working and serving targets stay independent.
 
 3. Create restricted logins separately. As owner call
    `authority.enroll(login, duty, model, model_version)` for each one.
@@ -37,6 +44,7 @@ only synthetic records in a disposable PostgreSQL 16 cluster.
    work they review. Enrolling a producer for attribution grants no
    privileges. Retired producer identities remain available for attribution.
    Enrollment binds the authenticated login by name and role OID.
+   Commit enrollment changes separately.
 4. Repeat the role denials and accounting checks in
    [the CI fixture](../tests/test_authority.py) using disposable records and
    the target access controls. Adapt the checks to the independent environment.

@@ -4,8 +4,6 @@ import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from hashlib import sha256
-from importlib.resources import files
 from threading import Barrier
 from time import monotonic, sleep
 from uuid import UUID, uuid4
@@ -14,7 +12,8 @@ import psycopg
 import pytest
 from psycopg import errors, sql
 
-from prima_cell_kg.authority import install_authority
+from prima_cell_kg.authority import AUTHORITY_REVISION, install_authority
+from prima_cell_kg.schema import upgrade, verify_revision
 
 pytestmark = [
     pytest.mark.postgres,
@@ -80,7 +79,27 @@ def logins() -> Iterator[dict[str, Connection]]:
                     for duty, role in roles.items()
                 }
                 owner = sessions["owner"]
-                install_authority(owner)
+                admin_login = owner.info.user
+                with pytest.raises(PermissionError):
+                    install_authority(sessions["producer"], protected_admin=admin_login)
+                upgrade(owner, "protected", "p000_base", protected_admin=admin_login)
+                assert verify_revision(owner, "protected", "p000_base") == "p000_base"
+                with pytest.raises(RuntimeError):
+                    verify_revision(owner, "protected", AUTHORITY_REVISION)
+                # The protected baseline has a version table only.
+                owner.execute("CREATE TABLE upgrade_seed (id integer PRIMARY KEY)")
+                owner.execute("INSERT INTO upgrade_seed VALUES (1)")
+                install_authority(owner, protected_admin=admin_login)
+                with connect(database, admin_login) as fresh:
+                    assert (
+                        verify_revision(fresh, "protected", AUTHORITY_REVISION)
+                        == AUTHORITY_REVISION
+                    )
+                    assert fresh.execute("SELECT id FROM upgrade_seed").fetchall() == [
+                        (1,)
+                    ]
+                with pytest.raises(errors.UniqueViolation):
+                    owner.execute("INSERT INTO upgrade_seed VALUES (1)")
                 for duty in (
                     "approver",
                     "accountant",
@@ -123,12 +142,18 @@ def test_access(logins: dict[str, Connection], scope: str) -> None:
     reviewer = logins["reviewer"]
     owner = logins["owner"]
     args = (scope, HASH, producer.info.user, "b" * 64)
-    script = files("prima_cell_kg").joinpath("migrations", "001_authority.sql")
-    assert owner.execute("SELECT * FROM authority.migration").fetchall() == [
-        (1, sha256(script.read_bytes()).hexdigest())
-    ]
-    with pytest.raises(errors.DuplicateSchema):
-        install_authority(owner)
+    install_authority(owner, protected_admin=owner.info.user)
+    assert verify_revision(owner, "protected", AUTHORITY_REVISION) == AUTHORITY_REVISION
+    assert owner.execute("SELECT id FROM upgrade_seed").fetchall() == [(1,)]
+    assert owner.execute(
+        "SELECT scope_id FROM authority.scope WHERE scope_id = %s", (scope,)
+    ).fetchall() == [(scope,)]
+    with pytest.raises(errors.UniqueViolation):
+        logins["approver"].execute(APPROVE, (scope,))
+    with pytest.raises(errors.InsufficientPrivilege):
+        producer.execute(
+            "UPDATE public.alembic_protected SET version_num = 'p000_base'"
+        )
     for duty in ("owner", "reviewer", "accountant", "approver"):
         with pytest.raises(errors.InsufficientPrivilege):
             producer.execute(

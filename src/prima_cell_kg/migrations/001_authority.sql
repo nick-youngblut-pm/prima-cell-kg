@@ -1,4 +1,4 @@
--- Install once, in one transaction, as a dedicated owner.
+-- Applied only by the protected Alembic revision as a dedicated owner.
 CREATE SCHEMA authority;
 REVOKE ALL ON SCHEMA authority FROM PUBLIC;
 
@@ -30,11 +30,6 @@ $$;
 
 CREATE DOMAIN authority.digest AS text
     CHECK (VALUE COLLATE "C" ~ '^[0-9a-f]{64}$');
-
-CREATE TABLE authority.migration (
-    version integer PRIMARY KEY CHECK (version = 1),
-    script_digest authority.digest NOT NULL
-);
 
 CREATE TABLE authority.scope (
     scope_id text PRIMARY KEY CHECK (btrim(scope_id) <> ''),
