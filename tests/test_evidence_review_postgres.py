@@ -275,6 +275,33 @@ def test_quarantine_unsampled_ambiguity(sessions: Sessions, readers: Readers) ->
     with pytest.raises(PermissionError, match="quarantined"):
         verify_review(readers, batch, record)
 
+    removed = replace(
+        batch,
+        rows=tuple(row for row in batch.rows if row.row_id != "alias"),
+        previous_records=(record.digest,),
+    )
+    renamed = replace(
+        batch,
+        staged_sha256="e" * 64,
+        previous_records=(record.digest,),
+        rows=tuple(
+            replace(row, row_id="alias_2") if row.row_id == "alias" else row
+            for row in batch.rows
+        ),
+    )
+    for invalid in (removed, renamed):
+        with pytest.raises(ValueError, match="Uncorrected disputed claims"):
+            record_review(
+                sessions["reviewer"],
+                readers,
+                simulate_review(invalid, reconstruct, inspect),
+                previous=(record,),
+            )
+    corrected = replace(removed, staged_sha256="d" * 64)
+    retry = simulate_review(corrected, reconstruct, inspect)
+    record_review(sessions["reviewer"], readers, retry, previous=(record,))
+    assert verify_review(readers, corrected, retry, previous=(record,)) == retry.sample
+
 
 def test_rejections_stay_on_record(sessions: Sessions, readers: Readers) -> None:
     original = replace(
@@ -297,7 +324,7 @@ def test_rejections_stay_on_record(sessions: Sessions, readers: Readers) -> None
             readers,
             simulate_review(original, reconstruct, inspect),
         )
-    with pytest.raises(ValueError, match="Uncorrected"):
+    with pytest.raises(ValueError, match="Uncorrected review component"):
         record_review(
             sessions["reviewer"],
             readers,
@@ -430,7 +457,7 @@ def test_invalid_intermediate_retry(sessions: Sessions, readers: Readers) -> Non
     )
     for record in (first, middle, final):
         direct_write(sessions, record)
-    with pytest.raises(ValueError, match="Uncorrected"):
+    with pytest.raises(ValueError, match="Uncorrected review component"):
         verify_review(readers, final.batch, final, previous=(first, middle))
 
 
@@ -452,3 +479,43 @@ def test_adapter_correction(sessions: Sessions, readers: Readers) -> None:
     retry = simulate_review(fixed, reconstruct, inspect)
     record_review(sessions["reviewer"], readers, retry, previous=(failed,))
     assert verify_review(readers, fixed, retry, previous=(failed,)) == retry.sample
+
+
+@pytest.mark.parametrize("changed_source", [True, False])
+def test_unapproved_predecessor(
+    sessions: Sessions, readers: Readers, changed_source: bool
+) -> None:
+    fixed = approve(sessions, readers)
+    broken = reversed_mapping(fixed)
+    failed = simulate_review(broken, reconstruct, inspect)
+    if changed_source:
+        invalid = replace(broken, source=replace(SOURCE, artifact_id="different"))
+        message = "Changed source"
+    else:
+        invalid = replace(
+            broken,
+            rows=(replace(broken.rows[0], sign_rule="optional"), *broken.rows[1:]),
+        )
+        message = "Unregistered predicate"
+    prior = replace(failed, batch=invalid)
+    direct_write(sessions, prior)
+    retry = simulate_review(
+        replace(fixed, previous_records=(prior.digest,)), reconstruct, inspect
+    )
+    with pytest.raises(ValueError, match=message):
+        record_review(sessions["reviewer"], readers, retry, previous=(prior,))
+    direct_write(sessions, retry)
+    with pytest.raises(ValueError, match=message):
+        verify_review(readers, retry.batch, retry, previous=(prior,))
+
+
+def test_reversed_verdict_order(sessions: Sessions, readers: Readers) -> None:
+    original = approve(sessions, readers)
+    failed = simulate_review(reversed_mapping(original), reconstruct, inspect)
+    retry = simulate_review(
+        replace(original, previous_records=(failed.digest,)), reconstruct, inspect
+    )
+    direct_write(sessions, retry)
+    direct_write(sessions, failed)
+    with pytest.raises(PermissionError, match="chronology"):
+        verify_review(readers, retry.batch, retry, previous=(failed,))

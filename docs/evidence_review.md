@@ -107,6 +107,9 @@ the corresponding decoded records in order as `previous=` to both
 `record_review` and `verify_review`. A disputed component needs a new digest.
 A disputed claim needs a new staged digest and correction or removal of the
 claim. The verifier checks the entire scope, including all earlier rejections.
+Every attempt must use the same authorized source and registered predicate
+rules. All protected verdicts for an attempt must precede those of the next
+attempt. Overlapping or tied attempts stay on hold.
 It checks corrections at each step of the retry history. The reviewer must still establish
 that the changes correct the defects. Never open a new scope to erase a
 rejection. Cross-scope tracking remains a responsibility of admission.

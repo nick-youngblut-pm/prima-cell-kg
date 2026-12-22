@@ -6,6 +6,8 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
+from datetime import UTC, datetime
+from itertools import pairwise
 
 import psycopg
 
@@ -467,7 +469,7 @@ def record_review(
         ):
             raise PermissionError("Wrong reviewer login")
         verify_revision(connection, "protected")
-        check_access(readers, record.batch)
+        check_access(readers, record.batch, previous=previous)
         _check_ledger(readers.protected, record, previous, writing=True)
         digest = record.digest
         for subject, kind, decision in record.verdicts():
@@ -496,7 +498,9 @@ def review_rights(
     return _digest([asdict(f) for f in result.findings]), result
 
 
-def check_access(readers: Readers, batch: Batch) -> None:
+def check_access(
+    readers: Readers, batch: Batch, *, previous: tuple[Review, ...] = ()
+) -> None:
     """Trusted reader preflight for synthetic review. Does not reserve capacity."""
     verify_revision(readers.protected, "protected")
     access = batch.access
@@ -540,8 +544,13 @@ def check_access(readers: Readers, batch: Batch) -> None:
     rules = set(
         readers.working.execute("SELECT name, sign_rule FROM kg.predicate").fetchall()
     )
-    if any((row.proposal.predicate, row.sign_rule) not in rules for row in batch.rows):
-        raise ValueError("Unregistered predicate or sign rule")
+    for attempt in (batch, *(prior.batch for prior in previous)):
+        if attempt.source != batch.source:
+            raise ValueError("Changed source in retry history")
+        if any(
+            (row.proposal.predicate, row.sign_rule) not in rules for row in attempt.rows
+        ):
+            raise ValueError("Unregistered predicate or sign rule")
 
 
 def _require_correction(prior: Review, batch: Batch) -> None:
@@ -607,15 +616,24 @@ def _check_ledger(
         SELECT subject, kind, decision, record_digest,
                producer, producer_model, producer_version,
                reviewer, reviewer_model, reviewer_version,
-               recorded_at >= r.approved_at
+               recorded_at >= r.approved_at, recorded_at
         FROM authority.verdict v
         JOIN authority.route r USING (scope_id)
         WHERE scope_id = %s AND r.route = 'model'
         """,
         (access.scope_id,),
     ).fetchall()
-    if set(actual) != required:
+    if {entry[:-1] for entry in actual} != required:
         raise PermissionError("Missing or conflicting protected verdicts")
+    times: dict[str, list[datetime]] = defaultdict(list)
+    for entry in actual:
+        key, timestamp = entry[3], entry[-1]
+        if not isinstance(key, str) or not isinstance(timestamp, datetime):
+            raise PermissionError("Invalid protected chronology")
+        times[key].append(timestamp.astimezone(UTC))
+    for before, after in pairwise(history):
+        if max(times[before]) >= min(times[after]):
+            raise PermissionError("Invalid protected chronology")
 
 
 def verify_review(
@@ -628,7 +646,7 @@ def verify_review(
     """Recheck a trusted staging projection against *all* relevant ledger entries."""
     if expected.digest != record.batch.digest:
         raise ValueError("Review does not match staging")
-    check_access(readers, expected)
+    check_access(readers, expected, previous=previous)
     for row in expected.rows:
         if not _valid_sign(row.sign_rule, row.proposal):
             raise ValueError("Sign violates predicate rule")
