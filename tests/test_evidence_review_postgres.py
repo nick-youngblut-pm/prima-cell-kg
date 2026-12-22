@@ -29,6 +29,7 @@ pytestmark = [
     pytest.mark.postgres,
     pytest.mark.skipif(os.getenv("GITHUB_ACTIONS") != "true", reason="CI cluster only"),
 ]
+database = test_authority.database
 logins = test_authority.logins
 type Sessions = dict[str, test_authority.Connection]
 
