@@ -90,15 +90,24 @@ class Adapter:
     def rules_policy(self) -> str:
         return _digest(
             "adapter-rules-v1",
-            self.run.run_id,
-            self.run.scope_id,
-            self.run.policy_version,
+            asdict(self.run),
             self.rules_sha256,
         )
 
     @property
     def source_sha256(self) -> str:
         return sha256(self.source).hexdigest()
+
+    @property
+    def executable_digest(self) -> str:
+        # A different fixture cannot sidestep a rejection of the same executable.
+        return _digest(
+            "adapter-code-v1",
+            self.source_sha256,
+            self.dependencies,
+            self.run.image_digest,
+            asdict(self.run.container) if self.run.container else None,
+        )
 
     def identity(self) -> dict[str, object]:
         return {
@@ -159,14 +168,7 @@ class CodeReview:
 
     @property
     def subject(self) -> str:
-        # A different fixture cannot sidestep a rejection of the same executable.
-        return _digest(
-            "adapter-code-v1",
-            self.adapter.source_sha256,
-            self.adapter.dependencies,
-            self.adapter.run.image_digest,
-            asdict(self.adapter.run.container) if self.adapter.run.container else None,
-        )
+        return self.adapter.executable_digest
 
     def encode(self) -> bytes:
         return _encode(
@@ -254,6 +256,8 @@ def _check_rules(reader: Database, adapter: Adapter) -> None:
           AND p.enabled AND p.duty = 'approver' AND r.rolcanlogin
           AND NOT s.held AND s.expires_at > clock_timestamp()
           AND NOT pg_catalog.row_security_active('authority.verdict'::text)
+          AND NOT pg_catalog.row_security_active('authority.route'::text)
+          AND NOT EXISTS (SELECT FROM authority.route b WHERE b.scope_id = s.scope_id)
           AND NOT EXISTS (
               SELECT FROM authority.verdict v
               WHERE v.scope_id = %s AND v.recorded_at < s.approved_at
@@ -265,19 +269,64 @@ def _check_rules(reader: Database, adapter: Adapter) -> None:
         raise PermissionError("Missing or inactive approval for admission rules")
 
 
+def _check_corrections(
+    batch: Batch,
+    current: Adapter,
+    previous: tuple[Review, ...],
+    previous_adapters: tuple[Adapter, ...],
+) -> None:
+    """An adapter rejection requires a different executable on every retry."""
+    if (
+        type(previous) is not tuple
+        or type(previous_adapters) is not tuple
+        or len(previous) != len(previous_adapters)
+        or tuple(review.digest for review in previous) != batch.previous_records
+    ):
+        raise ValueError("Incomplete adapter history")
+    rejected = set()
+    for review, adapter in zip(previous, previous_adapters, strict=True):
+        if (
+            type(adapter) is not Adapter
+            or adapter.run != current.run
+            or adapter.rules_sha256 != current.rules_sha256
+            or adapter.digest != review.batch.adapter_sha256
+        ):
+            raise ValueError("Mismatched adapter history")
+        if adapter.executable_digest in rejected:
+            raise ValueError("Uncorrected adapter in retry history")
+        if any(p.component == "adapter" for p in review.inspection.problems):
+            rejected.add(adapter.executable_digest)
+    if current.executable_digest in rejected:
+        raise ValueError("Uncorrected adapter implementation")
+
+
 def record_code_review(
-    connection: Database, readers: Readers, batch: Batch, code: CodeReview
+    connection: Database,
+    readers: Readers,
+    batch: Batch,
+    code: CodeReview,
+    *,
+    previous: tuple[Review, ...] = (),
+    previous_adapters: tuple[Adapter, ...] = (),
 ) -> None:
     """Record the retained verdict using the authenticated reviewer connection."""
     _check_binding(batch, code)
+    _check_corrections(batch, code.adapter, previous, previous_adapters)
     with connection.transaction():
         if connection.execute("SELECT session_user::text").fetchone() != (
             code.access.reviewer.login,
         ):
             raise PermissionError("Wrong reviewer login")
         verify_revision(connection, "protected")
-        check_access(readers, batch)
+        check_access(readers, batch, previous=previous)
         _check_rules(readers.protected, code.adapter)
+        if readers.protected.execute(
+            "SELECT 1 FROM authority.verdict WHERE scope_id = %s AND subject = %s",
+            (code.adapter.rules_scope, code.subject),
+        ).fetchone():
+            raise PermissionError(
+                "Code verdict already final for this executable and run"
+            )
         connection.execute(
             "SELECT authority.record_verdict(%s, %s, 'individual', %s, %s, %s)",
             (
@@ -299,6 +348,7 @@ def verify_adapter(
     evidence: Review,
     *,
     previous: tuple[Review, ...] = (),
+    previous_adapters: tuple[Adapter, ...] = (),
 ) -> Sample:
     """Recheck trusted current inputs and both reviews inside admission."""
     if (
@@ -320,23 +370,28 @@ def verify_adapter(
     ):
         raise ValueError("Stale adapter or missing run record")
     _check_binding(batch, code)
+    _check_corrections(batch, expected, previous, previous_adapters)
     sample = verify_review(readers, batch, evidence, previous=previous)
     _check_rules(readers.protected, expected)
     producer, reviewer = code.access.producer, code.access.reviewer
     actual = readers.protected.execute(
         """
-        SELECT kind, decision, record_digest,
+        SELECT subject, kind, decision, record_digest,
                producer, producer_model, producer_version,
                reviewer, reviewer_model, reviewer_version,
                recorded_at >= r.approved_at
         FROM authority.verdict v
         JOIN authority.route r ON r.scope_id = %s AND r.route = 'model'
-        WHERE v.scope_id = %s AND v.subject = %s
+        WHERE v.scope_id = %s
           AND NOT pg_catalog.row_security_active('authority.verdict'::text)
         """,
-        (code.access.scope_id, expected.rules_scope, code.subject),
+        (code.access.scope_id, expected.rules_scope),
     ).fetchall()
+    if any(entry[3] not in manifest.notes.reviews for entry in actual):
+        raise PermissionError("Missing or conflicting code review history")
+    current = [entry for entry in actual if entry[0] == code.subject]
     required = (
+        code.subject,
         "individual",
         "accept",
         code.digest,
@@ -348,6 +403,6 @@ def verify_adapter(
         reviewer.version,
         True,
     )
-    if code.verdict != "accept" or actual != [required]:
+    if code.verdict != "accept" or current != [required]:
         raise PermissionError("Missing, failed or conflicting code verification")
     return sample

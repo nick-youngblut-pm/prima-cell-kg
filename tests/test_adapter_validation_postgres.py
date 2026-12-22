@@ -1,6 +1,7 @@
 """Exercise both reviewer records and the independent rules pin in disposable CI."""
 
 from dataclasses import replace
+from inspect import getsource
 
 import pytest
 from psycopg import errors
@@ -23,7 +24,7 @@ from prima_cell_kg.evidence_review import (
 from prima_cell_kg.schema import verify_revision
 from tests import test_authority
 from tests import test_evidence_review_postgres as ledger
-from tests.test_adapter_validation import evaluate, implementation, stage
+from tests.test_adapter_validation import broken, evaluate, implementation, stage
 from tests.test_evidence_review import inspect, reconstruct
 
 pytestmark = ledger.pytestmark
@@ -104,41 +105,133 @@ def test_same_run_requires_both_reviews(
         verify_adapter(readers, manifest, adapter, batch, code, evidence)
 
 
-def test_new_image_requires_fresh_reviews(
+@pytest.mark.parametrize("fixture_only", [True, False])
+def test_evidence_first_requires_corrected_source(
+    sessions: ledger.Sessions, readers: Readers, fixture_only: bool
+) -> None:
+    reviewer = sessions["reviewer"]
+    batch = ledger.approve(sessions, readers)
+    corrected = implementation(batch)
+    original = replace(corrected, source=getsource(broken).encode())
+    approve_rules(sessions, original)
+    batch = stage(batch, original)
+    first = simulate_review(batch, reconstruct, inspect)
+    problem = Problem(None, "systematic", "Adapter drops inhibition", "adapter")
+    failed = replace(first, inspection=replace(first.inspection, problems=(problem,)))
+    record_review(reviewer, readers, failed)
+
+    changed = (
+        replace(original, known_input=b"activate", expected_output=b"1")
+        if fixture_only
+        else corrected
+    )
+    batch = replace(stage(batch, changed), previous_records=(failed.digest,))
+    code = evaluate(changed, batch)
+    assert code.verdict == "accept"
+    evidence = simulate_review(batch, reconstruct, inspect)
+    manifest = Manifest(
+        original.run, Notes(reviews=(failed.digest, code.digest, evidence.digest))
+    )
+    if fixture_only:
+        with pytest.raises(ValueError, match="Uncorrected"):
+            record_code_review(
+                reviewer,
+                readers,
+                batch,
+                code,
+                previous=(failed,),
+                previous_adapters=(original,),
+            )
+        with pytest.raises(ValueError, match="Uncorrected"):
+            verify_adapter(
+                readers,
+                manifest,
+                changed,
+                batch,
+                code,
+                evidence,
+                previous=(failed,),
+                previous_adapters=(original,),
+            )
+        return
+    record_code_review(
+        reviewer,
+        readers,
+        batch,
+        code,
+        previous=(failed,),
+        previous_adapters=(original,),
+    )
+    with pytest.raises(PermissionError):
+        verify_adapter(
+            readers,
+            manifest,
+            changed,
+            batch,
+            code,
+            evidence,
+            previous=(failed,),
+            previous_adapters=(original,),
+        )
+    record_review(reviewer, readers, evidence, previous=(failed,))
+    for prior in ((), (changed,)):
+        with pytest.raises(ValueError, match="history"):
+            verify_adapter(
+                readers,
+                manifest,
+                changed,
+                batch,
+                code,
+                evidence,
+                previous=(failed,),
+                previous_adapters=prior,
+            )
+    assert (
+        verify_adapter(
+            readers,
+            manifest,
+            changed,
+            batch,
+            code,
+            evidence,
+            previous=(failed,),
+            previous_adapters=(original,),
+        )
+        == evidence.sample
+    )
+
+
+def test_retain_rejected_code_when_corrected(
     sessions: ledger.Sessions, readers: Readers
 ) -> None:
     reviewer = sessions["reviewer"]
     batch = ledger.approve(sessions, readers)
     adapter = implementation(batch)
     approve_rules(sessions, adapter)
-    batch = stage(batch, adapter)
-    record_code_review(reviewer, readers, batch, evaluate(adapter, batch))
-    original = simulate_review(batch, reconstruct, inspect)
-    problem = Problem(None, "image", "Incorrect adapter environment", "adapter")
-    failed = replace(
-        original, inspection=replace(original.inspection, problems=(problem,))
-    )
-    record_review(reviewer, readers, failed)
+    original = replace(adapter, source=getsource(broken).encode())
+    failed = evaluate(original, batch)
+    assert failed.verdict == "reject"
+    record_code_review(reviewer, readers, stage(batch, original), failed)
+    easier = replace(original, known_input=b"activate", expected_output=b"1")
+    with pytest.raises(PermissionError, match="already final"):
+        record_code_review(
+            reviewer, readers, stage(batch, easier), evaluate(easier, batch)
+        )
 
-    changed = replace(adapter, run=replace(adapter.run, image_digest="c" * 64))
-    batch = replace(stage(batch, changed), previous_records=(failed.digest,))
-    code = evaluate(changed, batch)
+    batch = stage(batch, adapter)
+    code = evaluate(adapter, batch)
     evidence = simulate_review(batch, reconstruct, inspect)
-    manifest = Manifest(
-        changed.run, Notes(reviews=(failed.digest, code.digest, evidence.digest))
-    )
     record_code_review(reviewer, readers, batch, code)
-    with pytest.raises(PermissionError):
+    record_review(reviewer, readers, evidence)
+    with pytest.raises(PermissionError, match="history"):
         verify_adapter(
-            readers, manifest, changed, batch, code, evidence, previous=(failed,)
+            readers, checkpoint(code, evidence), adapter, batch, code, evidence
         )
-    record_review(reviewer, readers, evidence, previous=(failed,))
-    with pytest.raises(ValueError):
-        verify_adapter(readers, manifest, changed, batch, code, evidence)
+    manifest = Manifest(
+        adapter.run, Notes(reviews=(failed.digest, code.digest, evidence.digest))
+    )
     assert (
-        verify_adapter(
-            readers, manifest, changed, batch, code, evidence, previous=(failed,)
-        )
+        verify_adapter(readers, manifest, adapter, batch, code, evidence)
         == evidence.sample
     )
 
@@ -183,6 +276,11 @@ def test_admission_policy_is_separately_frozen(
     with pytest.raises(PermissionError, match="rules"):
         record_code_review(reviewer, readers, batch, code)
     approve_rules(sessions, adapter)
+    changed = replace(adapter, run=replace(adapter.run, image_digest="c" * 64))
+    with pytest.raises(PermissionError, match="rules"):
+        record_code_review(
+            reviewer, readers, stage(batch, changed), evaluate(changed, batch)
+        )
     weakened = replace(adapter, rules_sha256="d" * 64)
     with pytest.raises(errors.UniqueViolation):
         approve_rules(sessions, weakened)
@@ -214,3 +312,20 @@ def test_rules_cannot_be_approved_retroactively(
     approve_rules(sessions, adapter)
     with pytest.raises(PermissionError, match="rules"):
         record_code_review(reviewer, readers, batch, evaluate(adapter, batch))
+
+
+def test_no_budget_on_rules_scope(sessions: ledger.Sessions, readers: Readers) -> None:
+    batch = ledger.approve(sessions, readers)
+    adapter = implementation(batch)
+    approve_rules(sessions, adapter)
+    sessions["approver"].execute(
+        "SELECT authority.allow_route(%s, 'model', 10, 0, 'meter', 60)",
+        (adapter.rules_scope,),
+    )
+    with pytest.raises(PermissionError, match="rules"):
+        record_code_review(
+            sessions["reviewer"],
+            readers,
+            stage(batch, adapter),
+            evaluate(adapter, batch),
+        )

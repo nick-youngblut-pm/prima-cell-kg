@@ -19,6 +19,17 @@ def adapt(sign: bytes) -> bytes:
     return {b"activate": b"1", b"inhibit": b"-1"}[sign]
 
 
+def broken(sign: bytes) -> bytes:
+    return b"1"
+
+
+def run_fixture(adapter: Adapter, sign: bytes) -> bytes:
+    if adapter.source == getsource(broken).encode():
+        return broken(sign)
+    assert adapter.source == getsource(adapt).encode()
+    return adapt(sign)
+
+
 def implementation(batch: Batch) -> Adapter:
     run = Run(
         "run-" + batch.access.scope_id,
@@ -40,8 +51,7 @@ def implementation(batch: Batch) -> Adapter:
 
 
 def evaluate(adapter: Adapter, batch: Batch) -> CodeReview:
-    assert adapter.source == getsource(adapt).encode()
-    result = KnownAnswer(adapter.digest, adapt(adapter.known_input))
+    result = KnownAnswer(adapter.digest, run_fixture(adapter, adapter.known_input))
     return CodeReview(
         adapter, batch.access, result, "accept", "Reviewed both sign mappings"
     )
@@ -51,7 +61,7 @@ def stage(batch: Batch, adapter: Adapter) -> Batch:
     rows = []
     for row in batch.rows:
         claim = DATA["reports"][row.locator]["claim"]
-        sign = int(adapt(DATA["claims"][claim]["sign"].encode()))
+        sign = int(run_fixture(adapter, DATA["claims"][claim]["sign"].encode()))
         rows.append(replace(row, proposal=replace(row.proposal, sign=sign)))
     staged = json.dumps([asdict(row) for row in rows], sort_keys=True).encode()
     return replace(
