@@ -27,8 +27,13 @@ the detailed findings through an audience-facing API.
    and jointly satisfied. Keep any paid entitlement and its expiry for
    audit. Even an active paid entitlement cannot pass this policy.
 
-A decision applies to one audience. To suspend a grant append a higher
-revision with status `suspended`. There is no fallback to older grants.
+Only one audience can hold the current grant. Approving a different audience
+withdraws the previous grant, including for all dependent aggregates.
+If lineage or partition metadata proves incorrect, immediately append a
+higher decision revision with status `suspended` and hold all dependents.
+This ledger cannot correct a registered manifest in place or re-register
+identical bytes under the same resource and version. Keep them on hold
+pending a separate migration. There is no fallback to older grants.
 The ledger relies on trusted qualification to verify the evidence, URLs,
 chronology and completeness. It does not retrieve terms or interpret them.
 
@@ -60,7 +65,11 @@ exact provider match. Evaluate each route separately. Export needs its own
 permission. Public-only requests exclude proprietary inputs at every depth.
 Assess software and experimental inputs separately, each for its own use.
 
-The check reads a single statement snapshot. Use a fresh read-committed
+The check reads a single statement snapshot. The assessment records the
+database statement time in UTC as `checked_at` (null when the pin cannot
+be resolved or the reader has filtered access). The initial limit is
+1,000 distinct artifacts including the root. Larger closures return
+`closure_too_large` and no partial approvals. Use a fresh read-committed
 statement on the authoritative database with a statement timeout. Treat
 any exception as a hold. Recheck immediately before use or promotion.
 Record the request and all findings with the candidate. Each finding

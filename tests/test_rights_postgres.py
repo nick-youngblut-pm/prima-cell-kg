@@ -1,10 +1,12 @@
 from dataclasses import replace
+from datetime import UTC
 from importlib.resources import files
 
 import psycopg
 import pytest
 from psycopg import sql
 
+from prima_cell_kg import rights
 from prima_cell_kg.rights import Artifact, Operation, Use, assess_rights
 
 pytestmark = pytest.mark.postgres
@@ -20,15 +22,21 @@ def ledger(db: Database) -> Database:
     return db
 
 
-def source(db: Database, name: str, *parents: str, complete: bool = True) -> None:
+def source(
+    db: Database,
+    name: str,
+    *parents: str,
+    complete: bool = True,
+    partition: str = "public",
+) -> None:
     db.execute(
         """
         INSERT INTO source_release
         (artifact_id, resource, release_version, file_sha256, file_url,
          file_retrieved_at, partition_name, upstream_ids, lineage_complete)
-        VALUES (%s, %s, 'v1', %s, 'https://example.org/file', now(), 'public', %s, %s)
+        VALUES (%s, %s, 'v1', %s, 'https://example.org/file', now(), %s, %s, %s)
         """,
-        (name, name, ROOT.file_sha256, list(parents), complete),
+        (name, name, ROOT.file_sha256, partition, list(parents), complete),
     )
 
 
@@ -51,6 +59,7 @@ def decide(
     version: int = 1,
     status: str = "approved",
     paid: bool = False,
+    audience: str = "team",
     controls: tuple[str, ...] = (),
     providers: tuple[str, ...] = (),
 ) -> None:
@@ -59,7 +68,7 @@ def decide(
         INSERT INTO license_decision
         (artifact_id, terms_version, decision_version, evaluator, status, audience,
          effective_at, cost, entitlement, permissions, providers, notices, required_controls)
-        VALUES (%s, %s, %s, 'tester', %s, 'team', now(), %s, %s,
+        VALUES (%s, %s, %s, 'tester', %s, %s, now(), %s, %s,
                 ARRAY['commercial','storage','model_use','model_transfer'], %s, ARRAY['credit'], %s)
         """,
         (
@@ -67,6 +76,7 @@ def decide(
             version,
             revision,
             status,
+            audience,
             "paid" if paid else "free",
             "plan" if paid else None,
             list(providers),
@@ -87,6 +97,7 @@ def test_current_rights_in_diamond(ledger: Database) -> None:
         decide(ledger, name)
     result = assess_rights(ledger, ROOT, USE)
     assert result.allowed
+    assert result.checked_at is not None and result.checked_at.tzinfo is UTC
     assert [row.artifact.artifact_id for row in result.findings] == [
         "base",
         "left",
@@ -166,3 +177,54 @@ def test_integrity(ledger: Database) -> None:
         ledger.execute("UPDATE license_decision SET status = 'denied'")
     with pytest.raises(psycopg.errors.CheckViolation), ledger.transaction():
         ledger.execute("TRUNCATE source_release CASCADE")
+
+
+def test_replacement_changes_audience_for_all_dependents(ledger: Database) -> None:
+    source(ledger, "base", partition="proprietary")
+    source(ledger, "root", "base")
+    for name in ("base", "root"):
+        terms(ledger, name)
+        decide(ledger, name)
+    assert assess_rights(ledger, ROOT, USE).findings[0].reasons == (
+        "restricted_partition",
+    )
+    use = replace(USE, include_proprietary=True)
+    assert assess_rights(ledger, ROOT, use).allowed
+    decide(ledger, "base", revision=2, audience="other")
+    assert assess_rights(ledger, ROOT, use).findings[0].reasons == ("wrong_audience",)
+
+
+def test_filtered_ledger_cannot_reveal_stale_grant(ledger: Database) -> None:
+    source(ledger, "root")
+    terms(ledger, "root")
+    decide(ledger, "root")
+    decide(ledger, "root", revision=2, status="suspended")
+    ledger.execute("CREATE ROLE rights_test_reader NOLOGIN")
+    ledger.execute(
+        "GRANT SELECT ON source_release, terms_observation, license_decision TO rights_test_reader"
+    )
+    ledger.execute("ALTER TABLE license_decision ENABLE ROW LEVEL SECURITY")
+    ledger.execute(
+        "CREATE POLICY old_only ON license_decision FOR SELECT USING (decision_version = 1)"
+    )
+    ledger.execute("SET LOCAL ROLE rights_test_reader")
+    assert ledger.execute(
+        "SELECT decision_version FROM license_decision"
+    ).fetchall() == [(1,)]
+    assert not assess_rights(ledger, ROOT, USE).allowed
+
+
+def test_overflow_never_returns_a_partial_approval(
+    ledger: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source(ledger, "base")
+    source(ledger, "root", "base")
+    for name in ("base", "root"):
+        terms(ledger, name)
+        decide(ledger, name)
+    monkeypatch.setattr(rights, "MAX_ARTIFACTS", 2)
+    assert assess_rights(ledger, ROOT, USE).allowed
+    monkeypatch.setattr(rights, "MAX_ARTIFACTS", 1)
+    result = assess_rights(ledger, ROOT, USE)
+    assert not result.allowed
+    assert result.findings[0].reasons == ("closure_too_large",)

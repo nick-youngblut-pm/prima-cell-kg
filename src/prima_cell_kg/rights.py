@@ -1,11 +1,13 @@
 """Internal, point-in-time eligibility checks for pinned source artifacts."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 
 import psycopg
 from psycopg.rows import class_row
+
+MAX_ARTIFACTS = 1000
 
 
 class Operation(StrEnum):
@@ -72,6 +74,7 @@ class Finding:
 @dataclass(frozen=True)
 class Assessment:
     findings: tuple[Finding, ...]
+    checked_at: datetime | None
 
     @property
     def allowed(self) -> bool:
@@ -103,16 +106,18 @@ class _Record:
     checked_at: datetime
 
     def check(self, use: Use) -> Finding:
+        # Compare absolute instants even across a repeated local hour.
+        checked_at = self.checked_at.astimezone(UTC)
         reasons = []
         if not self.lineage_complete:
             reasons.append("incomplete_lineage")
         if self.partition_name != "public" and not use.include_proprietary:
             reasons.append("restricted_partition")
-        if self.file_retrieved_at > self.checked_at:
+        if self.file_retrieved_at.astimezone(UTC) > checked_at:
             reasons.append("future_file")
         if self.terms_retrieved_at is None:
             reasons.append("missing_terms")
-        elif self.terms_retrieved_at > self.checked_at:
+        elif self.terms_retrieved_at.astimezone(UTC) > checked_at:
             reasons.append("future_terms")
         if self.decision_version is None:
             reasons.append("missing_decision")
@@ -123,9 +128,14 @@ class _Record:
                 reasons.append("not_free")
             if self.audience != use.audience:
                 reasons.append("wrong_audience")
-            if self.effective_at is None or self.effective_at > self.checked_at:
+            if (
+                self.effective_at is None
+                or self.effective_at.astimezone(UTC) > checked_at
+            ):
                 reasons.append("not_effective")
-            if self.expires_at is not None and self.checked_at >= self.expires_at:
+            if self.expires_at is not None and checked_at >= self.expires_at.astimezone(
+                UTC
+            ):
                 reasons.append("expired")
 
             required = use.operations | {Operation.COMMERCIAL}
@@ -177,7 +187,8 @@ def assess_rights(
                    d.expires_at, d.cost, d.permissions::text[], d.providers::text[],
                    d.notices::text[], d.required_controls::text[],
                    statement_timestamp() AS checked_at
-            FROM inputs i JOIN source_release s ON s.artifact_id = i.id
+            FROM (SELECT id FROM inputs LIMIT %s) i
+            JOIN source_release s ON s.artifact_id = i.id
             LEFT JOIN LATERAL (
                 SELECT * FROM terms_observation WHERE artifact_id = i.id
                 ORDER BY terms_version DESC LIMIT 1
@@ -192,11 +203,17 @@ def assess_rights(
               AND NOT row_security_active('license_decision')
             ORDER BY i.id COLLATE "C"
             """,
-            (artifact.artifact_id, artifact.release_version, artifact.file_sha256),
+            (
+                artifact.artifact_id,
+                artifact.release_version,
+                artifact.file_sha256,
+                MAX_ARTIFACTS + 1,
+            ),
         )
-        findings = tuple(row.check(use) for row in cursor)
-    if not findings:
-        findings = (
-            Finding(artifact, None, None, None, None, (), ("unknown_artifact",)),
-        )
-    return Assessment(findings)
+        records = cursor.fetchall()
+    checked_at = records[0].checked_at.astimezone(UTC) if records else None
+    if not records or len(records) > MAX_ARTIFACTS:
+        reason = "closure_too_large" if records else "unknown_artifact"
+        findings = (Finding(artifact, None, None, None, None, (), (reason,)),)
+        return Assessment(findings, checked_at)
+    return Assessment(tuple(row.check(use) for row in records), checked_at)

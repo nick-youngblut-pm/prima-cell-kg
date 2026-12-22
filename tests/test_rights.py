@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -69,7 +70,7 @@ def test_incomplete_or_inconsistent_requests_fail_closed() -> None:
         replace(USE, operations=frozenset({Operation.MODEL_TRANSFER}))
     with pytest.raises(ValueError):
         replace(USE, audience=" ")
-    assert not Assessment(()).allowed
+    assert not Assessment((), None).allowed
 
 
 def test_exact_time_and_audience() -> None:
@@ -96,3 +97,15 @@ def test_exact_time_and_audience() -> None:
 @pytest.mark.parametrize("status", ["denied", "unresolved", "suspended"])
 def test_unresolved_or_revoked_status(status: str) -> None:
     assert replace(RECORD, status=status).check(USE).reasons == (f"status:{status}",)
+
+
+def test_repeated_hour_uses_absolute_time() -> None:
+    zone = ZoneInfo("America/New_York")
+    first = datetime(2025, 11, 2, 1, 45, tzinfo=zone, fold=0)
+    second = datetime(2025, 11, 2, 1, 15, tzinfo=zone, fold=1)
+    assert replace(RECORD, expires_at=first, checked_at=second).check(USE).reasons == (
+        "expired",
+    )
+    assert replace(RECORD, effective_at=second, checked_at=first).check(
+        USE
+    ).reasons == ("not_effective",)
