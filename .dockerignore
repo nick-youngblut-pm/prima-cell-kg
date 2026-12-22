@@ -1,0 +1,8 @@
+**
+!pyproject.toml
+!uv.lock
+!README.md
+!src/prima_cell_kg/**/*.py
+!src/prima_cell_kg/**/*.sql
+!src/prima_cell_kg/py.typed
+!containers/probe.py

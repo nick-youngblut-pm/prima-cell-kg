@@ -28,7 +28,7 @@ jobs:
           python3 tools/public_check.py .venv/bin/ruff format --check
           python3 tools/public_check.py .venv/bin/mypy
           python3 tools/public_check.py .venv/bin/pytest -q -m 'not postgres'
-      - name: Test against disposable PostgreSQL 16
+      - name: Build, upgrade and test schemas on disposable PostgreSQL 16
         env:
           TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/postgres
         run: |
