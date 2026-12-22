@@ -17,8 +17,9 @@ Production needs independent configuration and approval.
    Set every field explicitly. Use short lowercase names, digits and internal
    hyphens, with underscores instead of hyphens for databases. Account IDs
    and project IDs use 6–30 characters. Keep each database login within
-   63 bytes. Choose one approved cloud region for SQL, buckets, registry and
-   Batch. Record the external worker region separately.
+   63 bytes. Each object prefix is a single 2–63 character segment. Choose
+   one approved cloud region for SQL, buckets, registry and Batch. Record
+   the external worker region separately.
 3. In the trusted controller, pass the explicit effective target of the
    provisioner, command or client and the independently verified project of
    the resource (its parent for creation). Use an owner-approved inventory
@@ -70,8 +71,10 @@ contents, service keys or static database passwords in configuration or logs.
   for each account by removing the final `.gserviceaccount.com`.
 - Start with fresh, isolated databases closed to all workload traffic.
   Use independent administrators and non-workload owners. Remove PUBLIC
-  connect, temporary and create rights on every reachable application
-  database, and PUBLIC privileges on application schemas and functions.
+  connect, temporary and create rights on every connectable database,
+  including maintenance and connectable template databases. Remove PUBLIC
+  privileges on application schemas and functions. If the provider prevents
+  isolation, hold activation and record the constraint.
   Inspect existing grants, inherited membership, role assumption, ownership,
   privileged attributes and default grants for **every** creator. Stop on
   any unexpected access, including via IAM groups or impersonation.
@@ -83,7 +86,8 @@ contents, service keys or static database passwords in configuration or logs.
   with rollback on error. It cannot repair existing privileges. Keep network
   and login gates closed until all database and object checks pass.
 - In the separate authority database, an independent administrator installs
-  the versioned `001_authority.sql` once in a transaction as dedicated owner.
+  the versioned `001_authority.sql` once as dedicated owner through the
+  protected installer. Verify the migration version and script digest.
   Use its owner-only enrollment interface for the producer, reviewer,
   approver and accountant. Record authenticated logins, role IDs, distinct
   producer and reviewer model identities and versions, the accountable
@@ -97,10 +101,11 @@ including writes, deletes, grant changes and role assumption.
 | Identity | Allowed after verification |
 | --- | --- |
 | Producer (main agent) | Submit bounded requests and edit separate run state only. No database or bucket access here. |
-| Ingestion | Create unique staging objects and insert into working `staging.candidate`. |
+| External worker | Pull approved registry images and create unique staging objects. No database access. |
+| Ingestion | Insert into working `staging.candidate`. |
 | Independent reviewer | Record verdicts through the authority interface using separately scoped review material. |
 | Designated approver | Approve scope, routes and candidate digest through authority functions only. |
-| Accountant | Inspect exposure, reserve and settle through authority interfaces only. |
+| Accountant | Read authority exposure, scope, route, reservation and receipt. Reserve and settle only through authority functions. |
 | Publisher | Read approved staging objects, create release objects and invoke working `publication.promote(text)` after checks. |
 | Builder | Read authorized frozen objects. Load only a closed generation via separately approved temporary access, then revoke. |
 | Reader and sibling reader | Each connects only to its own database and selects its `sdk.projection`. |
@@ -108,15 +113,23 @@ including writes, deletes, grant changes and role assumption.
 
 Use separate restricted buckets per audience and rights partition, uniform
 access and public access prevention. Restrict create and get to exact
-approved prefixes. Deny list, overwrite, delete and policy changes to
+approved prefixes. For each bucket both operations require a literal
+object name starting with its full `object_prefix` including the trailing
+slash. Verify the effective IAM condition on each binding and reject any
+broader grant. Deny list, overwrite, delete and policy changes to
 workloads. For releases require unique names and
 [create-only preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions).
 Verify checksums, generation, counts and restoration before writing the final
-manifest last. Lock retention only with explicit approval for that irreversible
-step and a compatible withdrawal policy. Block conflicting obligations.
+manifest last. The proposed retention period must respect the
+[storage limit](https://docs.cloud.google.com/storage/docs/bucket-lock)
+and withdrawal policy. Require separate approval for an irreversible
+retention lock. Hold publication until the lock and compatibility are
+verified.
 Never reuse a published name. Only the publisher can change the active pointer
 after rechecking eligibility, scope, approvals, independent verdicts, receipts
-and commitments. Hold on any missing or stale evidence.
+and commitments. Hold on any missing or stale evidence. Promotion remains
+blocked pending a reviewed read-only authority check in the publication
+service. This plan grants the publisher no direct authority access.
 
 ## Verify before opening access
 
@@ -134,7 +147,11 @@ isolate the target, revoke bindings and drain sessions before investigating.
    at the limit, replay an attempt and receipt, then check expiry, stale and
    conflicting receipts and interruption. Require atomic charging once,
    outstanding holds until independent settlement or verified cancellation,
-   and a stop on conflict or unbounded spend.
+   and a stop on conflict or unbounded spend. Record transaction outcomes.
+   Only a newly committed true reservation can permit a new dispatch.
+   On false or uncertain commit, reconcile without resubmitting. Settle at
+   READ COMMITTED. Expect `settled` then `replay` for identical receipts.
+   Commit `conflict` or `overrun` to preserve the hold and stop work.
 2. **Every attempt, including smoke tests.** Enforce concurrency and attempt
    caps outside the agent. Reserve the full maximum before dispatch under a
    unique attempt. For Slurm multiply requested CPUs and GPUs by wall seconds
@@ -148,7 +165,12 @@ isolate the target, revoke bindings and drain sessions before investigating.
    pair, data class, purpose, principal, permitted operations, retention and
    byte limit. Proposed paths are external Slurm worker to restricted staging
    over private HTTPS, approved registry to worker over private HTTPS and
-   authorized workload to private SQL via connector. Deny other routes and
+   authorized in-network workload to private SQL via connector. External
+   workers have no SQL path in this design. Before transfer, the owner must
+   approve and verify the external cluster link to the VPC (VPN or private
+   interconnect), DNS, firewall and private API routing for storage and
+   registry. Verify private SQL routing and DNS inside the VPC separately.
+   All paths remain pending. Deny other routes and
    model transfers by default. Verify rights including commercial use and
    provider transfer before admitting any source. Test a tiny synthetic
    upload and authorized read, compare size and digest, verify wrong-prefix,
@@ -159,8 +181,9 @@ isolate the target, revoke bindings and drain sessions before investigating.
    same process. Verify automatic renewal without manually supplied credentials
    and confirm a revoked login fails. Test every allow and denial above with
    actual workload identities. Require privilege errors on disallowed writes
-   and failed connections to working, authority and sibling databases by
-   readers. A timeout or missing object proves no denial.
+   and failed reader connections to all other databases, including working,
+   authority, sibling, maintenance (`postgres`) and templates. A timeout or
+   missing object proves no denial.
 5. **Serving.** Keep generation, audience, purpose, identity and status in a
    restricted catalog outside immutable manifests. Separate evaluation and
    inference. Activate only after membership, exclusion, digest, SDK parity

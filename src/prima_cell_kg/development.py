@@ -17,6 +17,7 @@ _CONNECTIONS = {
 }
 _ACCOUNTS = {duty for duties in _CONNECTIONS.values() for duty in duties} | {
     "producer",
+    "worker",
     "builder",
     "provisioner",
 }
@@ -141,6 +142,8 @@ def development_plan(
         "network",
         "instance",
         "staging_bucket",
+        "staging_prefix",
+        "release_prefix",
         "release_bucket",
         "registry",
         "managed_credential_name",
@@ -159,6 +162,8 @@ def development_plan(
         _name(config[key])
     for key in bounds:
         _limit(config[key])
+    if config["retention_seconds"] > 3_155_760_000:
+        raise ValueError("Retention exceeds storage limit")
     if config["staging_bucket"] == config["release_bucket"]:
         raise ValueError("Separate buckets required")
     databases = _distinct(
@@ -202,15 +207,18 @@ def development_plan(
             "public_access_prevention": "enforced",
             "staging": {
                 "bucket": config["staging_bucket"],
-                "create": "ingestion",
+                "object_prefix": config["staging_prefix"] + "/",
+                "create": "worker",
                 "get": "publisher",
             },
             "release": {
                 "bucket": config["release_bucket"],
+                "object_prefix": config["release_prefix"] + "/",
                 "create": "publisher",
                 "get": "builder",
                 "if_generation_match": 0,
-                "locked_retention_seconds": config["retention_seconds"],
+                "retention_seconds": config["retention_seconds"],
+                "retention_lock": "pending separate approval",
             },
         },
         "max_parallel_jobs": config["max_parallel_jobs"],

@@ -64,15 +64,18 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         "public_access_prevention": "enforced",
         "staging": {
             "bucket": "test-staging-bucket",
-            "create": "ingestion",
+            "object_prefix": "test-staging-prefix/",
+            "create": "worker",
             "get": "publisher",
         },
         "release": {
             "bucket": "test-release-bucket",
+            "object_prefix": "test-release-prefix/",
             "create": "publisher",
             "get": "builder",
             "if_generation_match": 0,
-            "locked_retention_seconds": 10,
+            "retention_seconds": 10,
+            "retention_lock": "pending separate approval",
         },
     }
     for channel, unit in (
@@ -87,6 +90,22 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
             "source_id": "test-source-id",
             "max_age_seconds": 10,
         }
+
+
+@pytest.mark.parametrize("tier", ["staging", "release"])
+def test_object_scope(settings: Path, pin: Path, tier: str) -> None:
+    rule = plan(settings, pin)["storage"][tier]
+    prefix = rule["object_prefix"]
+    assert f"test-{tier}-prefix/file".startswith(prefix)
+    assert not f"test-{tier}-prefix-other/file".startswith(prefix)
+    assert not "other/file".startswith(prefix)
+
+
+def test_cpu_only(settings: Path, pin: Path) -> None:
+    settings.write_text(
+        settings.read_text().replace("gpu_seconds = 10", "gpu_seconds = 0")
+    )
+    assert plan(settings, pin)["proposed_routes"]["slurm"]["gpu_seconds_ceiling"] == 0
 
 
 @pytest.mark.parametrize(
@@ -126,6 +145,11 @@ def test_no_plan_on_mismatch(
         ('"sibling"', '"snapshot"'),
         ('"snapshot"', '"a/b"'),
         ('"test-instance"', '"other-project:region:instance"'),
+        ('"test-release-prefix"', '""'),
+        ('"test-staging-prefix"', '"../other"'),
+        ('"test-release-prefix"', '"*"'),
+        ("retention_seconds = 10", "retention_seconds = 3155760001"),
+        ("gpu_seconds = 10", "gpu_seconds = -1"),
         ("tokens = 10", "tokens = true"),
         ("usd_micros = 10", "usd_micros = 0"),
         ("cpu_seconds = 10", "cpu_seconds = -1"),
