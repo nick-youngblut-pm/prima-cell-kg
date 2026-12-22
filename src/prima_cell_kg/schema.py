@@ -51,6 +51,10 @@ def apply_sql(filename: str) -> None:
     op.get_context().impl.static_output((ROOT / filename).read_text(encoding="utf-8"))
 
 
+class RevisionVisibilityError(RuntimeError):
+    """The role cannot establish the complete revision state."""
+
+
 def _current(db: Database, target: Target, namespace: str) -> str | None:
     table = f"alembic_{target}"
     present = db.execute(
@@ -60,12 +64,19 @@ def _current(db: Database, target: Target, namespace: str) -> str | None:
     ).fetchone()
     if not present:
         return None
-    rows = db.execute(
-        sql.SQL("SELECT version_num FROM {}").format(sql.Identifier(namespace, table))
-    ).fetchall()
-    if len(rows) != 1:
+    name = sql.Identifier(namespace, table)
+    row = db.execute(
+        sql.SQL(
+            "SELECT pg_catalog.row_security_active(%s::text), count(*), min(version_num) FROM {}"
+        ).format(name),
+        (name.as_string(db),),
+    ).fetchone()
+    assert row is not None
+    if row[0]:
+        raise RevisionVisibilityError("Revision table has active row security")
+    if row[1] != 1:
         raise RuntimeError("Ambiguous or empty revision table")
-    return str(rows[0][0])
+    return str(row[2])
 
 
 def verify_revision(
@@ -164,6 +175,8 @@ def upgrade(
                 sql.Identifier(namespace)
             )
         )
+        if db.execute("SELECT pg_catalog.current_schema()").fetchone() != (namespace,):
+            raise RuntimeError("Migration namespace does not match the search path")
         db.execute(sql.SQL(_render(target, namespace, current, wanted)))
         db.execute(
             "SELECT pg_catalog.set_config('search_path', %s, true)", (previous[0],)

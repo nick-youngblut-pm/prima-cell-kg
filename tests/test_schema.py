@@ -166,3 +166,42 @@ def test_revision_changes_between_preflight_and_assessment(
     monkeypatch.setattr(rights, "verify_ledger", change_after_verify)
     with pytest.raises(RuntimeError, match="ledger revision"):
         rights.assess_rights(db, ROOT, USE)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("visible", [True, False])
+def test_revision_security_is_a_hold(db: Database, visible: bool) -> None:
+    upgrade(db, "working", "w002_rights")
+    source(db, "root")
+    terms(db, "root")
+    decide(db, "root")
+    db.execute("INSERT INTO alembic_working VALUES ('future')")
+    db.execute("CREATE ROLE revision_reader NOLOGIN")
+    db.execute(
+        "GRANT SELECT ON alembic_working, source_release, terms_observation, license_decision TO revision_reader"
+    )
+    db.execute("ALTER TABLE alembic_working ENABLE ROW LEVEL SECURITY")
+    if visible:
+        db.execute(
+            "CREATE POLICY expected_only ON alembic_working USING (version_num='w002_rights')"
+        )
+    db.execute("SET LOCAL ROLE revision_reader")
+    assert len(db.execute("SELECT * FROM alembic_working").fetchall()) == int(visible)
+    with pytest.raises(RuntimeError, match="row security"):
+        verify_revision(db, "working", "w002_rights")
+    result = rights.assess_rights(db, ROOT, USE)
+    assert not result.allowed
+    assert result.findings[0].reasons == ("ledger_visibility_unverified",)
+
+
+@pytest.mark.postgres
+def test_search_path_must_match_requested_namespace(db: Database) -> None:
+    db.execute('CREATE SCHEMA "$user"')
+    db.execute(
+        sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(db.info.user))
+    )
+    with pytest.raises(RuntimeError, match="search path"):
+        upgrade(db, "working", "w002_rights", namespace="$user")
+    assert db.execute(
+        "SELECT count(*) FROM pg_class WHERE relname IN ('source_release', 'alembic_working')"
+    ).fetchone() == (0,)

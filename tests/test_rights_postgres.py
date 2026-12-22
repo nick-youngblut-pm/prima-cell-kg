@@ -289,6 +289,12 @@ def test_custom_ledger_is_independent_of_public(ledger: Database) -> None:
     decide(ledger, "root", status="suspended")
 
     assert assess_rights(ledger, ROOT, USE).allowed
+    ledger.execute("CREATE ROLE custom_reader NOLOGIN")
+    ledger.execute('GRANT USAGE ON SCHEMA "Ledger" TO custom_reader')
+    ledger.execute(
+        "GRANT SELECT ON source_release, terms_observation, license_decision, alembic_working TO custom_reader"
+    )
+    ledger.execute("SET LOCAL ROLE custom_reader")
     result = assess_rights(ledger, ROOT, USE, schema="Ledger")
     assert result.findings[0].reasons == ("status:suspended",)
 

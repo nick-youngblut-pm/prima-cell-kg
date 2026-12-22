@@ -8,7 +8,7 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import class_row
 
-from prima_cell_kg.schema import verify_ledger
+from prima_cell_kg.schema import RevisionVisibilityError, verify_ledger
 
 MAX_ARTIFACTS = 1000
 
@@ -194,7 +194,13 @@ def assess_rights(
     schema: str = "public",
 ) -> Assessment:
     """Check the entire closure in one statement. Keep findings access-controlled."""
-    expected = verify_ledger(connection, schema)
+    try:
+        expected = verify_ledger(connection, schema)
+    except RevisionVisibilityError:
+        denied = Finding(
+            artifact, None, None, None, None, (), ("ledger_visibility_unverified",)
+        )
+        return Assessment((denied,), None)
     revisions = sql.Identifier(schema, "alembic_working")
     sources = sql.Identifier(schema, "source_release")
     terms = sql.Identifier(schema, "terms_observation")

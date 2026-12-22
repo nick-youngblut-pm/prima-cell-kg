@@ -88,8 +88,8 @@ caches, and authorized retention. No live source is approved here.
 
 For a custom ledger, provision a trusted schema first. Use the same name
 throughout. The upgrade sets a temporary search path for its own statements.
-Grant the reader SELECT on the ledger's `alembic_working` table too. A
-missing or unknown revision prevents assessment.
+Grant the reader USAGE on that schema and SELECT on the four tables above.
+A missing or unknown revision prevents assessment.
 
 ```python
 from prima_cell_kg.schema import upgrade, verify_revision
