@@ -48,6 +48,10 @@ class Probe:
         request = {
             **asdict(self),
             "schema": "batch-probe-v1",
+            "platform": "linux/amd64",
+            "command": "image-default",
+            "mounts": [{"path": "/work", "private": True}],
+            "checkpoint_path": "/work/checkpoint",
             "checkpoint_sha256": sha256(_CHECKPOINT).hexdigest(),
             "result_sha256": sha256(_RESULT).hexdigest(),
             "tasks": 1,
@@ -218,13 +222,17 @@ def inspect(
     state = observed.state
     _require(state in ("pending", "running", "succeeded", "failed"), "unknown outcome")
     digest = None
-    if state == "succeeded":
+    if slurm is not None:
         _require(
-            slurm is not None
-            and slurm.job_id == probe.slurm_job_id
+            slurm.job_id == probe.slurm_job_id
             and slurm.squashfs == probe.squashfs
             and slurm.checkpoint == _CHECKPOINT
-            and slurm.result == observed.staged == _RESULT,
+            and slurm.result == _RESULT,
+            "conflicting Slurm evidence",
+        )
+    if state == "succeeded":
+        _require(
+            slurm is not None and observed.staged == _RESULT,
             "missing or conflicting probe evidence",
         )
         digest = sha256(_RESULT).hexdigest()

@@ -7,8 +7,9 @@ description: Rehearse a synthetic Google Cloud Batch submission and inspect a sa
 
 **Offline only.** Follow the [shared instructions](../../../AGENTS.md) and
 [compute and recovery rules](../graph-research/SKILL.md#compute-and-recovery).
-Keep normal development compute on Slurm. For this separate check, run
-`uv run --locked pytest tests/test_batch_handoff.py` from the repository root.
+Keep normal development compute on Slurm. Start with the locked
+environment or the required cache already available. From the repository
+root, run `uv run --offline --locked pytest tests/test_batch_handoff.py`.
 The [tool](../../../tools/batch_handoff.py) compares normalized records in
 memory. One test reloads synthetic files after the writer exits.
 The tool has no provider client, durable store, submission or settlement

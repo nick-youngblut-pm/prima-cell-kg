@@ -242,3 +242,49 @@ def test_running_cannot_return_to_pending() -> None:
             replace(SAVED, state="running"),
             (Observation(JOB, "pending", "test-log"),),
         )
+
+
+def test_v1_request_digest() -> None:
+    assert PROBE.request_digest == (
+        "8af1baebce05b942827c6f9ac6872ccee09b87415ba32ed2b7ab06743d7c0454"
+    )
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        plan(
+            development=development()
+            | {"network": f"projects/{PROJECT}/global/networks/other-network"}
+        ),
+        plan(
+            development=development()
+            | {"registry": f"{REGION}-docker.pkg.dev/{PROJECT}/other-registry"}
+        ),
+        plan(worker=WORKER.replace("worker", "second")),
+        plan(recipe="sha256:" + "d" * 64),
+        plan(squashfs="sha256:" + "e" * 64),
+        plan(approved_oci="sha256:" + "f" * 64, oci_manifest="sha256:" + "f" * 64),
+        plan(slurm_job_id="124"),
+        plan(maximum_usd_micros=99),
+    ],
+)
+def test_request_drift(probe: Probe) -> None:
+    with pytest.raises(ValueError, match="checkpoint mismatch"):
+        SAVED.bind(probe)
+
+
+@pytest.mark.parametrize("recorded", [SAVED, replace(SAVED, state="failed")])
+def test_failed_job_still_costs_money(recorded: Recorded) -> None:
+    failed = Observation(JOB, "failed", "test-log")
+    assert inspect(PROBE, recorded, (failed,), receipt=FINAL) == Inspection(
+        "failed", None, 30, False
+    )
+    with pytest.raises(ValueError, match="conflicting Slurm evidence"):
+        inspect(
+            PROBE,
+            recorded,
+            (failed,),
+            receipt=FINAL,
+            slurm=replace(SLURM, job_id="124"),
+        )
