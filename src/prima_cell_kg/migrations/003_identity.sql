@@ -1,6 +1,6 @@
 -- Apply once in a transaction. The schema owner maintains the vocabulary.
 CREATE SCHEMA kg;
-CREATE DOMAIN kg.label AS text CHECK (VALUE = btrim(VALUE) AND VALUE <> '');
+CREATE DOMAIN kg.label AS text CHECK (VALUE !~ '^[[:space:]]|[[:space:]]$' AND VALUE <> '');
 CREATE TYPE kg.kind AS ENUM (
     'gene', 'transcript', 'protein', 'complex', 'module', 'pathway',
     'small_molecule', 'family', 'phenotype', 'reaction', 'condition'
@@ -30,8 +30,9 @@ CREATE TABLE kg.identifier (
     taxon integer CHECK (taxon > 0),
     taxon_key integer GENERATED ALWAYS AS (coalesce(taxon, 0)) STORED,
     UNIQUE (id, kind, taxon_key),
+    revision integer NOT NULL DEFAULT 1 CHECK (revision > 0),
     obsolete boolean NOT NULL DEFAULT false,
-    UNIQUE NULLS NOT DISTINCT (namespace, accession, source_release, version, kind, taxon),
+    UNIQUE NULLS NOT DISTINCT (namespace, accession, source_release, version, kind, taxon, revision),
     UNIQUE (id, kind)
 );
 
@@ -46,7 +47,7 @@ CREATE TABLE kg.entity_mapping (
     status text NOT NULL CHECK (status IN ('resolved','ambiguous','unmapped','unknown')),
     candidate_count integer NOT NULL DEFAULT 0,
     CHECK (CASE WHEN status = 'ambiguous' THEN candidate_count >= 2 ELSE candidate_count = 0 END),
-    UNIQUE (identifier_id, mapping_release, kind),
+    UNIQUE (identifier_id, mapping_release, kind, status),
     CHECK ((status = 'resolved') = (entity_id IS NOT NULL)),
     FOREIGN KEY (identifier_id, kind, taxon_key) REFERENCES kg.identifier (id, kind, taxon_key),
     FOREIGN KEY (entity_id, kind, taxon_key) REFERENCES kg.entity (id, kind, taxon_key),
@@ -172,7 +173,8 @@ CREATE TABLE kg.reaction (
     inferred boolean NOT NULL,
     namespace kg.label NOT NULL,
     participant_count integer NOT NULL CHECK (participant_count > 0),
-    UNIQUE (namespace, source_release, original_id)
+    revision integer NOT NULL DEFAULT 1 CHECK (revision > 0),
+    UNIQUE (namespace, source_release, original_id, revision)
 );
 
 CREATE TABLE kg.participant (
@@ -186,15 +188,18 @@ CREATE TABLE kg.participant (
     compartment kg.label,
     identifier_id bigint,
     mapping_release kg.label,
-    CHECK ((entity_id IS NOT NULL AND identifier_id IS NULL AND mapping_release IS NULL)
-        OR (entity_id IS NULL AND identifier_id IS NOT NULL AND mapping_release IS NOT NULL)),
-    FOREIGN KEY (identifier_id, mapping_release, kind)
-        REFERENCES kg.entity_mapping (identifier_id, mapping_release, kind),
+    mapping_status text CHECK (mapping_status IN ('ambiguous','unknown','unmapped')),
+    CHECK ((entity_id IS NOT NULL AND identifier_id IS NULL AND mapping_release IS NULL AND mapping_status IS NULL)
+        OR (entity_id IS NULL AND identifier_id IS NOT NULL AND mapping_release IS NOT NULL AND mapping_status IS NOT NULL)),
+    FOREIGN KEY (identifier_id, mapping_release, kind, mapping_status)
+        REFERENCES kg.entity_mapping (identifier_id, mapping_release, kind, status),
     CHECK (kind IN ('protein','complex','small_molecule','transcript','family')),
-    CHECK (role <> 'catalyst' OR kind IN ('protein','complex','transcript')),
+    CHECK (role <> 'catalyst' OR kind IN ('protein','complex','transcript','family')),
     UNIQUE NULLS NOT DISTINCT (reaction_id, entity_id, identifier_id, mapping_release,
                                role, molecular_state, compartment)
 );
+CREATE INDEX participant_source ON kg.participant (identifier_id, mapping_release, reaction_id)
+    WHERE identifier_id IS NOT NULL;
 CREATE INDEX participant_reverse ON kg.participant (entity_id, reaction_id);
 
 -- Correct a proposition by issuing a new stable identity. Display labels may change.

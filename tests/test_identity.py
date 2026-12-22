@@ -136,6 +136,8 @@ def test_canonical_edges_and_membership(graph: Database) -> None:
             ),
         )
     assert graph.execute("SELECT count(*) FROM kg.assertion").fetchone() == (4,)
+    rejects(graph, "UPDATE kg.assertion SET scope_id='changed'")
+    rejects(graph, "DELETE FROM kg.assertion")
     for name in ("has_member", "member_of"):
         rejects(
             graph, EDGE, "bad", name, 4, "complex", 1, "protein", False, "none", None
@@ -273,7 +275,7 @@ def test_unresolved_event_participant(graph: Database) -> None:
                 (entity, kind, role),
             )
     graph.execute("""
-        INSERT INTO kg.participant VALUES (5,NULL,'small_molecule','input',1,NULL,NULL,1,'v1');
+        INSERT INTO kg.participant VALUES (5,NULL,'small_molecule','input',1,NULL,NULL,1,'v1','unmapped');
         INSERT INTO kg.entity_mapping VALUES
         (1,'small_molecule',8,0,'v2','lookup','r2','resolved');
         INSERT INTO kg.participant VALUES (9,8,'small_molecule','input',1,NULL,NULL);
@@ -282,6 +284,56 @@ def test_unresolved_event_participant(graph: Database) -> None:
     assert graph.execute("""
         SELECT entity_id,mapping_release FROM kg.participant ORDER BY reaction_id
     """).fetchall() == [(None, "v1"), (8, None)]
+
+    with pytest.raises(psycopg.errors.ForeignKeyViolation), graph.transaction():
+        graph.execute("""INSERT INTO kg.participant VALUES
+            (9,NULL,'small_molecule','input',1,NULL,NULL,1,'v2','unmapped')""")
+    graph.execute("""
+        SET CONSTRAINTS ALL DEFERRED;
+        INSERT INTO kg.entity(stable_id,kind,display_name) VALUES
+            ('corrected','reaction','corrected'), ('family','family','family');
+        INSERT INTO kg.reaction(entity_id,namespace,source_release,original_id,event_type,inferred,
+                                participant_count,revision)
+        VALUES (10,'one','r1','event','conversion',false,2,2);
+        INSERT INTO kg.participant VALUES (10,8,'small_molecule','input',1,NULL,NULL),
+            (10,11,'family','catalyst',1,NULL,NULL);
+        INSERT INTO kg.identifier(namespace, accession, source_release, kind, obsolete,revision)
+        VALUES ('local','compound','r1','small_molecule',true,2);
+        SET CONSTRAINTS ALL IMMEDIATE
+    """)
+    assert graph.execute(
+        "SELECT revision,obsolete FROM kg.identifier ORDER BY revision"
+    ).fetchall() == [(1, False), (2, True)]
+    assert graph.execute(
+        "SELECT revision,participant_count FROM kg.reaction WHERE namespace='one' ORDER BY revision"
+    ).fetchall() == [(1, 1), (2, 2)]
+
+
+def test_incomplete_sets(graph: Database) -> None:
+    with pytest.raises(psycopg.errors.CheckViolation), graph.transaction():
+        graph.execute("""
+            INSERT INTO kg.identifier(namespace,accession,source_release,kind,taxon)
+            VALUES ('local','alias','r1','protein',1);
+            INSERT INTO kg.entity_mapping VALUES
+                (1,'protein',NULL,1,'v1','lookup','r1','ambiguous',2);
+            INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id)
+                VALUES (1,'v1','protein',1,1);
+            SET CONSTRAINTS ALL IMMEDIATE
+        """)
+    with pytest.raises(psycopg.errors.CheckViolation), graph.transaction():
+        graph.execute("""
+            INSERT INTO kg.reaction(entity_id,namespace,source_release,original_id,event_type,inferred,
+                                    participant_count)
+            VALUES (5,'one','r1','event','conversion',false,1);
+            SET CONSTRAINTS ALL IMMEDIATE
+        """)
+    with pytest.raises(psycopg.errors.CheckViolation), graph.transaction():
+        graph.execute("""
+            INSERT INTO kg.assertion(stable_id,predicate,source_id,source_kind,target_id,target_kind,
+                scope_id,is_symmetric,sign_rule,mechanism,target_state,sequence_ref,residue,site,after_state)
+            VALUES ('bad','modifies',1,'protein',2,'protein','rest',false,'none',
+                'phosphorylation','before',chr(9),'S',52,'after')
+        """)
 
 
 def test_registry(graph: Database) -> None:
