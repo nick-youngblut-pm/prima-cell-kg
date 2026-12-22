@@ -228,3 +228,41 @@ def test_overflow_never_returns_a_partial_approval(
     result = assess_rights(ledger, ROOT, USE)
     assert not result.allowed
     assert result.findings[0].reasons == ("closure_too_large",)
+
+
+def test_staging_parent_cannot_satisfy_ledger_reference(ledger: Database) -> None:
+    ledger.execute("CREATE TEMP TABLE source_release (artifact_id text)")
+    ledger.execute("INSERT INTO source_release VALUES ('staged')")
+    with pytest.raises(psycopg.errors.ForeignKeyViolation), ledger.transaction():
+        ledger.execute(
+            """
+            INSERT INTO public.source_release
+            (artifact_id, resource, release_version, file_sha256, file_url,
+             file_retrieved_at, partition_name, upstream_ids, lineage_complete)
+            VALUES ('root', 'root', 'v1', %s, 'https://example.org/file', now(),
+                    'public', ARRAY['staged'], true)
+            """,
+            (ROOT.file_sha256,),
+        )
+
+
+def test_dangling_parent_after_partial_restore_denies_use(ledger: Database) -> None:
+    ledger.execute("ALTER TABLE source_release DISABLE TRIGGER check_rights_parents")
+    source(ledger, "root", "missing")
+    ledger.execute("ALTER TABLE source_release ENABLE TRIGGER check_rights_parents")
+    terms(ledger, "root")
+    decide(ledger, "root")
+    result = assess_rights(ledger, ROOT, USE)
+    assert not result.allowed
+    assert result.findings[0].reasons == ("missing_input:missing",)
+
+
+def test_staging_tables_do_not_replace_authoritative_reads(ledger: Database) -> None:
+    source(ledger, "root")
+    terms(ledger, "root")
+    decide(ledger, "root")
+    decide(ledger, "root", revision=2, status="suspended")
+    ledger.execute(
+        "CREATE TEMP TABLE license_decision AS SELECT * FROM public.license_decision WHERE decision_version = 1"
+    )
+    assert assess_rights(ledger, ROOT, USE).findings[0].reasons == ("status:suspended",)

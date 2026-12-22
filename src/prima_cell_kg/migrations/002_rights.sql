@@ -32,14 +32,22 @@ CREATE INDEX source_release_upstream ON source_release USING gin (upstream_ids);
 
 -- Immutable parent sets, inserted parents first. No concurrent insert can
 -- reference a parent it cannot see, and no existing edge can be reversed.
-CREATE FUNCTION check_rights_parents() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION check_rights_parents() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog AS $$
+DECLARE
+    invalid_parent boolean;
 BEGIN
-    IF EXISTS (
-        SELECT FROM unnest(NEW.upstream_ids) AS parent(id)
-        WHERE id = NEW.artifact_id OR NOT EXISTS (
-            SELECT FROM source_release WHERE artifact_id = parent.id
-        )
-    ) THEN
+    -- Resolve parents in the target schema even when the writer stages
+    -- another source_release table earlier on its search path.
+    EXECUTE format(
+        'SELECT EXISTS (
+            SELECT FROM unnest($1) AS parent(id)
+            WHERE id = $2 OR NOT EXISTS (
+                SELECT FROM %I.source_release WHERE artifact_id = parent.id
+            )
+        )', TG_TABLE_SCHEMA
+    ) INTO invalid_parent USING NEW.upstream_ids, NEW.artifact_id;
+    IF invalid_parent THEN
         RAISE EXCEPTION 'Missing or cyclic rights dependency' USING ERRCODE = '23503';
     END IF;
     RETURN NEW;

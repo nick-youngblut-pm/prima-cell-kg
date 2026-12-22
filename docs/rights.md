@@ -1,7 +1,8 @@
 # Check an artifact before use
 
 Apply `src/prima_cell_kg/migrations/002_rights.sql` once in a transaction
-with a trusted search path. The ledger contains metadata only. Use separate
+with a trusted search path. Pass the ledger schema to `assess_rights`
+as the `schema` keyword if it differs from `public`. Use separate
 trusted writers and a reader with full visibility of these three tables.
 Restrict schema creation and history changes to the owner. Never expose
 the detailed findings through an audience-facing API.

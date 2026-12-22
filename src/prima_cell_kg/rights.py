@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 
 import psycopg
+from psycopg import sql
 from psycopg.rows import class_row
 
 MAX_ARTIFACTS = 1000
@@ -84,11 +85,11 @@ class Assessment:
 @dataclass(frozen=True)
 class _Record:
     artifact_id: str
-    release_version: str
-    file_sha256: str
-    file_retrieved_at: datetime
-    partition_name: str
-    lineage_complete: bool
+    release_version: str | None
+    file_sha256: str | None
+    file_retrieved_at: datetime | None
+    partition_name: str | None
+    lineage_complete: bool | None
     terms_version: int | None
     terms_sha256: str | None
     terms_url: str | None
@@ -105,7 +106,17 @@ class _Record:
     required_controls: list[str] | None
     checked_at: datetime
 
-    def check(self, use: Use) -> Finding:
+    def check(self, use: Use, root: Artifact) -> Finding:
+        if (
+            self.release_version is None
+            or self.file_sha256 is None
+            or self.file_retrieved_at is None
+        ):
+            # There is no trustworthy pin for an unresolved ID. Attribute
+            # the denial to the requested artifact instead.
+            return Finding(
+                root, None, None, None, None, (), (f"missing_input:{self.artifact_id}",)
+            )
         # Compare absolute instants even across a repeated local hour.
         checked_at = self.checked_at.astimezone(UTC)
         reasons = []
@@ -167,20 +178,27 @@ class _Record:
 
 
 def assess_rights(
-    connection: psycopg.Connection[tuple[object, ...]], artifact: Artifact, use: Use
+    connection: psycopg.Connection[tuple[object, ...]],
+    artifact: Artifact,
+    use: Use,
+    *,
+    schema: str = "public",
 ) -> Assessment:
     """Check the entire closure in one statement. Keep findings access-controlled."""
+    sources = sql.Identifier(schema, "source_release")
+    terms = sql.Identifier(schema, "terms_observation")
+    decisions = sql.Identifier(schema, "license_decision")
     with connection.cursor(row_factory=class_row(_Record)) as cursor:
         cursor.execute(
-            """
+            sql.SQL("""
             WITH RECURSIVE inputs(id) AS (
-                SELECT artifact_id::text FROM source_release
+                SELECT artifact_id::text FROM {sources}
                 WHERE artifact_id = %s AND release_version = %s AND file_sha256 = %s
                 UNION
                 SELECT unnest(s.upstream_ids)
-                FROM inputs i JOIN source_release s ON s.artifact_id = i.id
+                FROM inputs i JOIN {sources} s ON s.artifact_id = i.id
             )
-            SELECT s.artifact_id, s.release_version, s.file_sha256, s.file_retrieved_at,
+            SELECT i.id AS artifact_id, s.release_version, s.file_sha256, s.file_retrieved_at,
                    s.partition_name, s.lineage_complete,
                    t.terms_version, t.terms_sha256, t.terms_url, t.terms_retrieved_at,
                    d.decision_version, d.status, d.audience, d.effective_at,
@@ -188,26 +206,29 @@ def assess_rights(
                    d.notices::text[], d.required_controls::text[],
                    statement_timestamp() AS checked_at
             FROM (SELECT id FROM inputs LIMIT %s) i
-            JOIN source_release s ON s.artifact_id = i.id
+            LEFT JOIN {sources} s ON s.artifact_id = i.id
             LEFT JOIN LATERAL (
-                SELECT * FROM terms_observation WHERE artifact_id = i.id
+                SELECT * FROM {terms} WHERE artifact_id = i.id
                 ORDER BY terms_version DESC LIMIT 1
             ) t ON true
             LEFT JOIN LATERAL (
-                SELECT * FROM license_decision
+                SELECT * FROM {decisions}
                 WHERE artifact_id = i.id AND terms_version = t.terms_version
                 ORDER BY decision_version DESC LIMIT 1
             ) d ON true
-            WHERE NOT row_security_active('source_release')
-              AND NOT row_security_active('terms_observation')
-              AND NOT row_security_active('license_decision')
+            WHERE NOT row_security_active(%s::text)
+              AND NOT row_security_active(%s::text)
+              AND NOT row_security_active(%s::text)
             ORDER BY i.id COLLATE "C"
-            """,
+            """).format(sources=sources, terms=terms, decisions=decisions),
             (
                 artifact.artifact_id,
                 artifact.release_version,
                 artifact.file_sha256,
                 MAX_ARTIFACTS + 1,
+                sources.as_string(connection),
+                terms.as_string(connection),
+                decisions.as_string(connection),
             ),
         )
         records = cursor.fetchall()
@@ -216,4 +237,4 @@ def assess_rights(
         reason = "closure_too_large" if records else "unknown_artifact"
         findings = (Finding(artifact, None, None, None, None, (), (reason,)),)
         return Assessment(findings, checked_at)
-    return Assessment(tuple(row.check(use) for row in records), checked_at)
+    return Assessment(tuple(row.check(use, artifact) for row in records), checked_at)
