@@ -16,10 +16,13 @@ RULES = {
     "credential": re.compile(
         r"(?i)(?:-----BEGIN [A-Z ]*PRIVATE KEY|"
         r"\b(?:gh[pousr]_|github_pat_|sk-|AKIA|AIza|xox[baprs]-)[\w-]{12,}|"
+        r"\bbearer[ \t]+[\w.~+/-]{12,}|"
         r"\b[\w-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)"
-        r"[\w-]*['\"]?[ \t]*[:=][ \t]*['\"]?[^\s'\"$]{6,}|"
+        r"[\w-]*['\"]?[ \t]*[:=][ \t]*"
+        r"(?:['\"]|(?![a-z_][\w.]*[.(\[]))(?!\$[\w{(])[^\s'\"]{6,}|"
         r"://[^/\s:@]+:[^/\s@]+@)"
     ),
+    "database export": re.compile(r"(?im)^-- PostgreSQL database dump\b"),
     "artifact": re.compile(
         r"(?i)\.(?:h5ad|parquet|csv|tsv|fastq|bam|dump|rds|pem)\b|"
         r"(?:^|[/\\\"'\s])(?:[.](?:key|env))\b"
@@ -39,7 +42,7 @@ def violation(data: bytes) -> str | None:
 
 def file_violation(name: str, data: bytes) -> str | None:
     path = PurePosixPath(name)
-    if "review" in path.parts:
+    if path.parts[:1] == ("review",):
         return "review report"
     if path.suffix not in TEXT and path.name not in SPECIAL:
         return "file type"
@@ -60,6 +63,8 @@ def check_index() -> None:
         mode, digest, stage = info.split()
         if mode not in (b"100644", b"100755") or stage != b"0" or violation(name):
             sys.exit("Unexpected file name, type or unresolved merge in index.")
+        if reason := file_violation(name.decode(), b""):
+            sys.exit(f"Check staged file {name.decode()!a} for {reason}.")
         data = subprocess.check_output(["git", "cat-file", "blob", digest.decode()])
         if reason := file_violation(name.decode(), data):
             sys.exit(f"Check staged file {name.decode()!a} for {reason}.")

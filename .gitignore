@@ -16,7 +16,7 @@ dist/
 data/
 private/
 outputs/
-review/
+/review/
 *.h5ad
 *.fastq
 *.bam

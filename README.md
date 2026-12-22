@@ -39,7 +39,7 @@ TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres uv run --locked 
 
 Use synthetic examples only. Keep credentials, private paths, real datasets,
 manifests, reports and run output outside the checkout. Before committing,
-inspect the staged diff and run `python3 tools/public_check.py`. It checks
+inspect the staged diff and run `uv run --locked python tools/public_check.py`. It checks
 the Git index for unexpected file types and common sensitive patterns.
 This heuristic cannot identify all private content. Review each change
 before pushing. CI runs without private inputs, scans captured build and

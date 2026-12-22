@@ -1,3 +1,5 @@
+import subprocess
+
 import pytest
 
 from tools.public_check import file_violation, violation
@@ -58,3 +60,31 @@ def test_config_and_output(key: str) -> None:
         assert file_violation("settings.toml", value.encode()) == "credential"
     assert violation(f"{key}=${{EXAMPLE}}".encode()) is None
     assert violation(b"task-level-identifiers") is None
+
+
+def test_code_references() -> None:
+    assert not file_violation("skills/review/SKILL.md", b"How to review")
+    assert not file_violation("schema.sql", b"CREATE SCHEMA example;")
+    assert file_violation("data.sql", b"-- PostgreSQL " + b"database dump\n")
+    for expression in (
+        'os.environ["EXAMPLE"]',
+        'os.getenv("EXAMPLE")',
+        "settings.password",
+        "response.next_page_token",
+        '"${EXAMPLE}"',
+    ):
+        assert not violation(b"token = " + expression.encode())
+    assert violation(b"password=" + b"pa$$w0rd123")
+    assert violation(b"Authorization: Bearer " + b"x" * 24)
+
+
+def test_reject_before_loading(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools import public_check
+
+    def files(args: list[str]) -> bytes:
+        assert args[1] == "ls-files"
+        return b"100644 abc 0\tarchive.bin\0"
+
+    monkeypatch.setattr(subprocess, "check_output", files)
+    with pytest.raises(SystemExit, match="file type"):
+        public_check.check_index()
