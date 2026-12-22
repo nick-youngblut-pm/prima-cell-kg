@@ -1,11 +1,7 @@
 """Use the authority suite's isolated multi-login database in disposable CI."""
 
 import os
-from collections.abc import Callable
 from dataclasses import replace
-from functools import wraps
-from pathlib import Path
-from traceback import extract_tb
 from uuid import uuid4
 
 import pytest
@@ -28,7 +24,6 @@ from prima_cell_kg.rights import Artifact
 from prima_cell_kg.schema import upgrade, verify_revision
 from tests import test_authority
 from tests.test_evidence_review import BATCH, SOURCE, batch_for, inspect, reconstruct
-from tools.public_check import violation
 
 pytestmark = [
     pytest.mark.postgres,
@@ -38,32 +33,7 @@ logins = test_authority.logins
 type Sessions = dict[str, test_authority.Connection]
 
 
-def diagnostic[**P, R](function: Callable[P, R]) -> Callable[P, R]:
-    @wraps(function)
-    def run(*args: P.args, **kwargs: P.kwargs) -> R:
-        try:
-            return function(*args, **kwargs)
-        except Exception as error:
-            summary = os.getenv("GITHUB_STEP_SUMMARY")
-            if summary:
-                with Path(summary).open("a") as output:
-                    for frame in extract_tb(error.__traceback__):
-                        name = Path(frame.filename).name
-                        if name in {
-                            "test_evidence_review_postgres.py",
-                            "evidence_review.py",
-                            "test_evidence_review.py",
-                        }:
-                            label = f"{name} assertion number {frame.lineno}"
-                            if not violation(label.encode()):
-                                print(label, file=output)
-            raise
-
-    return run
-
-
 @pytest.fixture(scope="module")
-@diagnostic
 def sessions(logins: Sessions) -> Sessions:
     owner = logins["owner"]
     upgrade(owner, "protected", protected_admin=owner.info.user)
@@ -72,7 +42,6 @@ def sessions(logins: Sessions) -> Sessions:
 
 
 @pytest.fixture
-@diagnostic
 def readers(sessions: Sessions, db: test_authority.Connection) -> Readers:
     upgrade(db, "working")
     verify_revision(db, "working")
@@ -123,7 +92,6 @@ def approve(sessions: Sessions, readers: Readers, *, route: bool = True) -> Batc
     return replace(batch_for("agree", "link", "shift"), access=access)
 
 
-@diagnostic
 def test_authenticated_complete_verdicts(sessions: Sessions, readers: Readers) -> None:
     owner = sessions["owner"]
     batch = approve(sessions, readers)
@@ -180,7 +148,6 @@ def test_authenticated_complete_verdicts(sessions: Sessions, readers: Readers) -
         verify_review(readers, batch, record)
 
 
-@diagnostic
 def test_access_and_registered_signs(sessions: Sessions, readers: Readers) -> None:
     with pytest.raises(PermissionError):
         check_access(readers, approve(sessions, readers, route=False))
@@ -212,7 +179,6 @@ def test_access_and_registered_signs(sessions: Sessions, readers: Readers) -> No
         verify_review(readers, unsigned, record)
 
 
-@diagnostic
 def test_partial_or_fabricated_record(sessions: Sessions, readers: Readers) -> None:
     owner = sessions["owner"]
     batch = approve(sessions, readers)
@@ -248,7 +214,6 @@ def test_partial_or_fabricated_record(sessions: Sessions, readers: Readers) -> N
         verify_review(readers, batch, record)
 
 
-@diagnostic
 def test_quarantine_unsampled_ambiguity(sessions: Sessions, readers: Readers) -> None:
     batch = replace(BATCH, access=approve(sessions, readers).access)
 
@@ -265,7 +230,6 @@ def test_quarantine_unsampled_ambiguity(sessions: Sessions, readers: Readers) ->
         verify_review(readers, batch, record)
 
 
-@diagnostic
 def test_rejections_stay_on_record(sessions: Sessions, readers: Readers) -> None:
     batch = approve(sessions, readers)
     record = simulate_review(batch, reconstruct, inspect)
@@ -286,7 +250,6 @@ def test_rejections_stay_on_record(sessions: Sessions, readers: Readers) -> None
     assert verify_review(readers, fixed, retry) == retry.sample
 
 
-@diagnostic
 def test_stale_reader_revision(sessions: Sessions, readers: Readers) -> None:
     batch = approve(sessions, readers)
     with readers.working.transaction(force_rollback=True):
