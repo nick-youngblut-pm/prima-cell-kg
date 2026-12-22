@@ -1,0 +1,53 @@
+# Copy outside the checkout. Fill every field. Limits must be positive except GPU seconds.
+environment = "development"
+project = ""
+region = "" # common Cloud SQL, storage, registry and Batch region
+worker_region = "" # external cluster
+network = ""
+instance = ""
+staging_bucket = ""
+staging_prefix = "" # one segment without a trailing slash, for create and get
+release_bucket = ""
+release_prefix = "" # one segment without a trailing slash, for create and get
+retention_seconds = 0 # the irreversible lock requires separate approval
+registry = ""
+managed_credential_version = 0
+managed_credential_name = "" # dedicated to ingestion only
+max_parallel_jobs = 0 # concurrent jobs across the run
+max_attempts = 0 # per work item, including the initial attempt
+
+[databases]
+working = ""
+authority = ""
+snapshot = ""
+sibling = "" # second isolated generation for denial testing
+
+# Distinct service account IDs, without domains
+[accounts]
+producer = ""
+worker = ""
+ingestion = ""
+reviewer = ""
+approver = ""
+accountant = ""
+publisher = ""
+builder = ""
+reader = ""
+sibling_reader = ""
+
+# Proposed bounds only. Approval belongs in the independent store.
+[slurm]
+cpu_seconds = 0
+gpu_seconds = 0 # zero forbids GPU use
+source_id = ""
+max_age_seconds = 0
+
+[batch]
+usd_micros = 0
+source_id = ""
+max_age_seconds = 0
+
+[model]
+tokens = 0
+source_id = ""
+max_age_seconds = 0
