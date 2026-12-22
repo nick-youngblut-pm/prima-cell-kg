@@ -1,0 +1,262 @@
+"""Offline checks for one synthetic Batch probe. No client or dispatch path.
+
+Inputs are normalized, independently sourced records. These pure comparisons
+cannot authenticate a record, enforce a lease or change an account balance.
+"""
+
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+from typing import Any
+from uuid import UUID
+
+_CHECKPOINT = b"v1 10\n"
+_RESULT = b"sum=55"
+_NAME = r"[a-z][a-z0-9-]{0,61}[a-z0-9]"
+_PROJECT = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
+
+
+def _require(ok: bool, message: str) -> None:
+    if not ok:
+        raise ValueError(message)
+
+
+def _matches(pattern: str, value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+@dataclass(frozen=True)
+class Probe:
+    """Trusted request template. The broker supplies a unique attempt later."""
+
+    project: str
+    region: str
+    network: str
+    worker: str
+    image: str
+    recipe: str
+    squashfs: str
+    slurm_job_id: str
+    maximum_usd_micros: int
+
+    @property
+    def request_digest(self) -> str:
+        # Internal contract, not a provider payload. Run the image default
+        # command against the verified second-phase input on a private volume.
+        request = {
+            **asdict(self),
+            "schema": "batch-probe-v1",
+            "platform": "linux/amd64",
+            "command": "image-default",
+            "mounts": [{"path": "/work", "private": True}],
+            "checkpoint_path": "/work/checkpoint",
+            "checkpoint_sha256": sha256(_CHECKPOINT).hexdigest(),
+            "result_sha256": sha256(_RESULT).hexdigest(),
+            "tasks": 1,
+            "cpu_milli": 1000,
+            "memory_mib": 512,
+            "wall_seconds": 300,
+            "retries": 0,
+            "external_ip": False,
+        }
+        encoded = json.dumps(request, sort_keys=True, separators=(",", ":"))
+        return sha256(encoded.encode()).hexdigest()
+
+
+def plan_probe(
+    development: Mapping[str, Any],
+    *,
+    owner_project: str,
+    worker: str,
+    approved_oci: str,
+    oci_manifest: str,
+    recipe: str,
+    squashfs: str,
+    slurm_job_id: str,
+    maximum_usd_micros: int,
+) -> Probe:
+    """Project a verified development plan and Conversion into a probe."""
+    project = development["project"]
+    region = development["region"]
+    registry = development["registry"]
+    network = development["network"]
+    accounts = development["service_accounts"]
+    route = development["proposed_routes"]["batch"]
+    _require(
+        development["environment"] == "development"
+        and _matches(_PROJECT, owner_project)
+        and project == owner_project
+        and _matches(_NAME, region)
+        and _matches(rf"{region}-docker\.pkg\.dev/{project}/{_NAME}", registry)
+        and _matches(rf"projects/{project}/global/networks/{_NAME}", network),
+        "development target mismatch",
+    )
+    _require(
+        _matches(rf"{_PROJECT}@{project}\.iam\.gserviceaccount\.com", worker)
+        and bool(accounts)
+        and worker not in accounts.values(),
+        "dedicated worker required",
+    )
+    _require(
+        _matches("[1-9][0-9]*", slurm_job_id)
+        and oci_manifest == approved_oci
+        and all(
+            _matches("sha256:[0-9a-f]{64}", d) for d in (approved_oci, recipe, squashfs)
+        ),
+        "conversion mismatch",
+    )
+    _require(
+        route["unit"] == "usd_micros"
+        and type(route["ceiling"]) is int
+        and type(maximum_usd_micros) is int
+        and 0 < maximum_usd_micros <= route["ceiling"],
+        "invalid reservation bound",
+    )
+    return Probe(
+        project,
+        region,
+        network,
+        worker,
+        f"{registry}/probe@{approved_oci}",
+        recipe,
+        squashfs,
+        slurm_job_id,
+        maximum_usd_micros,
+    )
+
+
+@dataclass(frozen=True)
+class Job:
+    resource: str
+    attempt_id: UUID
+    request_digest: str
+    worker: str
+    image: str
+
+
+@dataclass(frozen=True)
+class Recorded:
+    """Projection of a persisted Attempt, its Intent, Work and BatchTarget."""
+
+    project: str
+    region: str
+    attempt_id: UUID
+    job_id: str | None
+    request_digest: str
+    route: str
+    state: str
+    output_digest: str | None
+
+    def bind(self, probe: Probe) -> Job:
+        """Match the broker's persisted Batch attempt before modeling submission."""
+        _require(
+            self.route == "batch"
+            and (self.project, self.region) == (probe.project, probe.region)
+            and isinstance(self.attempt_id, UUID)
+            and self.attempt_id.version == 4
+            and self.job_id == f"job-{self.attempt_id.hex}"
+            and self.request_digest == probe.request_digest,
+            "checkpoint mismatch",
+        )
+        return Job(
+            f"projects/{self.project}/locations/{self.region}/jobs/{self.job_id}",
+            self.attempt_id,
+            self.request_digest,
+            probe.worker,
+            probe.image,
+        )
+
+
+@dataclass(frozen=True)
+class Observation:
+    job: Job
+    state: str
+    log_ref: str
+    # Result of a successful task, independently read from restricted staging.
+    staged: bytes | None = None
+
+
+@dataclass(frozen=True)
+class SlurmResult:
+    job_id: str
+    squashfs: str
+    checkpoint: bytes
+    result: bytes
+
+
+@dataclass(frozen=True)
+class Receipt:
+    """Final usage priced independently and compared with final billing."""
+
+    job: Job
+    usage_usd_micros: int
+    billed_usd_micros: int
+
+
+@dataclass(frozen=True)
+class Inspection:
+    state: str
+    output_digest: str | None
+    charged_usd_micros: int
+    outstanding: bool
+
+
+def inspect(
+    probe: Probe,
+    recorded: Recorded,
+    matches: tuple[Observation, ...],
+    *,
+    slurm: SlurmResult | None = None,
+    receipt: Receipt | None = None,
+) -> Inspection:
+    """Inspect the complete union of attempt and ID matches. Never retry."""
+    expected = recorded.bind(probe)
+    _require(len(matches) == 1, "missing or ambiguous job")
+    (observed,) = matches
+    _require(
+        observed.job == expected and bool(observed.log_ref.strip()),
+        "job identity or log mismatch",
+    )
+    state = observed.state
+    _require(state in ("pending", "running", "succeeded", "failed"), "unknown outcome")
+    digest = None
+    if slurm is not None:
+        _require(
+            slurm.job_id == probe.slurm_job_id
+            and slurm.squashfs == probe.squashfs
+            and slurm.checkpoint == _CHECKPOINT
+            and slurm.result == _RESULT,
+            "conflicting Slurm evidence",
+        )
+    if state == "succeeded":
+        _require(
+            slurm is not None and observed.staged == _RESULT,
+            "missing or conflicting probe evidence",
+        )
+        digest = sha256(_RESULT).hexdigest()
+    else:
+        _require(observed.staged is None, "unexpected output")
+
+    _require(
+        (
+            recorded.state in ("unknown", "pending", "running")
+            and (recorded.state != "running" or state != "pending")
+            and recorded.output_digest is None
+        )
+        or (recorded.state == state and recorded.output_digest == digest),
+        "checkpoint history mismatch",
+    )
+    maximum = probe.maximum_usd_micros
+    if receipt is None:
+        return Inspection(state, digest, maximum, True)
+    _require(
+        state in ("succeeded", "failed")
+        and receipt.job == expected
+        and type(receipt.usage_usd_micros) is int
+        and type(receipt.billed_usd_micros) is int
+        and 0 <= receipt.usage_usd_micros == receipt.billed_usd_micros <= maximum,
+        "accounting mismatch",
+    )
+    return Inspection(state, digest, receipt.billed_usd_micros, False)
