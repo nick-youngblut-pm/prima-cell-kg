@@ -1,9 +1,10 @@
 # Check an artifact before use
 
-Apply `src/prima_cell_kg/migrations/002_rights.sql` once in a transaction
-with a trusted search path. Pass the ledger schema to `assess_rights`
+Apply the working Alembic history with `upgrade(connection, "working", "w002_rights")`
+from `prima_cell_kg.schema` on an empty target. Pass the ledger schema to `assess_rights`
 as the `schema` keyword if it differs from `public`. Use separate
-trusted writers and a reader with full visibility of these three tables.
+trusted writers. Grant the reader SELECT and full visibility on
+`source_release`, `terms_observation`, `license_decision` and `alembic_working`.
 Active row security on any of them denies the check with
 `ledger_visibility_unverified`, even if the policy permits every row.
 Restrict schema creation and history changes to the owner. Never expose
@@ -84,3 +85,16 @@ Indexing findings by pin could discard a denial.
 This check supplies one input to admission. Callers still handle identity,
 access, scientific qualification, revocation of existing snapshots and
 caches, and authorized retention. No live source is approved here.
+
+For a custom ledger, provision a trusted schema first. Use the same name
+throughout. The upgrade sets a temporary search path for its own statements.
+Grant the reader USAGE on that schema and SELECT on the four tables above.
+A missing or unknown revision prevents assessment.
+
+```python
+from prima_cell_kg.schema import upgrade, verify_revision
+
+upgrade(connection, "working", "w002_rights", namespace="Ledger")
+verify_revision(connection, "working", "w002_rights", namespace="Ledger")
+result = assess_rights(connection, pin, use, schema="Ledger")
+```

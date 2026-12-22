@@ -53,6 +53,48 @@ commit before sharing a branch. If a credential is exposed, revoke or rotate
 it immediately. Removing the line in a later commit leaves the original
 value in history.
 
+## PostgreSQL schema revisions
+
+Provision an empty database and its roles separately. The migration API
+requires a psycopg connection at `READ COMMITTED` isolation. It runs packaged, forward-only
+Alembic revisions using SQLAlchemy 2.x and the PostgreSQL dialect. It
+generates SQL from the current revision to the requested revision, then
+applies it and verifies the result in one transaction. An outer transaction
+remains the caller's responsibility. No credentials enter Alembic.
+
+```python
+from prima_cell_kg.schema import upgrade, verify_revision
+
+# Run as the working schema owner on an existing, approved database.
+revision = upgrade(connection, "working")
+verify_revision(connection, "working", revision)
+```
+
+- Select `working`, `protected` or `serving` explicitly. Each has a separate
+  revision table in `public` by default. A custom rights ledger tracks its own
+  working revision in its selected namespace. Working and protected schemas may share a
+  database. Use an empty, separate database for serving. Its reader only
+  checks compatibility. Never run migrations from a reader.
+- Only a designated administrator runs the protected history. Supply
+  `protected_admin` from independent configuration. The helper requires
+  matching session and current roles. Restrict PostgreSQL creation rights,
+  table ownership and migration access separately. Keep the search path and
+  schema owners trusted. The supplied name alone cannot authorize an actor.
+- Keep the revision files and their SQL resources immutable. Add a revision
+  under `src/prima_cell_kg/migrations/<target>/versions/` for each change.
+  Include a seeded upgrade check and run the complete PostgreSQL suite.
+  Record each returned revision separately from file format and reader
+  versions. Never stamp an unmanaged database as migrated. Rebuild disposable
+  targets from scratch and hold any existing data for reviewed reconciliation.
+
+CI uses a disposable cluster. Its setup login creates and drops isolated
+test databases. The tests build each history, verify the revision, replay
+upgrades and reject incompatible versions. The initial working upgrade
+starts with a seeded rights ledger and checks preserved records, constraints
+and the new index. Until a release exists, the other histories start at
+their empty baselines. When shipping a release, pin its revisions for the
+next upgrade test.
+
 ## Synthetic review calibration
 
 See [synthetic review calibration](docs/calibration.md) to rehearse sampling

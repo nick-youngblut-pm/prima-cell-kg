@@ -1,13 +1,12 @@
 from dataclasses import replace
 from datetime import UTC
-from importlib.resources import files
 
 import psycopg
 import pytest
-from psycopg import sql
 
 from prima_cell_kg import rights
 from prima_cell_kg.rights import Artifact, Operation, Use, assess_rights
+from prima_cell_kg.schema import upgrade
 
 pytestmark = pytest.mark.postgres
 type Database = psycopg.Connection[tuple[object, ...]]
@@ -17,8 +16,7 @@ USE = Use("team", frozenset({Operation.STORAGE}), notices=frozenset({"credit"}))
 
 @pytest.fixture
 def ledger(db: Database) -> Database:
-    migration = files("prima_cell_kg").joinpath("migrations/002_rights.sql")
-    db.execute(sql.SQL(migration.read_text()))
+    upgrade(db, "working", "w002_rights")
     return db
 
 
@@ -201,7 +199,7 @@ def test_filtered_ledger_cannot_reveal_stale_grant(ledger: Database) -> None:
     decide(ledger, "root", revision=2, status="suspended")
     ledger.execute("CREATE ROLE rights_test_reader NOLOGIN")
     ledger.execute(
-        "GRANT SELECT ON source_release, terms_observation, license_decision TO rights_test_reader"
+        "GRANT SELECT ON source_release, terms_observation, license_decision, alembic_working TO rights_test_reader"
     )
     ledger.execute("ALTER TABLE license_decision ENABLE ROW LEVEL SECURITY")
     ledger.execute(
@@ -283,8 +281,7 @@ def test_custom_ledger_is_independent_of_public(ledger: Database) -> None:
 
     ledger.execute('CREATE SCHEMA "Ledger"')
     ledger.execute('SET LOCAL search_path TO "Ledger"')
-    migration = files("prima_cell_kg").joinpath("migrations/002_rights.sql")
-    ledger.execute(sql.SQL(migration.read_text()))
+    upgrade(ledger, "working", "w002_rights", namespace="Ledger")
     with pytest.raises(psycopg.errors.ForeignKeyViolation), ledger.transaction():
         source(ledger, "root", "base")
     source(ledger, "root")
@@ -292,5 +289,33 @@ def test_custom_ledger_is_independent_of_public(ledger: Database) -> None:
     decide(ledger, "root", status="suspended")
 
     assert assess_rights(ledger, ROOT, USE).allowed
+    ledger.execute("CREATE ROLE custom_reader NOLOGIN")
+    ledger.execute('GRANT USAGE ON SCHEMA "Ledger" TO custom_reader')
+    ledger.execute(
+        "GRANT SELECT ON source_release, terms_observation, license_decision, alembic_working TO custom_reader"
+    )
+    ledger.execute("SET LOCAL ROLE custom_reader")
     result = assess_rights(ledger, ROOT, USE, schema="Ledger")
     assert result.findings[0].reasons == ("status:suspended",)
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_unversioned_or_future_ledger_cannot_approve(
+    ledger: Database, custom: bool
+) -> None:
+    namespace = "public"
+    if custom:
+        namespace = "Ledger"
+        ledger.execute('CREATE SCHEMA "Ledger"')
+        upgrade(ledger, "working", "w002_rights", namespace=namespace)
+        ledger.execute('SET LOCAL search_path TO "Ledger"')
+    source(ledger, "root")
+    terms(ledger, "root")
+    decide(ledger, "root")
+    assert assess_rights(ledger, ROOT, USE, schema=namespace).allowed
+    ledger.execute("UPDATE alembic_working SET version_num='future'")
+    with pytest.raises(RuntimeError, match="ledger revision"):
+        assess_rights(ledger, ROOT, USE, schema=namespace)
+    ledger.execute("DROP TABLE alembic_working")
+    with pytest.raises(RuntimeError, match="ledger revision"):
+        assess_rights(ledger, ROOT, USE, schema=namespace)
