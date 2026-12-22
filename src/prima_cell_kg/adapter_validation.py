@@ -1,0 +1,353 @@
+"""Offline, same-run validation of synthetic adapters. Never execute submitted code."""
+
+import json
+import re
+from dataclasses import asdict, dataclass, field
+from hashlib import sha256
+from typing import Literal
+
+from prima_cell_kg.checkpoint import Hold, Manifest, Notes, Run
+from prima_cell_kg.evidence_review import (
+    Access,
+    Agent,
+    Batch,
+    Database,
+    Readers,
+    Review,
+    Sample,
+    check_access,
+    verify_review,
+)
+from prima_cell_kg.images import ContainerImage
+from prima_cell_kg.schema import verify_revision
+
+
+def _encode(*values: object) -> bytes:
+    return json.dumps(values, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _digest(*values: object) -> str:
+    return sha256(_encode(*values)).hexdigest()
+
+
+def _require_hashes(*values: str) -> None:
+    if any(type(s) is not str or not re.fullmatch("[0-9a-f]{64}", s) for s in values):
+        raise ValueError("Expected lowercase SHA-256")
+
+
+@dataclass(frozen=True)
+class Adapter:
+    """Trusted reconstruction from the current run, executable and test fixture."""
+
+    run: Run
+    source: bytes = field(repr=False)
+    dependencies: tuple[str, ...]
+    rules_sha256: str
+    known_input: bytes = field(repr=False)
+    expected_output: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        run = self.run
+        if (
+            type(run) is not Run
+            or type(run.input_digests) is not tuple
+            or not run.input_digests
+            or any(
+                type(s) is not str or not s.strip() or "\0" in s
+                for s in (run.run_id, run.scope_id, run.objective, run.revision)
+            )
+        ):
+            raise ValueError("Incomplete run")
+        _require_hashes(
+            run.policy_version, run.image_digest, self.rules_sha256, *run.input_digests
+        )
+        if run.container is not None:
+            run.require_container()
+        if any(
+            type(b) is not bytes or not b.strip()
+            for b in (self.source, self.known_input, self.expected_output)
+        ):
+            raise ValueError("Source and known-answer fixture required")
+        pins = self.dependencies
+        if type(pins) is not tuple or not pins:
+            raise ValueError("Dependency pins required")
+        names = []
+        for pin in pins:
+            if type(pin) is not str or not re.fullmatch(
+                r"[a-z0-9]+(?:-[a-z0-9]+)*==[0-9]+(?:\.[0-9]+)*", pin
+            ):
+                raise ValueError("Expected canonical package and exact release")
+            names.append(pin.split("==")[0])
+        if names != sorted(set(names)):
+            raise ValueError("Expected one pin per package, in name order")
+
+    @property
+    def rules_scope(self) -> str:
+        # One immutable policy slot per run, independent of the proposed rules.
+        return _digest("adapter-rules-scope-v1", self.run.run_id)
+
+    @property
+    def rules_policy(self) -> str:
+        return _digest(
+            "adapter-rules-v1",
+            self.run.run_id,
+            self.run.scope_id,
+            self.run.policy_version,
+            self.rules_sha256,
+        )
+
+    @property
+    def source_sha256(self) -> str:
+        return sha256(self.source).hexdigest()
+
+    def identity(self) -> dict[str, object]:
+        return {
+            "run": asdict(self.run),
+            "source_sha256": self.source_sha256,
+            "dependencies": self.dependencies,
+            "rules_sha256": self.rules_sha256,
+            "known_input_hex": self.known_input.hex(),
+            "expected_output_hex": self.expected_output.hex(),
+        }
+
+    @property
+    def digest(self) -> str:
+        """Use this full identity as Batch.adapter_sha256, including for retries."""
+        return _digest("adapter-v1", self.identity())
+
+
+@dataclass(frozen=True)
+class KnownAnswer:
+    """Observation from an independent test of the pinned implementation."""
+
+    adapter_sha256: str
+    observed_output: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        _require_hashes(self.adapter_sha256)
+        if type(self.observed_output) is not bytes:
+            raise ValueError("Test observation required")
+
+
+@dataclass(frozen=True)
+class CodeReview:
+    """Reviewer attestation. Retain encode() by digest in restricted storage."""
+
+    adapter: Adapter
+    access: Access
+    result: KnownAnswer
+    decision: Literal["accept", "reject"]
+    reason: str
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.adapter) is not Adapter
+            or type(self.access) is not Access
+            or type(self.result) is not KnownAnswer
+            or self.access.scope_id != self.adapter.run.scope_id
+            or self.access.policy_version != self.adapter.run.policy_version
+            or self.result.adapter_sha256 != self.adapter.digest
+        ):
+            raise ValueError("Code review or test does not match run")
+        if (
+            type(self.decision) is not str
+            or self.decision not in ("accept", "reject")
+            or type(self.reason) is not str
+            or not self.reason.strip()
+        ):
+            raise ValueError("Code verdict and rationale required")
+
+    @property
+    def subject(self) -> str:
+        # A different fixture cannot sidestep a rejection of the same executable.
+        return _digest(
+            "adapter-code-v1",
+            self.adapter.source_sha256,
+            self.adapter.dependencies,
+            self.adapter.run.image_digest,
+            asdict(self.adapter.run.container) if self.adapter.run.container else None,
+        )
+
+    def encode(self) -> bytes:
+        return _encode(
+            "adapter-review-v1",
+            {
+                "subject": self.subject,
+                "access": asdict(self.access),
+                "adapter": self.adapter.identity(),
+                "source_hex": self.adapter.source.hex(),
+                "tested_adapter_sha256": self.result.adapter_sha256,
+                "observed_output_hex": self.result.observed_output.hex(),
+                "decision": self.decision,
+                "reason": self.reason,
+                "verdict": self.verdict,
+            },
+        )
+
+    @classmethod
+    def decode(cls, data: bytes, expected_digest: str) -> "CodeReview":
+        """Reconstruct a retained record, checking its digest and canonical form."""
+        if sha256(data).hexdigest() != expected_digest:
+            raise ValueError("Wrong code review digest")
+        try:
+            _, body = json.loads(data)
+            access = body["access"]
+            for role in ("producer", "reviewer"):
+                access[role] = Agent(**access[role])
+            identity = body["adapter"]
+            run = identity["run"]
+            run["input_digests"] = tuple(run["input_digests"])
+            if run["container"] is not None:
+                run["container"] = ContainerImage(**run["container"])
+            adapter = Adapter(
+                Run(**run),
+                bytes.fromhex(body["source_hex"]),
+                tuple(identity["dependencies"]),
+                identity["rules_sha256"],
+                bytes.fromhex(identity["known_input_hex"]),
+                bytes.fromhex(identity["expected_output_hex"]),
+            )
+            result = KnownAnswer(
+                body["tested_adapter_sha256"],
+                bytes.fromhex(body["observed_output_hex"]),
+            )
+            record = cls(
+                adapter, Access(**access), result, body["decision"], body["reason"]
+            )
+        except (TypeError, KeyError, ValueError, Hold) as error:
+            raise ValueError("Invalid code review record") from error
+        if data != record.encode():
+            raise ValueError("Noncanonical or unsupported code review record")
+        return record
+
+    @property
+    def digest(self) -> str:
+        return sha256(self.encode()).hexdigest()
+
+    @property
+    def verdict(self) -> str:
+        if self.result.observed_output != self.adapter.expected_output:
+            return "reject"
+        return self.decision
+
+
+def _check_binding(batch: Batch, code: CodeReview) -> None:
+    if (
+        type(batch) is not Batch
+        or type(code) is not CodeReview
+        or batch.access != code.access
+        or batch.adapter_sha256 != code.adapter.digest
+        or batch.source.file_sha256 not in code.adapter.run.input_digests
+    ):
+        raise ValueError("Batch does not match reviewed adapter or run")
+
+
+def _check_rules(reader: Database, adapter: Adapter) -> None:
+    # Separate, approver-only scope with no spending routes. Never allow
+    # retroactive approval of the rules after review has begun.
+    approved = reader.execute(
+        """
+        SELECT 1 FROM authority.scope s
+        JOIN authority.principal p ON p.login = s.approver
+        JOIN pg_catalog.pg_roles r ON r.oid = p.role_id AND r.rolname = p.login
+        WHERE s.scope_id = %s AND s.policy_version = %s
+          AND p.enabled AND p.duty = 'approver' AND r.rolcanlogin
+          AND NOT s.held AND s.expires_at > clock_timestamp()
+          AND NOT pg_catalog.row_security_active('authority.verdict'::text)
+          AND NOT EXISTS (
+              SELECT FROM authority.verdict v
+              WHERE v.scope_id = %s AND v.recorded_at < s.approved_at
+          )
+        """,
+        (adapter.rules_scope, adapter.rules_policy, adapter.run.scope_id),
+    ).fetchone()
+    if not approved:
+        raise PermissionError("Missing or inactive approval for admission rules")
+
+
+def record_code_review(
+    connection: Database, readers: Readers, batch: Batch, code: CodeReview
+) -> None:
+    """Record the retained verdict using the authenticated reviewer connection."""
+    _check_binding(batch, code)
+    with connection.transaction():
+        if connection.execute("SELECT session_user::text").fetchone() != (
+            code.access.reviewer.login,
+        ):
+            raise PermissionError("Wrong reviewer login")
+        verify_revision(connection, "protected")
+        check_access(readers, batch)
+        _check_rules(readers.protected, code.adapter)
+        connection.execute(
+            "SELECT authority.record_verdict(%s, %s, 'individual', %s, %s, %s)",
+            (
+                code.adapter.rules_scope,
+                code.subject,
+                code.access.producer.login,
+                code.verdict,
+                code.digest,
+            ),
+        )
+
+
+def verify_adapter(
+    readers: Readers,
+    manifest: Manifest,
+    expected: Adapter,
+    batch: Batch,
+    code: CodeReview,
+    evidence: Review,
+    *,
+    previous: tuple[Review, ...] = (),
+) -> Sample:
+    """Recheck trusted current inputs and both reviews inside admission."""
+    if (
+        type(manifest) is not Manifest
+        or type(manifest.notes) is not Notes
+        or type(manifest.notes.reviews) is not tuple
+        or type(expected) is not Adapter
+        or type(code) is not CodeReview
+        or type(evidence) is not Review
+        or manifest.run != expected.run
+        or expected != code.adapter
+        or code.digest not in manifest.notes.reviews
+        or evidence.digest not in manifest.notes.reviews
+        or type(previous) is not tuple
+        or any(
+            type(prior) is not Review or prior.digest not in manifest.notes.reviews
+            for prior in previous
+        )
+    ):
+        raise ValueError("Stale adapter or missing run record")
+    _check_binding(batch, code)
+    sample = verify_review(readers, batch, evidence, previous=previous)
+    _check_rules(readers.protected, expected)
+    producer, reviewer = code.access.producer, code.access.reviewer
+    actual = readers.protected.execute(
+        """
+        SELECT kind, decision, record_digest,
+               producer, producer_model, producer_version,
+               reviewer, reviewer_model, reviewer_version,
+               recorded_at >= r.approved_at
+        FROM authority.verdict v
+        JOIN authority.route r ON r.scope_id = %s AND r.route = 'model'
+        WHERE v.scope_id = %s AND v.subject = %s
+          AND NOT pg_catalog.row_security_active('authority.verdict'::text)
+        """,
+        (code.access.scope_id, expected.rules_scope, code.subject),
+    ).fetchall()
+    required = (
+        "individual",
+        "accept",
+        code.digest,
+        producer.login,
+        producer.model,
+        producer.version,
+        reviewer.login,
+        reviewer.model,
+        reviewer.version,
+        True,
+    )
+    if code.verdict != "accept" or actual != [required]:
+        raise PermissionError("Missing, failed or conflicting code verification")
+    return sample

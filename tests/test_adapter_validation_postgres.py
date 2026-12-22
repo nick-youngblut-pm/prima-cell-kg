@@ -1,0 +1,216 @@
+"""Exercise both reviewer records and the independent rules pin in disposable CI."""
+
+from dataclasses import replace
+
+import pytest
+from psycopg import errors
+
+from prima_cell_kg.adapter_validation import (
+    Adapter,
+    CodeReview,
+    KnownAnswer,
+    record_code_review,
+    verify_adapter,
+)
+from prima_cell_kg.checkpoint import Manifest, Notes
+from prima_cell_kg.evidence_review import (
+    Problem,
+    Readers,
+    Review,
+    record_review,
+    simulate_review,
+)
+from prima_cell_kg.schema import verify_revision
+from tests import test_authority
+from tests import test_evidence_review_postgres as ledger
+from tests.test_adapter_validation import evaluate, implementation, stage
+from tests.test_evidence_review import inspect, reconstruct
+
+pytestmark = ledger.pytestmark
+database = test_authority.database
+logins = test_authority.logins
+sessions = ledger.sessions
+readers = ledger.readers
+
+
+def approve_rules(db: ledger.Sessions, adapter: Adapter) -> None:
+    verify_revision(db["approver"], "protected")
+    db["approver"].execute(
+        "SELECT authority.approve_scope(%s, %s, clock_timestamp() + interval '1 day')",
+        (adapter.rules_scope, adapter.rules_policy),
+    )
+
+
+def checkpoint(code: CodeReview, evidence: Review) -> Manifest:
+    return Manifest(code.adapter.run, Notes(reviews=(code.digest, evidence.digest)))
+
+
+def test_same_run_requires_both_reviews(
+    sessions: ledger.Sessions, readers: Readers
+) -> None:
+    reviewer = sessions["reviewer"]
+    batch = ledger.approve(sessions, readers)
+    adapter = implementation(batch)
+    approve_rules(sessions, adapter)
+    batch = stage(batch, adapter)
+    code = evaluate(adapter, batch)
+    evidence = simulate_review(batch, reconstruct, inspect)
+    manifest = checkpoint(code, evidence)
+    with pytest.raises(PermissionError, match="login"):
+        record_code_review(sessions["producer"], readers, batch, code)
+    record_review(reviewer, readers, evidence)
+    with pytest.raises(PermissionError, match="code"):
+        verify_adapter(readers, manifest, adapter, batch, code, evidence)
+    record_code_review(reviewer, readers, batch, code)
+    assert (
+        verify_adapter(readers, manifest, adapter, batch, code, evidence)
+        == evidence.sample
+    )
+    for reviews in ((code.digest,), (evidence.digest,)):
+        with pytest.raises(ValueError, match="run record"):
+            verify_adapter(
+                readers,
+                replace(manifest, notes=Notes(reviews=reviews)),
+                adapter,
+                batch,
+                code,
+                evidence,
+            )
+    for changed in (
+        replace(adapter, source=adapter.source + b"\n"),
+        replace(adapter, run=replace(adapter.run, image_digest="b" * 64)),
+    ):
+        with pytest.raises(ValueError, match="Stale"):
+            verify_adapter(readers, manifest, changed, batch, code, evidence)
+    forged = replace(code, reason="Different rationale")
+    with pytest.raises(PermissionError, match="code"):
+        verify_adapter(
+            readers, checkpoint(forged, evidence), adapter, batch, forged, evidence
+        )
+    with pytest.raises(ValueError, match="staging"):
+        verify_adapter(
+            readers,
+            manifest,
+            adapter,
+            replace(batch, staged_sha256="c" * 64),
+            code,
+            evidence,
+        )
+    reviewer.execute(
+        "SELECT authority.record_verdict(%s, %s, 'batch', %s, 'reject', %s)",
+        (adapter.rules_scope, code.subject, code.access.producer.login, code.digest),
+    )
+    with pytest.raises(PermissionError, match="conflicting"):
+        verify_adapter(readers, manifest, adapter, batch, code, evidence)
+
+
+def test_new_image_requires_fresh_reviews(
+    sessions: ledger.Sessions, readers: Readers
+) -> None:
+    reviewer = sessions["reviewer"]
+    batch = ledger.approve(sessions, readers)
+    adapter = implementation(batch)
+    approve_rules(sessions, adapter)
+    batch = stage(batch, adapter)
+    record_code_review(reviewer, readers, batch, evaluate(adapter, batch))
+    original = simulate_review(batch, reconstruct, inspect)
+    problem = Problem(None, "image", "Incorrect adapter environment", "adapter")
+    failed = replace(
+        original, inspection=replace(original.inspection, problems=(problem,))
+    )
+    record_review(reviewer, readers, failed)
+
+    changed = replace(adapter, run=replace(adapter.run, image_digest="c" * 64))
+    batch = replace(stage(batch, changed), previous_records=(failed.digest,))
+    code = evaluate(changed, batch)
+    evidence = simulate_review(batch, reconstruct, inspect)
+    manifest = Manifest(
+        changed.run, Notes(reviews=(failed.digest, code.digest, evidence.digest))
+    )
+    record_code_review(reviewer, readers, batch, code)
+    with pytest.raises(PermissionError):
+        verify_adapter(
+            readers, manifest, changed, batch, code, evidence, previous=(failed,)
+        )
+    record_review(reviewer, readers, evidence, previous=(failed,))
+    with pytest.raises(ValueError):
+        verify_adapter(readers, manifest, changed, batch, code, evidence)
+    assert (
+        verify_adapter(
+            readers, manifest, changed, batch, code, evidence, previous=(failed,)
+        )
+        == evidence.sample
+    )
+
+
+@pytest.mark.parametrize("failure", ["test", "code", "evidence"])
+def test_failed_checks_block_admission(
+    sessions: ledger.Sessions, readers: Readers, failure: str
+) -> None:
+    reviewer = sessions["reviewer"]
+    batch = ledger.approve(sessions, readers)
+    adapter = implementation(batch)
+    approve_rules(sessions, adapter)
+    batch = stage(batch, adapter)
+    code = evaluate(adapter, batch)
+    if failure == "test":
+        code = replace(code, result=KnownAnswer(adapter.digest, b"wrong"))
+    if failure == "code":
+        code = replace(code, decision="reject", reason="Wrong mapping")
+    evidence = simulate_review(batch, reconstruct, inspect)
+    if failure == "evidence":
+        evidence = simulate_review(
+            batch,
+            lambda source, loc: replace(reconstruct(source, loc), scope="other"),
+            inspect,
+        )
+    record_code_review(reviewer, readers, batch, code)
+    record_review(reviewer, readers, evidence)
+    with pytest.raises(PermissionError):
+        verify_adapter(
+            readers, checkpoint(code, evidence), adapter, batch, code, evidence
+        )
+
+
+def test_admission_policy_is_separately_frozen(
+    sessions: ledger.Sessions, readers: Readers
+) -> None:
+    reviewer = sessions["reviewer"]
+    batch = ledger.approve(sessions, readers)
+    adapter = implementation(batch)
+    batch = stage(batch, adapter)
+    code = evaluate(adapter, batch)
+    with pytest.raises(PermissionError, match="rules"):
+        record_code_review(reviewer, readers, batch, code)
+    approve_rules(sessions, adapter)
+    weakened = replace(adapter, rules_sha256="d" * 64)
+    with pytest.raises(errors.UniqueViolation):
+        approve_rules(sessions, weakened)
+    with pytest.raises(PermissionError, match="rules"):
+        record_code_review(
+            reviewer, readers, stage(batch, weakened), evaluate(weakened, batch)
+        )
+    record_code_review(reviewer, readers, batch, code)
+    evidence = simulate_review(batch, reconstruct, inspect)
+    record_review(reviewer, readers, evidence)
+    readers.protected.execute(
+        "UPDATE authority.scope SET held = true WHERE scope_id = %s",
+        (adapter.rules_scope,),
+    )
+    with pytest.raises(PermissionError, match="rules"):
+        verify_adapter(
+            readers, checkpoint(code, evidence), adapter, batch, code, evidence
+        )
+
+
+def test_rules_cannot_be_approved_retroactively(
+    sessions: ledger.Sessions, readers: Readers
+) -> None:
+    reviewer = sessions["reviewer"]
+    batch = ledger.approve(sessions, readers)
+    adapter = implementation(batch)
+    batch = stage(batch, adapter)
+    record_review(reviewer, readers, simulate_review(batch, reconstruct, inspect))
+    approve_rules(sessions, adapter)
+    with pytest.raises(PermissionError, match="rules"):
+        record_code_review(reviewer, readers, batch, evaluate(adapter, batch))
