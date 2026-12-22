@@ -108,6 +108,7 @@ class _Record:
     required_controls: list[str] | None
     checked_at: datetime
     filtered: bool
+    compatible: bool
 
     def check(self, use: Use, root: Artifact) -> Finding:
         if self.filtered or self.artifact_id is None:
@@ -193,7 +194,8 @@ def assess_rights(
     schema: str = "public",
 ) -> Assessment:
     """Check the entire closure in one statement. Keep findings access-controlled."""
-    verify_ledger(connection, schema)
+    expected = verify_ledger(connection, schema)
+    revisions = sql.Identifier(schema, "alembic_working")
     sources = sql.Identifier(schema, "source_release")
     terms = sql.Identifier(schema, "terms_observation")
     decisions = sql.Identifier(schema, "license_decision")
@@ -213,9 +215,12 @@ def assess_rights(
                    d.decision_version, d.status, d.audience, d.effective_at,
                    d.expires_at, d.cost, d.permissions::text[], d.providers::text[],
                    d.notices::text[], d.required_controls::text[],
-                   statement_timestamp() AS checked_at, visibility.filtered
+                   statement_timestamp() AS checked_at, visibility.filtered, visibility.compatible
             FROM (
-                SELECT row_security_active(%s::text)
+                SELECT (SELECT count(*) = 1 AND min(version_num) = %s
+                        FROM {revisions}) AS compatible,
+                       row_security_active(%s::text)
+                    OR row_security_active(%s::text)
                     OR row_security_active(%s::text)
                     OR row_security_active(%s::text) AS filtered
             ) visibility
@@ -231,11 +236,15 @@ def assess_rights(
                 ORDER BY decision_version DESC LIMIT 1
             ) d ON true
             ORDER BY i.id COLLATE "C"
-            """).format(sources=sources, terms=terms, decisions=decisions),
+            """).format(
+                revisions=revisions, sources=sources, terms=terms, decisions=decisions
+            ),
             (
                 artifact.artifact_id,
                 artifact.release_version,
                 artifact.file_sha256,
+                expected,
+                revisions.as_string(connection),
                 sources.as_string(connection),
                 terms.as_string(connection),
                 decisions.as_string(connection),
@@ -243,6 +252,11 @@ def assess_rights(
             ),
         )
         records = cursor.fetchall()
+    # A migration may have committed between preflight and this snapshot.
+    if records and not records[0].compatible:
+        raise RuntimeError(
+            "Ledger changed during assessment: unsupported ledger revision"
+        )
     checked_at = records[0].checked_at.astimezone(UTC) if records else None
     if not records or len(records) > MAX_ARTIFACTS:
         reason = "closure_too_large" if records else "unknown_artifact"

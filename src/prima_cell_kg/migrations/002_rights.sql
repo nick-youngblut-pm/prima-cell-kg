@@ -1,4 +1,4 @@
--- Apply once in a trusted schema, in one transaction.
+-- Resource for w001_base. Apply only through prima_cell_kg.schema.upgrade.
 CREATE DOMAIN rights_text AS text CHECK (VALUE ~ '[^[:space:]]');
 CREATE DOMAIN rights_digest AS text CHECK (VALUE ~ '^[0-9a-f]{64}$');
 CREATE DOMAIN rights_url AS text CHECK (

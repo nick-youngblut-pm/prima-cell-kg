@@ -8,14 +8,16 @@ import psycopg
 import pytest
 from psycopg import sql
 
+from prima_cell_kg import rights
 from prima_cell_kg.schema import (
     Database,
     Target,
     head_revision,
     upgrade,
+    verify_ledger,
     verify_revision,
 )
-from tests.test_rights_postgres import source
+from tests.test_rights_postgres import ROOT, USE, decide, source, terms
 
 
 @pytest.fixture
@@ -67,6 +69,12 @@ def test_seeded_upgrade(empty_db: Database) -> None:
     db = empty_db
     upgrade(db, "working", "w001_base")
     source(db, "root")
+    terms(db, "root")
+    decide(db, "root")
+    snapshot = """SELECT s.*, t.*, d.* FROM source_release s
+        JOIN terms_observation t USING (artifact_id)
+        JOIN license_decision d USING (artifact_id, terms_version)"""
+    before = db.execute(snapshot).fetchall()
     db.commit()
     assert verify_revision(db, "working", "w001_base") == "w001_base"
     with pytest.raises(RuntimeError):
@@ -77,9 +85,8 @@ def test_seeded_upgrade(empty_db: Database) -> None:
     upgrade(db, "working")
     db.commit()
     verify_revision(db, "working")
-    assert db.execute("SELECT artifact_id FROM source_release").fetchall() == [
-        ("root",)
-    ]
+    assert db.execute(snapshot).fetchall() == before
+    assert rights.assess_rights(db, ROOT, USE).allowed
     assert db.execute(
         "SELECT to_regclass('source_release_upstream') IS NOT NULL"
     ).fetchone() == (True,)
@@ -87,6 +94,9 @@ def test_seeded_upgrade(empty_db: Database) -> None:
         source(db, "root")
     with pytest.raises(RuntimeError):
         upgrade(db, "working", "w001_base")
+    db.execute("UPDATE public.alembic_working SET version_num=''")
+    with pytest.raises(RuntimeError, match="Unsupported revision"):
+        upgrade(db, "working")
     db.execute("UPDATE public.alembic_working SET version_num='future'")
     with pytest.raises(RuntimeError):
         upgrade(db, "working")
@@ -121,3 +131,38 @@ def test_stale_snapshot_cannot_mix_histories(empty_db: Database) -> None:
     verify_revision(db, "serving")
     with pytest.raises(RuntimeError, match="separate"):
         upgrade(db, "working")
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE alembic_working SET version_num='future'",
+        "INSERT INTO alembic_working VALUES ('future')",
+        "DELETE FROM alembic_working",
+    ],
+)
+def test_revision_changes_between_preflight_and_assessment(
+    empty_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    db = empty_db
+    upgrade(db, "working", "w002_rights")
+    source(db, "root")
+    terms(db, "root")
+    decide(db, "root")
+    db.commit()
+    assert rights.assess_rights(db, ROOT, USE).allowed
+
+    def change_after_verify(connection: Database, namespace: str) -> str:
+        checked = verify_ledger(connection, namespace)
+        with psycopg.connect(
+            os.environ["TEST_DATABASE_URL"], dbname=db.info.dbname
+        ) as other:
+            other.execute(sql.SQL(change))
+        return checked
+
+    monkeypatch.setattr(rights, "verify_ledger", change_after_verify)
+    with pytest.raises(RuntimeError, match="ledger revision"):
+        rights.assess_rights(db, ROOT, USE)

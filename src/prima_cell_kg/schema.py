@@ -95,7 +95,9 @@ def verify_ledger(db: Database, namespace: str = "public") -> str:
 def _render(target: Target, namespace: str, current: str | None, wanted: str) -> str:
     with _RENDER:
         config = _config(target, namespace)
-        command.upgrade(config, f"{current or 'base'}:{wanted}", sql=True)
+        command.upgrade(
+            config, f"{'base' if current is None else current}:{wanted}", sql=True
+        )
         assert isinstance(config.output_buffer, StringIO)
         return config.output_buffer.getvalue()
 
@@ -153,7 +155,7 @@ def upgrade(
             raise RuntimeError("Serving requires an empty database")
         if current == wanted:
             return wanted
-        if current and current not in revisions[: revisions.index(wanted)]:
+        if current is not None and current not in revisions[: revisions.index(wanted)]:
             raise RuntimeError("Unsupported revision or downgrade")
         previous = db.execute("SHOW search_path").fetchone()
         assert previous is not None

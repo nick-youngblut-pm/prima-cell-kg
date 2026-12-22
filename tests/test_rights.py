@@ -32,6 +32,7 @@ RECORD = _Record(
     required_controls=[],
     checked_at=NOW,
     filtered=False,
+    compatible=True,
 )
 
 

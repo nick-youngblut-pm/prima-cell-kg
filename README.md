@@ -56,7 +56,7 @@ value in history.
 ## PostgreSQL schema revisions
 
 Provision an empty database and its roles separately. The migration API
-uses the existing psycopg connection. It runs packaged, forward-only
+requires a psycopg connection at `READ COMMITTED` isolation. It runs packaged, forward-only
 Alembic revisions using SQLAlchemy 2.x and the PostgreSQL dialect. It
 generates SQL from the current revision to the requested revision, then
 applies it and verifies the result in one transaction. An outer transaction

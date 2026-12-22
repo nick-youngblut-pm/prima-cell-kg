@@ -3,7 +3,8 @@
 Apply the working Alembic history with `upgrade(connection, "working", "w002_rights")`
 from `prima_cell_kg.schema` on an empty target. Pass the ledger schema to `assess_rights`
 as the `schema` keyword if it differs from `public`. Use separate
-trusted writers and a reader with full visibility of these three tables.
+trusted writers. Grant the reader SELECT and full visibility on
+`source_release`, `terms_observation`, `license_decision` and `alembic_working`.
 Active row security on any of them denies the check with
 `ledger_visibility_unverified`, even if the policy permits every row.
 Restrict schema creation and history changes to the owner. Never expose
