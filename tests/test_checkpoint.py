@@ -30,8 +30,14 @@ from prima_cell_kg.checkpoint import (
     Work,
     reconcile,
 )
+from prima_cell_kg.images import ContainerImage
 
-RUN = Run("example", "scope", "v1", "sum integers", ("a" * 64,), "v2", "b" * 64)
+IMAGE = ContainerImage(
+    "region-docker.pkg.dev/example/registry/probe@sha256:" + "b" * 64,
+    "sha256:" + "c" * 64,
+    "sha256:" + "d" * 64,
+)
+RUN = Run("example", "scope", "v1", "sum integers", ("a" * 64,), "v2", "b" * 64, IMAGE)
 NOTES = Notes(
     ("scope-ref",), ("review-ref",), ("delegate-ref",), ("split",), ("collect",)
 )
@@ -643,3 +649,25 @@ def test_expiry_during_lookup_blocks_retry_across_takeover(
     with pytest.raises(Hold, match="interrupted inspection"):
         restarted.dispatch(acquire(restarted), SLURM)
     assert len(backend.jobs) == len(env.ledger.reserved) == 1
+
+
+def test_container_grants_pin_the_conversion(env: Fixture) -> None:
+    image = RUN.require_container(BATCH.batch)
+    assert image.oci_manifest == "sha256:" + RUN.image_digest
+    assert acquire(env.store()).manifest.run.container == image
+    for run in (
+        replace(RUN, container=None),
+        replace(RUN, image_digest="e" * 64),
+        replace(
+            RUN,
+            container=replace(
+                image, reference=image.reference.replace("example/", "changed/")
+            ),
+        ),
+    ):
+        with pytest.raises(Hold):
+            MemoryAccounting(run, 100, CAPS, GRANTS)
+    # A rewritten checkpoint may preserve the platform digest but change the converter output.
+    edited = replace(RUN, container=replace(image, squashfs="sha256:" + "a" * 64))
+    with pytest.raises(Hold):
+        env.ledger.check(Manifest(edited, NOTES), 0)

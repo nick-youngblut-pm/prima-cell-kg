@@ -25,7 +25,11 @@ descendants when terms change.
 ## Compute and recovery
 
 Specify input IDs, method, expected evidence, validation checks and maximum
-cost. Pin dependencies and image digest. Before dispatch, verify independent
+cost. Pin dependencies and retain the [verified image record](../../../containers/README.md)
+for container jobs. Keep the full private Google Artifact Registry reference,
+platform digest, conversion recipe digest and SquashFS digest together. Verify
+Batch uses the same pinned reference on submission and recovery.
+Before dispatch, verify independent
 limits against settled usage and outstanding reservations. Reserve the
 maximum for each attempt, including retries and model sessions with
 delegates. Bound resources and wall time.

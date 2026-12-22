@@ -9,19 +9,21 @@ mount isolation, hardware access, billing or preemption safety.
 
 ## Prepare a private image pair
 
-1. After separate approval, use a clean, reviewed checkout as the build
-   context for the root Dockerfile. Target Linux amd64. The base pin is the
+1. After separate approval, build once with Google Cloud Build using a
+   clean, reviewed checkout and the root Dockerfile. Target Linux amd64. The base pin is the
    [platform manifest for Python 3.12 slim Bookworm](https://github.com/docker-library/repo-info/blob/ce41cf67e013744daa9ca405412db7b68cfc0c10/repos/python/remote/3.12-slim-bookworm.md)
    at pin time. Revalidate it before building. Use an isolated builder and
    approved dependency sources. Keep credentials outside the context and
    image. Record the source revision, Dockerfile and lock hashes, builder,
    base, installed versions and build evidence. Test imports and both probe
    phases as a non-root user with a writable volume at `/work`.
-2. Publish a versioned image only in the approved private development
-   registry. Independently retain the exact SHA-256 of the resulting Linux
+2. Publish only to the approved private Google Artifact Registry (GAR)
+   repository. Retain the build ID and exact SHA-256 of the resulting Linux
    amd64 OCI **platform manifest**. If published through an index, resolve
-   and verify its child. Use `<repository>@sha256:<platform-hex>` for both
-   conversion and any separately approved Batch recovery test. Reject tags,
+   and verify its child. Record the full immutable reference
+   `<region>-docker.pkg.dev/<project>/<repository>/<image>@sha256:<hex>`.
+   Pull that same reference for conversion and any separately approved
+   Batch recovery test. Reject tags,
    index digests, local image IDs and the base digest as substitutes.
 3. On an approved isolated converter, fetch by that digest. Verify the raw
    manifest bytes, config and every layer against their descriptors. Convert
@@ -31,10 +33,11 @@ mount isolation, hardware access, billing or preemption safety.
    versions and hashes, exact arguments, settings, mounts and output location.
    Exclude auth material. Hash the recipe bytes and the completed file.
 4. Have the trusted builder retain immutable evidence linking the build,
-   recipe, conversion log and result. The [Conversion](provenance.py) fields
-   are `oci_manifest`, `recipe` and `squashfs`, each `sha256:<64 lowercase hex>`.
-   Load them from that evidence. Call `verify` with the separately approved
-   OCI digest and the three files before reuse. This compares bytes only.
+   recipe, conversion log and result. Load the full reference and SHA-256 digests of the
+   recipe and output into [ContainerImage](../src/prima_cell_kg/images.py).
+   Call [Conversion(image).verify](provenance.py) with the independently
+   approved full reference and the three files. Save the returned record
+   in the restricted run manifest and compare it again on recovery. This compares bytes only.
    It cannot authenticate the record or prove the conversion took place.
    Hold on missing evidence, drift or verification errors. Protect the file
    from replacement through launch and recheck on the worker before Pyxis
