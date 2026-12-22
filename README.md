@@ -78,8 +78,9 @@ verify_revision(connection, "working", revision)
 
 - Select `working`, `protected` or `serving` explicitly. Each has a separate
   revision table in `public` by default. A custom rights ledger tracks its own
-  working revision in its selected namespace. Working and protected schemas may share a
-  database. Use an empty, separate database for serving. Its reader only
+  working revision in its selected namespace. For live accounting, use a
+  [separate protected database](docs/authority.md) under independent control.
+  Use an empty, separate database for serving. Its reader only
   checks compatibility. Never run migrations from a reader.
 - Only a designated administrator runs the protected history. Supply
   `protected_admin` from independent configuration. The helper requires

@@ -6,8 +6,11 @@ only synthetic records in a disposable PostgreSQL 16 cluster.
 
 ## Independent setup
 
-1. An independent administrator controls a fresh database and a dedicated
-   non-superuser owner. Audit default grants, schema creation rights, login
+1. An independent administrator controls a fresh, separate authority
+   database and a dedicated non-superuser owner. Keep live accounting
+   isolated from the working graph and serving databases as described in
+   [development setup](../development/README.md#owner-setup-after-authorization).
+   Audit default grants, schema creation rights, login
    memberships (including indirect grants), authentication and connection
    pooling. Require distinct authenticated logins, no cross-role assumption,
    no shared service login, no owner rights for applications and no access
@@ -46,7 +49,8 @@ only synthetic records in a disposable PostgreSQL 16 cluster.
    names or update identity fields. Only enroll designated approvers,
    independent accountants, independent reviewers and the producers whose
    work they review. Enrolling a producer for attribution grants no
-   privileges. Retired producer identities remain available for attribution.
+   privileges. Deny producers database connection rights outside the
+   disposable role tests. Retain retired producer identities for attribution.
    Enrollment binds the authenticated login by name and role OID.
    Commit enrollment changes separately. Approvers, accountants and
    reviewers get read-only access to `public.alembic_protected`. Verify
@@ -106,7 +110,11 @@ source observation time, never substitute ingestion time. A late observation
 after scope expiry can settle if fresh. Missing or stale evidence leaves
 the full bound charged. A stale overrun from the trusted source returns
 `conflict` and holds the scope because the bound no longer suffices.
-Require fresh confirmation if the source is stale.
+The ledger discards the stale usage and exposure still shows only the
+original bound. Retain the report independently and carry forward at least
+the greater of the bound and the reported amount for each dimension.
+The disputed ID cannot settle later. Fresh confirmation requires a distinct
+final receipt ID from the trusted source. The scope stays held.
 Keep external limits in force until settlement. Hold the scope immediately
 if a bound becomes uncertain. An administrator can set `scope.held = true`.
 

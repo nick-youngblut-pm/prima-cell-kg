@@ -161,6 +161,20 @@ def test_access(logins: dict[str, Connection], scope: str, database: str) -> Non
             producer.execute(
                 sql.SQL("SET ROLE {}").format(sql.Identifier(logins[duty].info.user))
             )
+    for duty, conn in logins.items():
+        if duty == "owner":
+            continue
+        assert conn.execute(
+            """SELECT p.proname, has_function_privilege(p.oid, 'EXECUTE')
+               FROM pg_proc p JOIN pg_namespace n ON p.pronamespace = n.oid
+               WHERE n.nspname = 'authority'
+                 AND p.proname IN ('actor', 'check_scope', 'lock_scope')
+               ORDER BY p.proname"""
+        ).fetchall() == [
+            ("actor", False),
+            ("check_scope", False),
+            ("lock_scope", False),
+        ]
     for conn in (producer, reviewer, logins["approver"], logins["accountant"]):
         if conn != producer:
             assert (
@@ -227,6 +241,44 @@ def test_access(logins: dict[str, Connection], scope: str, database: str) -> Non
         "SELECT candidate, approver FROM authority.promotion WHERE scope_id = %s",
         (scope,),
     ).fetchall() == [(HASH, logins["approver"].info.user)]
+
+
+@pytest.mark.parametrize("duty", ["approver", "reviewer", "accountant"])
+def test_disabled_actor(logins: dict[str, Connection], scope: str, duty: str) -> None:
+    owner, caller = logins["owner"], logins[duty]
+    key = uuid4().hex
+    try:
+        owner.execute(
+            "UPDATE authority.principal SET enabled = false WHERE login = %s",
+            (caller.info.user,),
+        )
+        with pytest.raises(errors.NoDataFound):
+            if duty == "approver":
+                caller.execute(APPROVE, (key,))
+            elif duty == "reviewer":
+                caller.execute(
+                    VERDICT, (scope, HASH, logins["producer"].info.user, HASH)
+                )
+            else:
+                caller.execute(RESERVE, (scope, "v1", uuid4(), "slurm", HASH, 1, 0))
+        assert (
+            owner.execute(
+                "SELECT 1 FROM authority.scope WHERE scope_id = %s", (key,)
+            ).fetchall()
+            == []
+        )
+        assert (
+            owner.execute(
+                "SELECT 1 FROM authority.verdict WHERE scope_id = %s", (scope,)
+            ).fetchall()
+            == []
+        )
+        assert owner.execute(BALANCE, (scope, "slurm")).fetchall() == [(0, 0, 0)]
+    finally:
+        owner.execute(
+            "UPDATE authority.principal SET enabled = true WHERE login = %s",
+            (caller.info.user,),
+        )
 
 
 def test_route_limits(logins: dict[str, Connection], scope: str) -> None:
@@ -467,13 +519,16 @@ def wait_for_lock(blocker: Connection, waiter: Connection) -> None:
     pytest.fail("expected the second transaction to block")
 
 
-@pytest.mark.parametrize("kind", ["verdict", "promotion", "route", "reservation"])
+@pytest.mark.parametrize(
+    "kind", ["verdict", "promotion", "route", "reservation", "new_reservation"]
+)
 def test_expiry_during_write(
     logins: dict[str, Connection], scope: str, kind: str
 ) -> None:
     owner = logins["owner"]
+    table = "reservation" if kind == "new_reservation" else kind
     writer = logins[
-        {"reservation": "accountant", "verdict": "reviewer"}.get(kind, "approver")
+        {"reservation": "accountant", "verdict": "reviewer"}.get(table, "approver")
     ]
     replay = (scope, "v1", uuid4(), "slurm", HASH, 1, 0)
     if kind == "reservation":
@@ -487,7 +542,7 @@ def test_expiry_during_write(
             else:
                 owner.execute(
                     sql.SQL("LOCK TABLE authority.{} IN ACCESS EXCLUSIVE MODE").format(
-                        sql.Identifier(kind)
+                        sql.Identifier(table)
                     )
                 )
             with connect(owner.info.dbname, owner.info.user) as clock:
@@ -501,7 +556,7 @@ def test_expiry_during_write(
                     VERDICT,
                     (scope, HASH, logins["producer"].info.user, HASH),
                 )
-            elif kind == "reservation":
+            elif table == "reservation":
                 future = pool.submit(writer.execute, RESERVE, replay)
             elif kind == "promotion":
                 future = pool.submit(writer.execute, PROMOTE, (scope, HASH))
@@ -513,10 +568,12 @@ def test_expiry_during_write(
             future.result()
     assert owner.execute(
         sql.SQL("SELECT count(*) FROM authority.{} WHERE scope_id = %s").format(
-            sql.Identifier(kind)
+            sql.Identifier(table)
         ),
         (scope,),
     ).fetchall() == [(1 if kind in ("route", "reservation") else 0,)]
+    if kind == "new_reservation":
+        assert owner.execute(BALANCE, (scope, "slurm")).fetchall() == [(0, 0, 0)]
 
 
 @pytest.mark.parametrize("order", ["before", "after", "overlap"])
