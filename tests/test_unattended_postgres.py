@@ -1,8 +1,9 @@
 """Rehearse as separate authenticated logins in disposable CI only."""
 
 import os
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from threading import Barrier
 from time import time
@@ -14,6 +15,7 @@ import pytest
 from prima_cell_kg.calibration import Plan, SyntheticReport, evaluate
 from prima_cell_kg.checkpoint import (
     Amount,
+    Attempt,
     Balance,
     Checkpoint,
     Hold,
@@ -23,7 +25,7 @@ from prima_cell_kg.checkpoint import (
     MemoryStore,
     Notes,
 )
-from prima_cell_kg.operations import IntegrityChecks
+from prima_cell_kg.operations import IntegrityChecks, ReleaseProfile
 from prima_cell_kg.unattended import (
     Connection,
     Handoff,
@@ -42,7 +44,7 @@ from tests.test_authority import (
     VERDICT,
     connect,
 )
-from tests.test_operations import NEW, PASSED
+from tests.test_operations import NEW, OLD, PASSED
 from tests.test_unattended import EXPORT, PUBLISH, SECOND
 from tools.batch_handoff import (
     Observation,
@@ -69,9 +71,49 @@ OUTPUT = b"synthetic release manifest"
 DIGEST = sha256(OUTPUT).hexdigest()
 
 
+def recorded(attempt: Attempt) -> Recorded:
+    work = attempt.intent.work
+    assert work.batch is not None
+    return Recorded(
+        work.batch.project,
+        work.batch.region,
+        attempt.intent.attempt_id,
+        attempt.job_id,
+        work.request_digest,
+        work.route,
+        attempt.state,
+        attempt.output_digest,
+    )
+
+
+@dataclass
+class BatchEvidence:
+    probe: Probe
+    matches: tuple[Observation, ...] = ()
+    slurm: SlurmResult | None = None
+
+    def __call__(self, attempt: Attempt) -> tuple[str, str | None]:
+        result = inspect(self.probe, recorded(attempt), self.matches, slurm=self.slurm)
+        return result.state, result.output_digest
+
+
+@pytest.fixture
+def evidence(example: tuple[Schedule, Probe]) -> BatchEvidence:
+    return BatchEvidence(example[1])
+
+
+@pytest.fixture
+def fresh(logins: dict[str, Connection]) -> Iterator[Connection]:
+    db = logins["accountant"]
+    with connect(db.info.dbname, db.info.user) as new:
+        yield new
+
+
 @pytest.fixture
 def ledger(
-    example: tuple[Schedule, Probe], logins: dict[str, Connection]
+    example: tuple[Schedule, Probe],
+    logins: dict[str, Connection],
+    evidence: BatchEvidence,
 ) -> ScheduledAccounting:
     schedule, _ = example
     key = schedule.scope_id
@@ -95,7 +137,8 @@ def ledger(
         logins["accountant"],
         schedule,
         "v1",
-        tuple(Meter(key, limit, now, now + 120) for limit in limits),
+        tuple(Meter(key, limit, now, now + 900) for limit in limits),
+        evidence,
     )
 
 
@@ -126,16 +169,20 @@ def settle(
     gpu: int = 0,
     *,
     expected: str = "settled",
+    cancelled: bool = False,
 ) -> None:
     source = "test-source-id"
     stamp = ledger.db.execute("SELECT clock_timestamp()").fetchall()[0][0]
-    values = (attempt, source, uuid4().hex, stamp, amount, gpu, False)
+    values = (attempt, source, uuid4().hex, stamp, amount, gpu, cancelled)
     assert ledger.db.execute(SETTLE, values).fetchone() == (expected,)
     assert ledger.db.execute(SETTLE, values).fetchone() == ("replay",)
 
 
 def test_lost_ack_and_delayed_billing(
-    ledger: ScheduledAccounting, example: tuple[Schedule, Probe]
+    ledger: ScheduledAccounting,
+    example: tuple[Schedule, Probe],
+    fresh: Connection,
+    evidence: BatchEvidence,
 ) -> None:
     schedule, probe = example
     store, backend, current = begin(ledger)
@@ -145,7 +192,7 @@ def test_lost_ack_and_delayed_billing(
         store.dispatch(current, work)
     saved = store.read(current.lease).manifest
     # Another session reloads the durable reservation and the modeled checkpoint.
-    resumed = replace(ledger)
+    resumed = replace(ledger, db=fresh)
     broker = MemoryStore(
         saved, frozenset({"next"}), lambda: int(time()), resumed, backend
     )
@@ -154,33 +201,26 @@ def test_lost_ack_and_delayed_billing(
     with pytest.raises(Hold):
         broker.dispatch(current, SECOND)
     assert resumed.db.execute(BALANCE, (schedule.scope_id, "batch")).fetchone() == (
-        630,
+        690,
         0,
         1,
     )
     backend.jobs.append(job)
+    saved_probe = recorded(saved.attempts[0])
+    bound = saved_probe.bind(probe)
+    evidence.matches = (Observation(bound, "pending", "example-log"),)
     current = broker.recover(broker.read(current.lease))
     (attempt,) = current.manifest.attempts
     assert attempt.state == "pending" and len(backend.jobs) == 1
-    assert work.batch is not None
-    recorded = Recorded(
-        work.batch.project,
-        work.batch.region,
-        attempt.intent.attempt_id,
-        attempt.job_id,
-        work.request_digest,
-        work.route,
-        attempt.state,
-        attempt.output_digest,
-    )
-    bound = recorded.bind(probe)
     with pytest.raises(Hold, match="parallel"):
         broker.dispatch(current, EXPORT)
     finish(backend, b"sum=55")
+    evidence.matches = (Observation(bound, "succeeded", "example-log", b"sum=55"),)
+    evidence.slurm = SlurmResult(
+        probe.slurm_job_id, probe.squashfs, b"v1 10\n", b"sum=55"
+    )
     current = broker.recover(broker.read(current.lease))
-    matches = (Observation(bound, "succeeded", "example-log", b"sum=55"),)
-    slurm = SlurmResult(probe.slurm_job_id, probe.squashfs, b"v1 10\n", b"sum=55")
-    delayed = inspect(probe, recorded, matches, slurm=slurm)
+    delayed = inspect(probe, saved_probe, evidence.matches, slurm=evidence.slurm)
     assert (
         delayed.outstanding
         and delayed.output_digest == current.manifest.attempts[0].output_digest
@@ -190,7 +230,11 @@ def test_lost_ack_and_delayed_billing(
         in current.manifest.last_budget
     )
     final = inspect(
-        probe, recorded, matches, slurm=slurm, receipt=Receipt(bound, 315, 315)
+        probe,
+        saved_probe,
+        evidence.matches,
+        slurm=evidence.slurm,
+        receipt=Receipt(bound, 315, 315),
     )
     settle(resumed, bound.attempt_id, final.charged_usd_micros)
     current = broker.recover(current)
@@ -201,6 +245,69 @@ def test_lost_ack_and_delayed_billing(
     with pytest.raises(Hold, match="retry limit"):
         broker.dispatch(current, work)
     assert len(backend.jobs) == 1
+
+
+@pytest.mark.parametrize("problem", ["parity", "bytes", "identity", "log"])
+def test_probe_blocks_recovery_and_new_work(
+    ledger: ScheduledAccounting, evidence: BatchEvidence, problem: str
+) -> None:
+    store, backend, current = begin(ledger)
+    current = store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
+    probe = evidence.probe
+    bound = recorded(current.manifest.attempts[0]).bind(probe)
+    if problem == "identity":
+        bound = replace(bound, attempt_id=uuid4())
+    if problem != "parity":
+        evidence.slurm = SlurmResult(
+            probe.slurm_job_id, probe.squashfs, b"v1 10\n", b"sum=55"
+        )
+    output = b"wrong" if problem == "bytes" else b"sum=55"
+    finish(backend, output)
+    evidence.matches = (
+        Observation(
+            bound, "succeeded", "" if problem == "log" else "example-log", output
+        ),
+    )
+    with pytest.raises(Hold, match="Batch evidence"):
+        store.recover(current)
+    with pytest.raises(Hold, match="Batch evidence"):
+        store.dispatch(store.read(current.lease), SECOND)
+    assert len(backend.jobs) == 1
+
+
+def test_enforcement_must_cover_billable_duration(ledger: ScheduledAccounting) -> None:
+    meter, *others = ledger.meters
+    assert meter.limit.route == "batch"
+    short = replace(meter, enforced_until=meter.observed_at + 120)
+    store, backend, current = begin(replace(ledger, meters=(short, *others)))
+    work = ledger.schedule.tasks[-1].grant.work
+    with pytest.raises(Hold, match="enforcement"):
+        store.dispatch(current, work)
+    assert not backend.jobs
+    assert ledger.db.execute(
+        BALANCE, (ledger.schedule.scope_id, "batch")
+    ).fetchone() == (0, 0, 0)
+
+
+def test_cancellation_requires_zero_liability(ledger: ScheduledAccounting) -> None:
+    store, backend, current = begin(ledger)
+    current = store.dispatch(current, EXPORT)
+    backend.jobs[0] = replace(backend.jobs[0], state="cancelled")
+    with pytest.raises(Hold, match="cancellation"):
+        store.recover(current)
+    assert ledger.db.execute(
+        BALANCE, (ledger.schedule.scope_id, "slurm")
+    ).fetchone() == (6, 3, 1)
+    settle(ledger, backend.jobs[0].intent.attempt_id, 0, cancelled=True)
+    current = store.recover(store.read(current.lease))
+    assert (
+        Balance("slurm", Amount(10, 10), Amount(0), 0) in current.manifest.last_budget
+    )
+    current = store.dispatch(current, EXPORT)
+    finish(backend)
+    settle(ledger, backend.jobs[1].intent.attempt_id, 0, cancelled=True)
+    with pytest.raises(Hold, match="conflicting"):
+        store.recover(current)
 
 
 def test_retry_and_edited_balance(ledger: ScheduledAccounting) -> None:
@@ -236,24 +343,31 @@ def test_concurrent_reservations(ledger: ScheduledAccounting) -> None:
     _, _, current = begin(ledger)
     barrier = Barrier(2)
 
-    def attempt(intent: Intent) -> bool:
+    def attempt(intent: Intent) -> Intent | None:
         with connect(ledger.db.info.dbname, ledger.db.info.user) as db:
             barrier.wait(timeout=5)
             try:
-                return replace(ledger, db=db).reserve(
+                assert replace(ledger, db=db).reserve(
                     current.manifest, intent, int(time())
                 )
-            except Hold:
-                return False
+                return intent
+            except Hold as held:
+                assert "history" in str(held)
+                return None
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(
             pool.map(attempt, (Intent(EXPORT, uuid4()), Intent(SECOND, uuid4())))
         )
-    assert sorted(results) == [False, True]
+    (winner,) = [i for i in results if i is not None]
+    other = SECOND if winner.work == EXPORT else EXPORT
+    # Both fit the budget. The stale caller must reconcile, then observe the cap.
+    active = replace(current.manifest, attempts=(Attempt(winner, "job", "running"),))
+    with pytest.raises(Hold, match="parallel"):
+        ledger.reserve(active, Intent(other, uuid4()), int(time()))
     assert ledger.db.execute(
         BALANCE, (ledger.schedule.scope_id, "slurm")
-    ).fetchone() == (6, 3, 1)
+    ).fetchone() == (ledger.schedule.grant(winner.work).maximum.units, 3, 1)
 
 
 def test_route_and_session_refusals(
@@ -306,6 +420,7 @@ def test_manual_request_only(ledger: ScheduledAccounting, plan: Plan) -> None:
         publication: Publication = PUBLISH,
         manifest_sha256: str = DIGEST,
         checks: IntegrityChecks = PASSED,
+        previous: ReleaseProfile | None = OLD,
         automatic: bool = False,
         calibration: tuple[SyntheticReport, ...] = (),
     ) -> Handoff:
@@ -317,6 +432,7 @@ def test_manual_request_only(ledger: ScheduledAccounting, plan: Plan) -> None:
             publication=publication,
             manifest_sha256=manifest_sha256,
             profile=NEW,
+            previous=previous,
             checks=checks,
             automatic=automatic,
             calibration=calibration,
@@ -328,6 +444,10 @@ def test_manual_request_only(ledger: ScheduledAccounting, plan: Plan) -> None:
         "automatic": False,
         "rollback": False,
     }
+    with pytest.raises(ValueError, match="distinct"):
+        request(previous=NEW)
+    with pytest.raises(Hold, match="previous"):
+        request(previous=None)
     for invalid in (
         replace(PUBLISH, expected_generation=1),
         replace(PUBLISH, audience="other"),
@@ -363,6 +483,7 @@ def test_manual_request_only(ledger: ScheduledAccounting, plan: Plan) -> None:
             publication=PUBLISH,
             manifest_sha256=DIGEST,
             profile=NEW,
+            previous=OLD,
             checks=PASSED,
         )
 
@@ -403,6 +524,7 @@ def test_authority_cannot_be_forged(
                 publication=PUBLISH,
                 manifest_sha256=DIGEST,
                 profile=NEW,
+                previous=OLD,
                 checks=PASSED,
             )
         with pytest.raises(Hold):

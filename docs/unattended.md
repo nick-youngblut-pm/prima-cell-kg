@@ -13,7 +13,7 @@ revision, Batch target, concurrent job cap and attempts per work item
 (including the first) from a verified [development plan](../development/README.md).
 The independent operator pins the objective, inputs, software and image,
 each operation's data class, destination, exact request digest, maximum
-charge and attempts. The optional publication scope identifies the export
+charge, billable duration and attempts. The optional publication scope identifies the export
 task, release, audience, purpose and expected catalog generation. Omitting
 it disables requests.
 
@@ -28,7 +28,10 @@ it disables requests.
    synthetic `Meter` observations covering the exact scope, units, limits,
    sources and enforcement window. Compute bounds independently using
    `slurm_bound`, `batch_bound` and `model_bound`. Include wall time and
-   grace, all charges through final billing, and disjoint caps for the main
+   startup, queue delay, grace, billing increments and all charges through
+   final billing. A fresh observation alone is insufficient. Verify the
+   enforcement window covers the entire approved duration at reservation
+   and again at acceptance. Use disjoint caps for the main
    session and every delegate. The fixture reserves one aggregate model
    allowance with `start_session` before work. The model reservation stays
    open throughout the rehearsal. Recovery assumes the same enforced
@@ -47,11 +50,19 @@ it disables requests.
    each maximum charged until independent settlement or verified cancellation.
    A late receipt replaces the reservation exactly once. Never add a
    [Batch inspection](../.agents/skills/batch-handoff/SKILL.md) as another
-   charge. The probe allows one submission. Only failed or cancelled Slurm
+   charge. Supply a trusted local inspector with precollected records.
+   The fixture calls `tools.batch_handoff.inspect` on the saved identity,
+   matches and Slurm evidence. Recovery and subsequent work hold on
+   conflicting identity, missing logs or failed output parity. The probe
+   allows one submission. Only failed or cancelled Slurm
    work can retry within its cap.
 5. Refresh the checkpoint. Supply the verified candidate metadata, digest,
-   profile and independent integrity results to `request_publication`.
-   It checks the [operational report](operations.md), budget and recovered
+   previous and candidate profiles and independent integrity results to
+   `request_publication`. Use `previous=None` only at generation zero.
+   Tasks are permitted options. The export task must succeed and every
+   recorded attempt must be terminal. Review skipped, failed or cancelled
+   tasks and retain the [release comparison](operations.md) for review of
+   drift and rights changes. The helper checks integrity, budget and recovered
    export bytes before returning keyword arguments for the restricted
    publisher's `Request(**handoff)`. Refresh again after a hold. The publisher
    must independently validate the manifest, current catalog generation,
@@ -64,7 +75,9 @@ it disables requests.
 Run `uv run --offline --locked pytest tests/test_unattended.py` for the
 configuration checks. [Disposable PostgreSQL CI](../tests/test_unattended_postgres.py)
 uses separate logins. Its lost-acknowledgement case checks that a Batch
-reservation of 630 USD millionths survives interruption and becomes a single
+reservation of 690 USD millionths (330 seconds including startup, at two
+millionths per second plus 30 fixed) survives interruption. A new
+accountant connection verifies the reservation and records a single
 charge of 315 after reconciliation, while all 10 model tokens remain
 reserved. Other cases exercise competing requests, retries, expired and
 revoked authority, denied writes, changed scope and overrun holds.

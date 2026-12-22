@@ -40,7 +40,7 @@ def example(settings: Path, pin: Path) -> tuple[Schedule, Probe]:
     development = test_development.plan(settings, pin)
     controls = Controls.from_plan(development)
     cost = Amount(
-        *batch_bound(seconds=300, micros_per_second=2, fixed_micros=30, tries=1)
+        *batch_bound(seconds=330, micros_per_second=2, fixed_micros=30, tries=1)
     )
     probe = batch_plan(development=development, maximum_usd_micros=cost.units)
     batch = Work("probe", "batch", probe.request_digest, controls.target)
@@ -58,10 +58,15 @@ def example(settings: Path, pin: Path) -> tuple[Schedule, Probe]:
         main_cap=5,
         delegate_caps=(2, 3),
         tasks=(
-            Task(overhead, "synthetic", "example-model"),
-            Task(Grant(EXPORT, compute, 2), "synthetic", "staging"),
-            Task(Grant(SECOND, compute, 1), "synthetic", "staging"),
-            Task(Grant(batch, cost, 1), "synthetic", "volume"),
+            Task(overhead, "synthetic", "example-model", 600),
+            Task(Grant(EXPORT, compute, 2), "synthetic", "staging", 3),
+            Task(
+                Grant(SECOND, Amount(*slurm_bound(cpus=1, gpus=1, seconds=3)), 1),
+                "synthetic",
+                "staging",
+                3,
+            ),
+            Task(Grant(batch, cost, 1), "synthetic", "volume", 330),
         ),
         controls=controls,
         publication=PUBLISH,
@@ -72,6 +77,8 @@ def test_scope_commits_to_destinations_and_review(
     example: tuple[Schedule, Probe],
 ) -> None:
     schedule, _ = example
+    reordered = replace(schedule.controls, limits=schedule.controls.limits[::-1])
+    assert replace(schedule, controls=reordered).scope_id == schedule.scope_id
     first, *rest = schedule.tasks
     for changed in (
         replace(schedule, publication=None),
@@ -99,6 +106,8 @@ def test_unbounded_work(example: tuple[Schedule, Probe]) -> None:
     with pytest.raises(Hold):
         replace(schedule, controls=replace(controls, limits=controls.limits[1:]))
     *others, batch = schedule.tasks
+    with pytest.raises(Hold):
+        replace(schedule, tasks=(*others, replace(batch, max_seconds=299)))
     for invalid in (
         replace(batch.grant, maximum=Amount(0)),
         replace(batch.grant, max_attempts=2),

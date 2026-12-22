@@ -6,7 +6,7 @@ and the accountant connection. No scheduler, provider or publisher access.
 
 import json
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, astuple, dataclass
 from hashlib import sha256
@@ -20,6 +20,7 @@ from prima_cell_kg.authority import model_bound
 from prima_cell_kg.calibration import SyntheticReport
 from prima_cell_kg.checkpoint import (
     Amount,
+    Attempt,
     Balance,
     BatchTarget,
     Checkpoint,
@@ -72,6 +73,7 @@ class Task:
     grant: Grant
     data_class: str
     destination: str
+    max_seconds: int  # From acceptance through the last billable interval.
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,7 @@ class Controls:
             len(routes) == len(self.limits) and routes.keys() == _UNITS.keys(),
             "missing or duplicate route",
         )
+        object.__setattr__(self, "limits", tuple(routes[key] for key in sorted(routes)))
         for limit in self.limits:
             _require(bool(limit.source_id.strip()), "missing receipt source")
             _require(
@@ -229,7 +232,9 @@ class Schedule:
             )
             limit = routes[work.route]
             _require(
-                grant.maximum.units > 0
+                _positive(task.max_seconds)
+                and (work.route != "batch" or task.max_seconds >= 300)
+                and grant.maximum.units > 0
                 and grant.maximum.fits(Amount(limit.ceiling, limit.gpu_seconds_ceiling))
                 and _positive(grant.max_attempts)
                 and grant.max_attempts <= self.controls.max_attempts
@@ -272,6 +277,9 @@ class ScheduledAccounting:
     schedule: Schedule
     policy: str
     meters: tuple[Meter, ...]
+    # The fixture bridges tools.batch_handoff.inspect to the installed package.
+    # Inspect only precollected records inside the accountant transaction.
+    inspect_batch: Callable[[Attempt], tuple[str, str | None]] | None = None
 
     @property
     def run(self) -> Run:
@@ -326,7 +334,9 @@ class ScheduledAccounting:
     def start_session(self, now: int) -> None:
         """Reserve the main session and all delegates before synthetic use."""
         with self._locked(self.run, start=True):
-            self._inspect(Manifest(self.run, Notes()), now)
+            self._inspect(
+                Manifest(self.run, Notes()), now, self.schedule.session_intent.work
+            )
 
     def _history(self, run: Run) -> dict[UUID, tuple[object, ...]]:
         rows = self.db.execute(
@@ -389,7 +399,24 @@ class ScheduledAccounting:
                 "conflicting attempt or receipt",
             )
 
-    def _inspect(self, manifest: Manifest, now: int) -> Exposure:
+            if attempt.intent.work.route == "batch" and attempt.state not in (
+                "unknown",
+                "cancelled",
+            ):
+                if self.inspect_batch is None:
+                    raise Hold("missing Batch inspector")
+                try:
+                    observed = self.inspect_batch(attempt)
+                except ValueError as error:
+                    raise Hold("unverified Batch evidence") from error
+                _require(
+                    observed == (attempt.state, attempt.output_digest),
+                    "conflicting Batch evidence",
+                )
+
+    def _inspect(
+        self, manifest: Manifest, now: int, proposed: Work | None = None
+    ) -> Exposure:
         _require(_positive(now), "invalid observation time")
         self._check_history(manifest)
         limits = self.schedule.controls.limits
@@ -419,6 +446,15 @@ class ScheduledAccounting:
             _require(charged.fits(ceiling), "budget exceeded")
             balances.append(Balance(limit.route, ceiling, charged, pending))
 
+        # Before acceptance the broker records a new, unacknowledged
+        # attempt as unknown. Fence even a delay after reserve() returns.
+        starting = {
+            a.intent.work
+            for a in manifest.attempts
+            if a.state in ("unknown", "pending", "running")
+        }
+        if proposed is not None:
+            starting.add(proposed)
         deadline, server_time = cast(tuple[int, int], rows[-1][9:])
         for meter in self.meters:
             _require(
@@ -428,9 +464,18 @@ class ScheduledAccounting:
                 and meter.observed_at <= min(now, server_time),
                 "invalid enforcement",
             )
+            duration = max(
+                (
+                    t.max_seconds
+                    for t in self.schedule.tasks
+                    if t.grant.work in starting
+                    and t.grant.work.route == meter.limit.route
+                ),
+                default=0,
+            )
             deadline = min(
                 deadline,
-                meter.enforced_until,
+                meter.enforced_until - duration,
                 meter.observed_at + meter.limit.max_age_seconds,
             )
         _require(
@@ -446,7 +491,11 @@ class ScheduledAccounting:
     def reserve(self, manifest: Manifest, intent: Intent, now: int) -> bool:
         grant = self.schedule.grant(intent.work)
         with self._locked(manifest.run):
-            self._inspect(manifest, now)
+            self._inspect(manifest, now, intent.work)
+            _require(
+                intent.work.route != "batch" or self.inspect_batch is not None,
+                "missing Batch inspector",
+            )
             active = sum(a.state in ("pending", "running") for a in manifest.attempts)
             prior = [a for a in manifest.attempts if a.intent.work == intent.work]
             _require(
@@ -477,6 +526,7 @@ def request_publication(
     now: int,
     publication: Publication,
     manifest_sha256: str,
+    previous: ReleaseProfile | None,
     profile: ReleaseProfile,
     checks: IntegrityChecks,
     automatic: bool = False,
@@ -493,7 +543,11 @@ def request_publication(
         and publication.release == profile.release,
         "publication outside approved scope",
     )
-    compare_releases(None, profile, checks).require_integrity()
+    _require(
+        (previous is None) == (publication.expected_generation == 0),
+        "missing or unexpected previous release",
+    )
+    compare_releases(previous, profile, checks).require_integrity()
     recovered = store.recover(current)
     manifest = recovered.manifest
     exposure = accounting.check(manifest, now)
