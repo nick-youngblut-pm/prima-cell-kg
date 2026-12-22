@@ -42,8 +42,10 @@ or database just because its identifier differs.
    comparison. Resolve the context state and all required terms and
    components before constructing a scope. An arbitrary scope ID cannot
    establish completeness. Skip sign comparison for missing dimensions,
-   mechanisms or molecular states. Keep the stored stance for the same
-   assertion, including inconclusive hypotheses. Only a supporting
+   mechanisms or molecular states. Select IDs for one assertion with matching
+   `kg.evidence.readout` and `kg.evidence.conditions` before grouping.
+   Neither field is part of the assertion key. Keep the stored stance
+   for that exact comparison, including inconclusive hypotheses. Only a supporting
    observation can become opposition to a different, exclusive opposite
    claim. Do not reverse stored opposition or nulls.
    Supply `classify(null_interval=...)` only for a reported
@@ -75,3 +77,13 @@ or incomplete visibility instead of returning partial groups. Apply the
 predicate comparison and call `group_reports` for one proposition at a time.
 Before changing the unit rule, compare results with this baseline and freeze
 a new version separately.
+
+## Before importing study data
+
+This synthetic format covers reports without a separate technical record.
+Hold imports that require assay-specific strata, replicate counts or
+confounding flags. Before the first such import, extend the working
+revision with a scope-checked link to `kg.technical_context`, bind that
+link in the reviewed mapping and retain authorized details in the serving
+projection. The existing context alone cannot identify a report's technical
+record. Do not write an incomplete append-only report to fill in later.

@@ -211,7 +211,8 @@ def load_reports(
 
     Require a statement timeout and one canonical registration per physical
     sample. Record unresolved aliasing as unknown before selecting reports.
-    Keep each report's own stance for its assertion. For other assertions
+    Before grouping, select IDs for one assertion, readout and set of
+    conditions. Keep the stored stance within that set. For other assertions
     compare only supporting observations with resolved, exclusive scope.
     Never infer a directional observation from a hypothesis or null.
     """

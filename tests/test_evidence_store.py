@@ -386,3 +386,59 @@ def test_distinct_experiment_limits(prepared: Database) -> None:
         db.transaction(),
     ):
         _pin(db, "panel-1001", "trial-1")
+
+
+def test_unresolved_link_inside_one_statement(prepared: Database) -> None:
+    db = prepared
+    db.execute("SET CONSTRAINTS ALL DEFERRED")
+    release(db, "in-flight")
+    db.execute("""
+        INSERT INTO kg.artifact(stable_id,dataset_version_id,experiment_count)
+        SELECT 'in-flight',id,2 FROM kg.dataset_version WHERE stable_id='b';
+        INSERT INTO kg.artifact_experiment
+        SELECT a.id,e.id FROM kg.artifact a, kg.experiment e
+        WHERE a.stable_id='in-flight' AND e.stable_id='b'
+    """)
+    _attach(db, "in-flight")
+    # The second link exists before evidence insertion. Its target experiment
+    # would appear later in the same statement, in time for the FK check.
+    for selection in (list[str](), ["b"]):
+        with (
+            pytest.raises(psycopg.errors.CheckViolation, match="incomplete"),
+            db.transaction(),
+        ):
+            db.execute(
+                """
+                WITH link AS (
+                    INSERT INTO kg.artifact_experiment
+                    SELECT id,-1 FROM kg.artifact WHERE stable_id='in-flight'
+                    RETURNING artifact_id,experiment_id
+                ), pinned AS (
+                    INSERT INTO kg.evidence(stable_id,assertion_id,artifact_id,locator,reporting_id,
+                        source_form,study_design,method,epistemic_status,quality_rule,quality_assessment,
+                        stance,readout,conditions,grouping_rule,grouping_reason,independence,experiment_ids)
+                    SELECT locator,assertion_id,artifact_id,locator,reporting_id,
+                        'database','observational','panel','observed','baseline','pass','support',
+                        'activity','rest','exact-observations-v1','selected','traceable',%s::text[]
+                    FROM link JOIN kg.assertion_artifact USING(artifact_id)
+                    RETURNING artifact_id
+                )
+                INSERT INTO kg.experiment(id,stable_id,study_id,assay,sample_count)
+                OVERRIDING SYSTEM VALUE
+                SELECT l.experiment_id,'late',s.id,'test',1
+                FROM pinned JOIN link l USING(artifact_id) CROSS JOIN kg.study s
+                WHERE s.stable_id='two'
+            """,
+                (selection,),
+            )
+    assert (
+        db.execute("SELECT FROM kg.evidence WHERE locator='in-flight'").fetchall() == []
+    )
+    db.execute("""
+        INSERT INTO kg.artifact_experiment
+        SELECT a.id,e.id FROM kg.artifact a, kg.experiment e
+        WHERE a.stable_id='in-flight' AND e.stable_id='c';
+        SET CONSTRAINTS ALL IMMEDIATE
+    """)
+    _pin(db, "in-flight", "b", "c")
+    assert load_reports(db, frozenset({"in-flight"}))["in-flight"].units == {"s2", "s3"}

@@ -75,13 +75,22 @@ BEGIN
     SELECT (SELECT count(*) FROM bounded),
            ARRAY(SELECT label FROM experiments ORDER BY label COLLATE "C"),
            EXISTS (
+               -- Links may precede their targets inside a data-modifying CTE.
+               -- Resolve all targets before trusting any declared count.
                SELECT FROM bounded b LEFT JOIN kg.artifact a ON a.id = b.id
-               WHERE a.experiment_count IS DISTINCT FROM (
-                   SELECT count(*) FROM kg.artifact_experiment ae WHERE ae.artifact_id = b.id
+               LEFT JOIN public.source_release r ON r.artifact_id = a.stable_id
+               WHERE cardinality(r.upstream_ids) IS DISTINCT FROM (
+                   SELECT count(*) FROM kg.derivation d WHERE d.child_id = b.id
+               ) OR a.experiment_count IS DISTINCT FROM (
+                   SELECT count(*) FROM kg.artifact_experiment ae
+                   JOIN kg.experiment e ON e.id = ae.experiment_id
+                   WHERE ae.artifact_id = b.id
                )
            ) OR EXISTS (
                SELECT FROM experiments x WHERE x.sample_count <> (
-                   SELECT count(*) FROM kg.experiment_sample es WHERE es.experiment_id = x.id
+                   SELECT count(*) FROM kg.experiment_sample es
+                   JOIN kg.sample s ON s.id = es.sample_id AND s.study_id = es.study_id
+                   WHERE es.experiment_id = x.id
                )
            )
     INTO ancestor_count, choices, incomplete;
