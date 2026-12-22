@@ -182,3 +182,24 @@ def upgrade(
             "SELECT pg_catalog.set_config('search_path', %s, true)", (previous[0],)
         )
         return verify_revision(db, target, wanted, namespace=namespace)
+
+
+def ensure_working(db: Database, minimum: str) -> str:
+    """Install a working feature without downgrading an already newer revision.
+
+    Only the packaged linear history is compatible. Explicit upgrade targets
+    still require an exact match, including when a newer revision is present.
+    """
+    revisions = _history("working")
+    if minimum not in revisions:
+        raise RuntimeError("Unknown minimum working revision")
+    with db.transaction():
+        if db.execute("SHOW transaction_isolation").fetchone() != ("read committed",):
+            raise RuntimeError("Migrations require READ COMMITTED")
+        # Choose the target after any other migration has committed. The
+        # exact upgrader reuses this transaction lock and verifies the target.
+        db.execute("SELECT pg_catalog.pg_advisory_xact_lock(735856, 1)")
+        current = _current(db, "working", "public")
+        if current is not None and current in revisions[revisions.index(minimum) :]:
+            return upgrade(db, "working", current)
+        return upgrade(db, "working", minimum)
