@@ -49,6 +49,10 @@ def store_context(
 ) -> str:
     """Return the existing scope ID on replay, or name a new scope.
 
+    Use the default deferred constraints for assembly. If validating a batch
+    with SET CONSTRAINTS ALL IMMEDIATE, restore SET CONSTRAINTS ALL DEFERRED
+    before storing another context in the same transaction.
+
     Interventions require resolved components. Keep unresolved interventions
     and reported doses without a supported conversion in staging. Never
     substitute a missing value or a placeholder for a known exposure.

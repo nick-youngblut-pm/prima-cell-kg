@@ -148,12 +148,14 @@ def test_exact_scope(scopes: Database) -> None:
     store_context(db, "missing", missing={"cell_line": "unknown"})
     store_context(db, "design", design="observational")
     store_context(db, "time", sample_s=Decimal(10))
-    store_context(
-        db, "partial", terms={"taxon": "toy"}, missing={"cell_line": "unknown"}
-    )
-    store_context(
-        db, "hidden", design="observational", missing={"cell_line": "withheld"}
-    )
+    reasons: tuple[Missing, ...] = ("unknown", "withheld")
+    for reason in reasons:
+        biology = {"taxon": "toy"}
+        store_context(
+            db, "partial-" + reason, terms=biology, missing={"cell_line": reason}
+        )
+        store_context(db, "time-" + reason, terms=biology, sample_s=reason)
+        store_context(db, "design-" + reason, terms=biology, design=reason)
     store_context(
         db,
         "dose",
@@ -409,9 +411,56 @@ def test_confounding_requires_flag(scopes: Database) -> None:
         db.execute("SET CONSTRAINTS ALL IMMEDIATE")
 
 
+def test_missing_source_values(scopes: Database) -> None:
+    db = scopes
+    store_context(
+        db,
+        "withheld",
+        design="interventional",
+        components=(Component("chemical", "compound"),),
+        missing={"age": "withheld"},
+    )
+    for statement in (
+        """INSERT INTO kg.reported_term
+           SELECT id,context_id,'age','adult' FROM kg.technical_context""",
+        """INSERT INTO kg.reported_component
+           (report_id, context_id, component_id, original_entity, original_dose)
+           SELECT r.id,r.context_id,p.id,'Compound','5' FROM kg.technical_context r
+           JOIN kg.context_component p USING(context_id)""",
+        """INSERT INTO kg.technical_term
+           SELECT id,'lane','withheld','lane_one',NULL FROM kg.technical_context""",
+    ):
+        with pytest.raises(psycopg.errors.CheckViolation), db.transaction():
+            db.execute("""INSERT INTO kg.technical_context(stable_id,context_id,detail_count)
+                SELECT 'test',id,1 FROM kg.context""")
+            db.execute(statement)
+            db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+
+
+def test_units_across_batches(scopes: Database) -> None:
+    db = scopes
+    for unit, dose in (
+        ("Cel", "-80"),
+        ("fraction", "0.05"),
+        ("count", "2"),
+        ("Gy", "1"),
+    ):
+        exposure = Component("environmental", "heat", Decimal(dose), unit)
+        assert (
+            store_context(db, unit, design="interventional", components=(exposure,))
+            == unit
+        )
+        db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+        db.execute("SET CONSTRAINTS ALL DEFERRED")
+    assert db.execute("SELECT count(*) FROM kg.context").fetchone() == (4,)
+
+
 def test_invalid_exposures(scopes: Database) -> None:
     db = scopes
     for item in (
+        Component("environmental", "heat", Decimal(-274), "Cel"),
+        replace(PULSE, unit="fraction", dose=Decimal("1.5")),
+        replace(PULSE, unit="count", dose=Decimal("1.5")),
         replace(PULSE, unit="min"),
         replace(PULSE, unit="Cel"),
         replace(PULSE, unit=None),

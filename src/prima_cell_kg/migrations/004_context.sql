@@ -250,6 +250,7 @@ CREATE TABLE kg.technical_term (
     normalized kg.label,
     CHECK ((state = 'reported') = (normalized IS NOT NULL)),
     CHECK (state <> 'reported' OR original IS NOT NULL),
+    CHECK (state NOT IN ('unreported','withheld') OR original IS NULL),
     PRIMARY KEY (report_id, dimension)
 );
 CREATE INDEX technical_lookup ON kg.technical_term (dimension, normalized, report_id);
@@ -266,7 +267,23 @@ BEGIN
         report := NEW.report_id;
     END IF;
     IF NOT EXISTS (
-        SELECT FROM kg.technical_context r WHERE r.id = report
+        SELECT FROM kg.technical_context r JOIN kg.context c ON c.id = r.context_id
+        WHERE r.id = report
+          AND (r.original_design IS NULL OR c.design NOT IN ('unreported','withheld'))
+          AND (r.original_sample_time IS NULL OR c.sample_state NOT IN ('unreported','withheld'))
+          AND NOT EXISTS (
+              SELECT FROM kg.reported_term o JOIN kg.context_term t USING (context_id, dimension)
+              WHERE o.report_id = report AND t.state IN ('unreported','withheld'))
+          AND NOT EXISTS (
+              SELECT FROM kg.reported_component o JOIN kg.context_component p
+                  ON (o.context_id, o.component_id) = (p.context_id, p.id)
+              WHERE o.report_id = report AND (
+                  (p.action_state IN ('unreported','withheld') AND o.original_action IS NOT NULL)
+                  OR (p.dose_state IN ('unreported','withheld') AND
+                      num_nonnulls(o.original_dose, o.original_unit) > 0)
+                  OR (p.onset_state IN ('unreported','withheld') AND o.original_onset IS NOT NULL)
+                  OR (p.duration_state IN ('unreported','withheld') AND o.original_duration IS NOT NULL)
+                  OR (p.order_state IN ('unreported','withheld') AND o.original_order IS NOT NULL)))
           AND r.detail_count = (SELECT count(*) FROM kg.reported_term WHERE report_id = report)
                              + (SELECT count(*) FROM kg.reported_component WHERE report_id = report)
                              + (SELECT count(*) FROM kg.technical_term WHERE report_id = report)
