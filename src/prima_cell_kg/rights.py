@@ -84,7 +84,7 @@ class Assessment:
 
 @dataclass(frozen=True)
 class _Record:
-    artifact_id: str
+    artifact_id: str | None
     release_version: str | None
     file_sha256: str | None
     file_retrieved_at: datetime | None
@@ -105,8 +105,14 @@ class _Record:
     notices: list[str] | None
     required_controls: list[str] | None
     checked_at: datetime
+    filtered: bool
 
     def check(self, use: Use, root: Artifact) -> Finding:
+        if self.filtered or self.artifact_id is None:
+            reason = (
+                "ledger_visibility_unverified" if self.filtered else "unknown_artifact"
+            )
+            return Finding(root, None, None, None, None, (), (reason,))
         if (
             self.release_version is None
             or self.file_sha256 is None
@@ -204,8 +210,13 @@ def assess_rights(
                    d.decision_version, d.status, d.audience, d.effective_at,
                    d.expires_at, d.cost, d.permissions::text[], d.providers::text[],
                    d.notices::text[], d.required_controls::text[],
-                   statement_timestamp() AS checked_at
-            FROM (SELECT id FROM inputs LIMIT %s) i
+                   statement_timestamp() AS checked_at, visibility.filtered
+            FROM (
+                SELECT row_security_active(%s::text)
+                    OR row_security_active(%s::text)
+                    OR row_security_active(%s::text) AS filtered
+            ) visibility
+            LEFT JOIN (SELECT id FROM inputs LIMIT %s) i ON NOT visibility.filtered
             LEFT JOIN {sources} s ON s.artifact_id = i.id
             LEFT JOIN LATERAL (
                 SELECT * FROM {terms} WHERE artifact_id = i.id
@@ -216,19 +227,16 @@ def assess_rights(
                 WHERE artifact_id = i.id AND terms_version = t.terms_version
                 ORDER BY decision_version DESC LIMIT 1
             ) d ON true
-            WHERE NOT row_security_active(%s::text)
-              AND NOT row_security_active(%s::text)
-              AND NOT row_security_active(%s::text)
             ORDER BY i.id COLLATE "C"
             """).format(sources=sources, terms=terms, decisions=decisions),
             (
                 artifact.artifact_id,
                 artifact.release_version,
                 artifact.file_sha256,
-                MAX_ARTIFACTS + 1,
                 sources.as_string(connection),
                 terms.as_string(connection),
                 decisions.as_string(connection),
+                MAX_ARTIFACTS + 1,
             ),
         )
         records = cursor.fetchall()

@@ -211,7 +211,14 @@ def test_filtered_ledger_cannot_reveal_stale_grant(ledger: Database) -> None:
     assert ledger.execute(
         "SELECT decision_version FROM license_decision"
     ).fetchall() == [(1,)]
-    assert not assess_rights(ledger, ROOT, USE).allowed
+    for allow_all in (False, True):
+        if allow_all:
+            ledger.execute("RESET ROLE")
+            ledger.execute("ALTER POLICY old_only ON license_decision USING (true)")
+            ledger.execute("SET LOCAL ROLE rights_test_reader")
+        result = assess_rights(ledger, ROOT, USE)
+        assert not result.allowed
+        assert result.findings[0].reasons == ("ledger_visibility_unverified",)
 
 
 def test_overflow_never_returns_a_partial_approval(
@@ -266,3 +273,24 @@ def test_staging_tables_do_not_replace_authoritative_reads(ledger: Database) -> 
         "CREATE TEMP TABLE license_decision AS SELECT * FROM public.license_decision WHERE decision_version = 1"
     )
     assert assess_rights(ledger, ROOT, USE).findings[0].reasons == ("status:suspended",)
+
+
+def test_custom_ledger_is_independent_of_public(ledger: Database) -> None:
+    source(ledger, "base")
+    source(ledger, "root")
+    terms(ledger, "root")
+    decide(ledger, "root")
+
+    ledger.execute('CREATE SCHEMA "Ledger"')
+    ledger.execute('SET LOCAL search_path TO "Ledger"')
+    migration = files("prima_cell_kg").joinpath("migrations/002_rights.sql")
+    ledger.execute(sql.SQL(migration.read_text()))
+    with pytest.raises(psycopg.errors.ForeignKeyViolation), ledger.transaction():
+        source(ledger, "root", "base")
+    source(ledger, "root")
+    terms(ledger, "root")
+    decide(ledger, "root", status="suspended")
+
+    assert assess_rights(ledger, ROOT, USE).allowed
+    result = assess_rights(ledger, ROOT, USE, schema="Ledger")
+    assert result.findings[0].reasons == ("status:suspended",)

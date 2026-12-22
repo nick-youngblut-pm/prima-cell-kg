@@ -4,6 +4,8 @@ Apply `src/prima_cell_kg/migrations/002_rights.sql` once in a transaction
 with a trusted search path. Pass the ledger schema to `assess_rights`
 as the `schema` keyword if it differs from `public`. Use separate
 trusted writers and a reader with full visibility of these three tables.
+Active row security on any of them denies the check with
+`ledger_visibility_unverified`, even if the policy permits every row.
 Restrict schema creation and history changes to the owner. Never expose
 the detailed findings through an audience-facing API.
 
@@ -67,15 +69,17 @@ permission. Public-only requests exclude proprietary inputs at every depth.
 Assess software and experimental inputs separately, each for its own use.
 
 The check reads a single statement snapshot. The assessment records the
-database statement time in UTC as `checked_at` (null when the pin cannot
-be resolved or the reader has filtered access). The initial limit is
+database statement time in UTC as `checked_at`. The initial limit is
 1,000 distinct artifacts including the root. Larger closures return
 `closure_too_large` and no partial approvals. Use a fresh read-committed
 statement on the authoritative database with a statement timeout. Treat
 any exception as a hold. Recheck immediately before use or promotion.
-Record the request and all findings with the candidate. Each finding
-identifies the exact source, terms and decision, carries the required
-attribution and lists denial reasons. A shared contributor appears once.
+Record the request and the full ordered list of findings with the candidate.
+Each resolved contributor appears once, with its pin, available terms and
+decision references, attribution and denial reasons. An unresolved
+contributor yields `missing_input:<id>` against the requested pin with
+null terms and decision. The requested pin can thus appear more than once.
+Indexing findings by pin could discard a denial.
 
 This check supplies one input to admission. Callers still handle identity,
 access, scientific qualification, revocation of existing snapshots and

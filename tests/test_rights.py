@@ -31,6 +31,7 @@ RECORD = _Record(
     notices=[],
     required_controls=[],
     checked_at=NOW,
+    filtered=False,
 )
 
 
