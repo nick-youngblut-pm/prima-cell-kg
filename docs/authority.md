@@ -1,0 +1,105 @@
+# Protected approvals and accounting
+
+This migration installs a ledger with no logins enrolled, no approved scopes
+and no enabled routes. It cannot authorize live work on its own. CI exercises
+only synthetic records in a disposable PostgreSQL 16 cluster.
+
+## Independent setup
+
+1. An independent administrator controls a fresh database and a dedicated
+   non-superuser owner. Audit default grants, schema creation rights, login
+   memberships (including indirect grants), authentication and connection
+   pooling. Require distinct authenticated logins, no cross-role assumption,
+   no shared service login, no owner rights for applications and no access
+   from research projections. Never use trust authentication outside CI.
+2. As owner, call the installer below exactly once. It uses the packaged
+   migration in a transaction. An existing schema is an error. Verify the
+   installed revision against the reviewed package before enrolling anyone.
+
+   ```python
+   from prima_cell_kg.authority import install_authority
+
+   install_authority(owner_connection)
+   ```
+
+3. Create restricted logins separately. As owner call
+   `authority.enroll(login, duty, model, model_version)` for each one.
+   Supply canonical model identities and versions for producer and reviewer.
+   Use a new login for a model change. Keep historical principals, disable
+   them with `enabled = false` and revoke access when retired. Do not reuse
+   names or update identity fields. Only enroll designated approvers,
+   independent accountants and independent reviewers. Producers get no
+   privileges. Enrollment binds the authenticated login by name and role OID.
+4. Repeat the role denials and accounting checks in
+   [the CI fixture](../tests/test_authority.py) with disposable records and
+   the target access controls. Verify independent metering, hard resource
+   limits, active accounting and reconciliation against the actual backend
+   before any live submission, including a smoke test. Keep dispatch disabled
+   until the owner approves a cap and the administrator verifies all gates.
+
+## Scope and spending
+
+The designated approver calls `authority.approve_scope(scope_id, policy_version,
+expires_at)` and `authority.allow_route(scope_id, route, ceiling,
+gpu_seconds_ceiling, source_id, max_age_seconds)`. Use a unique scope for
+one approved budget and policy. Do not duplicate budgets across scopes.
+A route has one trusted final receipt source, one positive age limit in
+seconds, and the following integer limits. Round rates and durations up.
+
+| Route | Ceiling and per-attempt bound | Required independent source |
+| --- | --- | --- |
+| slurm | Total CPU-seconds and GPU-seconds, each from allocated count times enforced wall time. One hour is 3,600 seconds. | Scheduler accounting |
+| batch | USD millionths for all capped resources, billable duration, fixed charges and all tries | Reconciled backend and billing records |
+| model | Enforced total tokens across the main session and delegates, including all billable token classes | Provider or independent administrator meter |
+
+Set the GPU ceiling and request to zero outside Slurm. Disable routes with
+missing, unenforceable or overlapping limits that this schema cannot express.
+The independent accountant computes both amounts with `slurm_bound`,
+`batch_bound` or `model_bound` from the verified request and enforced limits.
+These helpers perform arithmetic only. Validate rates, resource totals,
+retry caps, coverage and source authenticity independently of the producer.
+
+Call `authority.reserve(scope_id, policy_version, attempt_uuid, route,
+request_digest, units, gpu_seconds)` in a short transaction. The digest
+pins the complete request including the bound inputs. Check the commit
+before dispatch. Only true means a new reservation. False means an exact
+replay, even after settlement. Reconcile ambiguous outcomes by attempt and
+backend ID before retrying. Use a fresh attempt for new work. Recheck
+authority, expiry, holds and the external writer lease at submission.
+On serialization failure or deadlock retry the whole transaction with
+the same identifiers. A scope row update serializes balance checks even
+under a fixed transaction snapshot.
+
+The accountant calls `authority.settle(attempt_uuid, source_id, receipt_id,
+observed_at, used_units, used_gpu_seconds, cancelled)` only with independent
+final evidence. Cancellation requires verified zero liability. Use the
+source observation time, never substitute ingestion time. A late observation
+after scope expiry can settle if fresh. Missing or stale evidence leaves
+the full bound charged. Require fresh confirmation if the source is stale.
+Keep external limits in force until settlement. Hold the scope immediately
+if a bound becomes uncertain. An administrator can set `scope.held = true`.
+
+Commit the result even on `conflict` or `overrun`. These outcomes hold
+affected scopes for independent investigation. An overrun records actual
+usage. A conflicting receipt preserves the first settlement. Retain the
+conflicting evidence separately. `settled` replaces a bound with actual usage
+once and `replay` changes no usage. Inspect `authority.exposure` for charges
+and outstanding counts. Expiry and crashes never release funds.
+
+## Review and promotion
+
+A reviewer calls `authority.record_verdict(scope_id, subject_digest, kind,
+producer_login, decision, record_digest)`. Use lowercase SHA-256 hex.
+Kinds are `batch`, `individual` and `adjudication`. Decisions are `accept`,
+`reject` and `quarantine`. The immutable external record must pin the evidence,
+sampling details, exceptions, prompt, reasons and retry history. The ledger
+records one decision per scope, subject, kind and reviewer and checks distinct
+enrolled models. Admission must independently match the producer and subject
+to the artifact and validate the full record, coverage and disagreements.
+
+Only the scope approver can record manual approval via
+`authority.approve_candidate(scope_id, candidate_digest)`. It inherits the
+scope policy and expiry. No automatic promotion or publishing rights are
+granted. Before promotion a restricted publisher must recheck current
+authority, candidate identity, rights, reviews, settled charges, commitments
+and integrity. Hold on any missing, stale or conflicting evidence.
