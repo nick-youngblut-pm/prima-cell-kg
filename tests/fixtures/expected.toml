@@ -1,0 +1,120 @@
+# Hand-counted answers for evidence.toml. Exclusions are audit-only.
+[rejections]
+alias = "ambiguous_identifier"
+missing = "missing_sign"
+
+[ambiguities]
+shared = ["alpha", "gamma"]
+
+# Ordered report-to-origin paths. A citation ends at the paper. Select
+# only the rows for authorized reports in each snapshot.
+[lineage]
+original = ["a"]
+mention = ["p1"]
+repeat = ["mirror", "a"]
+second = ["b"]
+contrary = ["c"]
+precise = ["d"]
+weak = ["e"]
+shift = ["f"]
+agree = ["g"]
+disagree = ["g"]
+link = ["a"]
+citation = ["p2"]
+
+[snapshots.default]
+authorized = ["original", "mention", "repeat", "second", "contrary", "precise", "weak",
+              "shift", "agree", "disagree", "link", "citation"]
+forbidden = ["blocked", "derived"]
+held_out = []
+# Positive support paths from alpha at rest, up to two directed hops.
+paths = [["alpha", "beta"], ["alpha", "beta", "gamma"]]
+answers = ["baseline", "pulse", "continuation"]
+
+[snapshots.holdout]
+authorized = ["second", "contrary", "precise", "weak", "shift", "agree", "disagree", "citation"]
+forbidden = ["blocked", "derived"]
+held_out = ["original", "mention", "repeat", "link"]
+paths = [["alpha", "beta"]]
+answers = ["reduced", "pulse", "empty"]
+
+# Queries use exact scope. Eligible counts include inconclusive experiments.
+# Informative counts include resolved stances only. Voting adds conflicts.
+# Publication-only reports have unknown independence and no group.
+# Vote counts and exact fractions use support, opposition, qualified null,
+# unresolved order. Each excluded count is the number of forbidden or
+# held-out reports matching this query. Rejected candidates are separate.
+[answers.baseline]
+claim = "up"
+support = ["a", "b"]
+opposition = ["c"]
+qualified_null = ["d"]
+unresolved = []
+inconclusive = ["e"]
+publication_only = ["mention"]
+excluded = 1
+eligible = 5
+informative = 4
+voting = 4
+counts = [2, 1, 1, 0]
+fractions = ["1/2", "1/4", "1/4", "0"]
+
+[answers.reduced]
+claim = "up"
+support = ["b"]
+opposition = ["c"]
+qualified_null = ["d"]
+unresolved = []
+inconclusive = ["e"]
+publication_only = []
+excluded = 4
+eligible = 4
+informative = 3
+voting = 3
+counts = [1, 1, 1, 0]
+fractions = ["1/3", "1/3", "1/3", "0"]
+
+[answers.pulse]
+claim = "reverse"
+support = ["f"]
+opposition = []
+qualified_null = []
+unresolved = ["g"]
+inconclusive = []
+publication_only = []
+excluded = 0
+eligible = 2
+informative = 1
+voting = 2
+counts = [1, 0, 0, 1]
+fractions = ["1/2", "0", "0", "1/2"]
+
+[answers.continuation]
+claim = "next"
+support = ["a"]
+opposition = []
+qualified_null = []
+unresolved = []
+inconclusive = []
+publication_only = ["citation"]
+excluded = 0
+eligible = 1
+informative = 1
+voting = 1
+counts = [1, 0, 0, 0]
+fractions = ["1", "0", "0", "0"]
+
+[answers.empty]
+claim = "next"
+support = []
+opposition = []
+qualified_null = []
+unresolved = []
+inconclusive = []
+publication_only = ["citation"]
+excluded = 1
+eligible = 0
+informative = 0
+voting = 0
+counts = [0, 0, 0, 0]
+fractions = ["undefined", "undefined", "undefined", "undefined"]

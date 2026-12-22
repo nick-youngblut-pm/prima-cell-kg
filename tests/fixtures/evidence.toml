@@ -1,0 +1,86 @@
+# Synthetic only. Table keys are stable IDs. Each report key doubles as its
+# record locator within a source release. All experiments use the same assay.
+[predicate]
+id = "regulates"
+directed = true
+required_signs = ["activate", "inhibit"]
+mechanism = "direct_binding"
+readout = "activity"
+assay = "activity_panel"
+# Opposite signs are exclusive only for this same ordered protein pair,
+# molecular states, mechanism, readout and exact biological context.
+exclusive = true
+# A null requires the entire 95% interval inside these synthetic bounds.
+equivalence = [-0.1, 0.1]
+
+[proteins]
+alpha = { taxon = "toy", state = "native", aliases = ["first", "shared"] }
+beta  = { taxon = "toy", state = "native", aliases = ["second"] }
+gamma = { taxon = "toy", state = "native", aliases = ["third", "shared"] }
+
+[contexts]
+rest  = { taxon = "toy", line = "line_one", condition = "resting" }
+pulse = { taxon = "toy", line = "line_one", condition = "stimulated" }
+
+# A claim specifies the direction tested, even for an experiment with a
+# null result. An opposite observation references its own signed claim.
+[claims]
+up      = { regulator = "alpha", target = "beta", context = "rest", sign = "activate" }
+down    = { regulator = "alpha", target = "beta", context = "rest", sign = "inhibit" }
+reverse = { regulator = "alpha", target = "beta", context = "pulse", sign = "inhibit" }
+other   = { regulator = "alpha", target = "beta", context = "pulse", sign = "activate" }
+next    = { regulator = "beta", target = "gamma", context = "rest", sign = "activate" }
+hidden  = { regulator = "alpha", target = "gamma", context = "rest", sign = "activate" }
+unclear = { regulator = "shared", target = "beta", context = "rest", sign = "activate" }
+unsigned = { regulator = "alpha", target = "gamma", context = "rest" }
+
+[sources]
+atlas  = { release = "1", form = "database" }
+digest = { release = "2", form = "review_database" }
+
+# Experiment IDs identify independent sample lineages. Paper identity alone
+# cannot choose an experiment. Access decisions apply to the entire lineage.
+[experiments]
+a = { study = "one",   sample = "s1", paper = "p1", allowed = true }
+b = { study = "two",   sample = "s2", paper = "p2", allowed = true }
+c = { study = "two",   sample = "s3", paper = "p2", allowed = true }
+d = { study = "three", sample = "s4", paper = "p3", allowed = true }
+e = { study = "four",  sample = "s5", paper = "p4", allowed = true }
+f = { study = "five",  sample = "s6", paper = "p5", allowed = true }
+g = { study = "six",   sample = "s7", paper = "p6", allowed = true }
+x = { study = "seven", sample = "s8", paper = "p7", allowed = false }
+
+[derivations]
+mirror = ["a"]
+analysis = ["x"]
+mixed = ["analysis", "e"]
+
+[reports]
+original = { source = "atlas",  claim = "up", origin = "a" }
+mention  = { source = "digest", claim = "up", paper = "p1" }
+repeat   = { source = "digest", claim = "up", origin = "mirror" }
+second   = { source = "atlas",  claim = "up", origin = "b" }
+contrary = { source = "atlas",  claim = "down", origin = "c" }
+precise  = { source = "atlas",  claim = "up", origin = "d", null_ci95 = [-0.04, 0.06] }
+weak     = { source = "atlas",  claim = "up", origin = "e", null_ci95 = [-0.4, 0.6] }
+
+# The pulse inhibition has independent support and a disputed replication.
+shift    = { source = "atlas",  claim = "reverse", origin = "f" }
+agree    = { source = "atlas",  claim = "reverse", origin = "g" }
+disagree = { source = "digest", claim = "other", origin = "g" }
+
+# The same panel tested another pair. A review names only the shared paper.
+link     = { source = "atlas",  claim = "next", origin = "a" }
+citation = { source = "digest", claim = "next", paper = "p2" }
+
+# Negative controls. The mixed result has both a permitted and a forbidden parent.
+blocked  = { source = "atlas",  claim = "hidden", origin = "x" }
+derived  = { source = "digest", claim = "up", origin = "mixed" }
+alias    = { source = "atlas",  claim = "unclear", origin = "e" }
+missing  = { source = "atlas",  claim = "unsigned", origin = "b" }
+
+# A paper-only report stays in coverage if all linked experiments are
+# permitted and retained. The source does not identify a voting group.
+[snapshots]
+default = { exclude_studies = [] }
+holdout = { exclude_studies = ["one"] }
