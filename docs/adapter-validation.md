@@ -9,12 +9,13 @@ rows. A passing result confers no live permissions.
    the evidence `Access` scope and policy version, the source artifact hash
    in `input_digests` and the measured image SHA-256 in `image_digest`.
    For container jobs also retain the verified `Run.container` image and
-   conversion pins. Include the complete source bytes,
-   sorted exact dependency pins, the
-   active admission rules digest and a small input with an independently
+   conversion pins. Include the complete source bytes, sorted exact dependency
+   pins, the active admission rules digest and a small input with an independently
    chosen expected output. Pins use lowercase names separated by hyphens
    and numeric releases such as `python==3.12.0`.
-2. Before reviews begin, a separate approver calls
+2. Before any approval, a separate approver verifies the protected revision
+   on their own connection with `verify_revision(connection, "protected")`.
+   They authorize the evidence scope and call
    `authority.approve_scope(adapter.rules_scope, adapter.rules_policy, deadline)`
    for the agreed rules. Leave this extra scope without spending routes.
    Its key is fixed by run ID. Changed rules require separate approval
@@ -31,7 +32,12 @@ rows. A passing result confers no live permissions.
    approved prompt version covering both tasks.
 4. Retain both records' `encode()` bytes by digest in immutable restricted
    storage. Use the authenticated reviewer connection and trusted
-   `Readers(working, protected)` to call `record_code_review` and `record_review`.
+   `Readers(working, protected)` to call `record_code_review` and
+   `record_adapter_evidence`. The latter checks adapter corrections before
+   calling the generic evidence writer. Serialize writes for the run, commit
+   each record before the next call and use fresh read-committed readers.
+   If evidence was recorded first, supply that review as `recorded_evidence`
+   to `record_code_review`.
    Checkpoint both digests in `Manifest.notes.reviews`, retaining earlier
    reviews. Recover retained bytes with `CodeReview.decode` and `Review.decode`
    against those digests.
@@ -50,10 +56,16 @@ rows. A passing result confers no live permissions.
 
 For a corrected batch, pass the ordered tuple of prior evidence reviews as
 `previous` and the matching tuple of retained adapters as `previous_adapters`
-to both `record_code_review` and `verify_adapter`. A rejection of the adapter
-requires a changed executable. Retest the corrected implementation and repeat
-both reviews, even with identical staged rows. Retain rejected code verdicts
+to each recording call and to `verify_adapter`. Preserve rejected verdicts
 in the checkpoint too.
+
+- If evidence rejected the adapter, correct the executable, retest it and
+  record its accepted code verdict before recording the new evidence review.
+  A new fixture alone cannot correct the executable. An invalid retry saved
+  directly through the generic evidence writer requires a new authorized run.
+- If only mappings, release changes or claims changed, reuse the unchanged
+  adapter's accepted `CodeReview`. Record only the corrected evidence with
+  `record_adapter_evidence` and verify the full history.
 
 A recorded code verdict is final for that source, pins and image in this
 run. Correcting only the fixture after a code verdict requires a new

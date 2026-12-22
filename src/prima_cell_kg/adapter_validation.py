@@ -15,7 +15,10 @@ from prima_cell_kg.evidence_review import (
     Readers,
     Review,
     Sample,
+    _check_ledger,
+    _require_correction,
     check_access,
+    record_review,
     verify_review,
 )
 from prima_cell_kg.images import ContainerImage
@@ -279,6 +282,10 @@ def _check_corrections(
     if (
         type(previous) is not tuple
         or type(previous_adapters) is not tuple
+        or any(
+            type(review) is not Review or review.batch.access != batch.access
+            for review in previous
+        )
         or len(previous) != len(previous_adapters)
         or tuple(review.digest for review in previous) != batch.previous_records
     ):
@@ -300,6 +307,52 @@ def _check_corrections(
         raise ValueError("Uncorrected adapter implementation")
 
 
+def _check_recorded_evidence(
+    reader: Database,
+    batch: Batch,
+    previous: tuple[Review, ...],
+    recorded: Review | None,
+) -> None:
+    """Use the same full-scope and chronology checks as evidence verification."""
+    if recorded is not None:
+        if type(recorded) is not Review or recorded.batch.digest != batch.digest:
+            raise ValueError("Wrong recorded evidence")
+        _check_ledger(reader, recorded, previous, writing=False)
+    elif previous:
+        _check_ledger(reader, previous[-1], previous[:-1], writing=False)
+        for prior in previous:
+            _require_correction(prior, batch)
+    elif reader.execute(
+        "SELECT 1 FROM authority.verdict WHERE scope_id = %s",
+        (batch.access.scope_id,),
+    ).fetchone():
+        raise PermissionError("Omitted evidence history")
+
+
+def record_adapter_evidence(
+    connection: Database,
+    readers: Readers,
+    adapter: Adapter,
+    evidence: Review,
+    *,
+    previous: tuple[Review, ...] = (),
+    previous_adapters: tuple[Adapter, ...] = (),
+) -> None:
+    """Preflight implementation corrections before any permanent evidence write."""
+    batch = evidence.batch
+    if (
+        batch.access.scope_id != adapter.run.scope_id
+        or batch.access.policy_version != adapter.run.policy_version
+        or batch.adapter_sha256 != adapter.digest
+        or batch.source.file_sha256 not in adapter.run.input_digests
+    ):
+        raise ValueError("Evidence does not match adapter or run")
+    _check_corrections(batch, adapter, previous, previous_adapters)
+    verify_revision(readers.protected, "protected")
+    _check_rules(readers.protected, adapter)
+    record_review(connection, readers, evidence, previous=previous)
+
+
 def record_code_review(
     connection: Database,
     readers: Readers,
@@ -308,6 +361,7 @@ def record_code_review(
     *,
     previous: tuple[Review, ...] = (),
     previous_adapters: tuple[Adapter, ...] = (),
+    recorded_evidence: Review | None = None,
 ) -> None:
     """Record the retained verdict using the authenticated reviewer connection."""
     _check_binding(batch, code)
@@ -320,6 +374,7 @@ def record_code_review(
         verify_revision(connection, "protected")
         check_access(readers, batch, previous=previous)
         _check_rules(readers.protected, code.adapter)
+        _check_recorded_evidence(readers.protected, batch, previous, recorded_evidence)
         if readers.protected.execute(
             "SELECT 1 FROM authority.verdict WHERE scope_id = %s AND subject = %s",
             (code.adapter.rules_scope, code.subject),
