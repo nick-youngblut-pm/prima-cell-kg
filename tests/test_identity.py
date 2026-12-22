@@ -38,8 +38,9 @@ def rejects(graph: Database, query: LiteralString, *args: object) -> None:
 
 def test_alias_history(graph: Database) -> None:
     graph.execute("""
-        INSERT INTO kg.identifier(namespace, accession, source_release, kind, taxon, obsolete)
-        VALUES ('alias','shared','r1','protein',1,true);
+        INSERT INTO kg.identifier(namespace, accession, source_release, kind, taxon)
+        VALUES ('alias','shared','r1','protein',1);
+        INSERT INTO kg.identifier_revision VALUES (1,1,true);
         INSERT INTO kg.entity_mapping VALUES
         (1,'protein',NULL,1,'v1','crosswalk','r1','ambiguous',2);
         INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id,candidate_taxon_key)
@@ -54,7 +55,7 @@ def test_alias_history(graph: Database) -> None:
     """).fetchall() == [("alpha",), ("gamma",)]
     rejects(graph, "UPDATE kg.entity SET stable_id='different' WHERE id = 1")
     graph.execute("SET CONSTRAINTS ALL IMMEDIATE")
-    rejects(graph, "UPDATE kg.identifier SET obsolete=false")
+    rejects(graph, "UPDATE kg.identifier_revision SET obsolete=false")
     rejects(
         graph, "UPDATE kg.entity_mapping SET entity_id=3 WHERE mapping_release='v2'"
     )
@@ -83,8 +84,11 @@ def test_local_unknowns(graph: Database) -> None:
                 """WITH i AS (
                    INSERT INTO kg.identifier(namespace,accession,source_release,kind)
                    VALUES ('local','item',%s,%s) RETURNING id,kind
+                ), status AS (
+                    INSERT INTO kg.identifier_revision SELECT id,1,false FROM i RETURNING identifier_id
                 ) INSERT INTO kg.entity_mapping
-                SELECT id,kind,NULL,0,'v1','lookup','source','unmapped' FROM i""",
+                SELECT id,kind,NULL,0,'v1','lookup','source','unmapped' FROM i
+                JOIN status ON status.identifier_id=i.id""",
                 (release, kind),
             )
     assert graph.execute(
@@ -260,6 +264,7 @@ def test_unresolved_event_participant(graph: Database) -> None:
     graph.execute("""
         INSERT INTO kg.identifier(namespace, accession, source_release, kind)
         VALUES ('local','compound','r1','small_molecule');
+        INSERT INTO kg.identifier_revision VALUES (1,1,false);
         INSERT INTO kg.entity_mapping VALUES
         (1,'small_molecule',NULL,0,'v1','lookup','r1','unmapped');
         INSERT INTO kg.entity(stable_id,kind,display_name) VALUES
@@ -268,7 +273,10 @@ def test_unresolved_event_participant(graph: Database) -> None:
         VALUES (5,'one','r1','event','conversion',false,1),
                (9,'two','r1','event','conversion',false,1);
     """)
-    for entity, kind, role in [(6, "gene", "input"), (8, "small_molecule", "catalyst")]:
+    for entity, kind, role in [
+        (6, "gene", "catalyst"),
+        (8, "small_molecule", "catalyst"),
+    ]:
         with pytest.raises(psycopg.errors.CheckViolation), graph.transaction():
             graph.execute(
                 "INSERT INTO kg.participant VALUES (5,%s,%s,%s,1,NULL,NULL)",
@@ -297,12 +305,11 @@ def test_unresolved_event_participant(graph: Database) -> None:
         VALUES (10,'one','r1','event','conversion',false,2,2);
         INSERT INTO kg.participant VALUES (10,8,'small_molecule','input',1,NULL,NULL,1,'v2','resolved'),
             (10,11,'family','catalyst',1,NULL,NULL,NULL,NULL,NULL);
-        INSERT INTO kg.identifier(namespace, accession, source_release, kind, obsolete,revision)
-        VALUES ('local','compound','r1','small_molecule',true,2);
+        INSERT INTO kg.identifier_revision VALUES (1,2,true);
         SET CONSTRAINTS ALL IMMEDIATE
     """)
     assert graph.execute(
-        "SELECT revision,obsolete FROM kg.identifier ORDER BY revision"
+        "SELECT revision,obsolete FROM kg.identifier_revision ORDER BY revision"
     ).fetchall() == [(1, False), (2, True)]
     assert graph.execute(
         "SELECT revision,participant_count FROM kg.reaction WHERE namespace='one' ORDER BY revision"
@@ -314,6 +321,7 @@ def test_incomplete_sets(graph: Database) -> None:
         graph.execute("""
             INSERT INTO kg.identifier(namespace,accession,source_release,kind,taxon)
             VALUES ('local','alias','r1','protein',1);
+            INSERT INTO kg.identifier_revision VALUES (1,1,false);
             INSERT INTO kg.entity_mapping VALUES
                 (1,'protein',NULL,1,'v1','lookup','r1','ambiguous',2);
             INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id,candidate_taxon_key)
@@ -366,6 +374,7 @@ def test_unknown_source_taxon(graph: Database) -> None:
         INSERT INTO kg.entity(stable_id,kind,taxon,display_name) VALUES ('other','protein',2,'shared');
         INSERT INTO kg.identifier(namespace,accession,source_release,kind)
         VALUES ('alias','shared','r1','protein');
+        INSERT INTO kg.identifier_revision VALUES (1,1,false);
         INSERT INTO kg.entity_mapping VALUES
         (1,'protein',NULL,0,'v1','crosswalk','r1','ambiguous',2);
         INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id,candidate_taxon_key)
@@ -412,7 +421,14 @@ def test_seeded_identity_upgrade(db: Database) -> None:
     ]
     assert assess_rights(db, ROOT, USE).allowed
     assert db.execute("SELECT stable_id FROM kg.entity").fetchall() == [("seed",)]
-    for index in ("assertion_reverse", "mapping_reverse", "candidate_reverse"):
+    assert db.execute("""SELECT indpred IS NULL FROM pg_index
+        WHERE indexrelid = 'kg.participant_event'::regclass""").fetchone() == (True,)
+    for index in (
+        "assertion_reverse",
+        "mapping_reverse",
+        "candidate_reverse",
+        "participant_reverse",
+    ):
         assert db.execute(
             "SELECT to_regclass(%s) IS NOT NULL", ("kg." + index,)
         ).fetchone() == (True,)
@@ -429,6 +445,7 @@ def test_crosswalk_correction_preserves_reaction_history(graph: Database) -> Non
         INSERT INTO kg.identifier(namespace,accession,source_release,kind,taxon) VALUES
             ('local','p','r1','protein',1), ('local','evt','r2','reaction',1),
             ('local','alias','r1','protein',1);
+        INSERT INTO kg.identifier_revision VALUES (1,1,false),(2,1,false),(3,1,false);
         INSERT INTO kg.entity_mapping VALUES
             (1,'protein',1,1,'v1','crosswalk','r1','resolved',0,1),
             (1,'protein',3,1,'v2','crosswalk','r2','resolved',0,1),
@@ -466,16 +483,25 @@ def test_same_unresolved_participant_across_releases(graph: Database) -> None:
     graph.execute("""
         INSERT INTO kg.identifier(namespace,accession,source_release,kind)
         VALUES ('local','unknown','r1','family');
+        INSERT INTO kg.identifier_revision VALUES (1,1,false),(1,2,true);
         INSERT INTO kg.entity_mapping VALUES
-            (1,'family',NULL,0,'v1','lookup','r1','unknown'),
-            (1,'family',NULL,0,'v2','lookup','r2','unmapped');
+            (1,'family',NULL,0,'v1','lookup','r1','unknown',0,NULL,1),
+            (1,'family',NULL,0,'v2','lookup','r2','unmapped',0,NULL,1),
+            (1,'family',NULL,0,'v3','lookup','r3','unmapped',0,NULL,2);
         INSERT INTO kg.reaction(entity_id,namespace,source_release,original_id,event_type,inferred,participant_count)
         VALUES (5,'local','r1','evt','conversion',false,1);
         INSERT INTO kg.participant VALUES (5,NULL,'family','input',1,NULL,NULL,1,'v1','unknown')
     """)
+    for mapping in ("v2", "v3"):
+        with pytest.raises(psycopg.errors.UniqueViolation), graph.transaction():
+            graph.execute(
+                """INSERT INTO kg.participant VALUES
+                (5,NULL,'family','input',1,NULL,NULL,1,%s,'unmapped')""",
+                (mapping,),
+            )
     with pytest.raises(psycopg.errors.UniqueViolation), graph.transaction():
-        graph.execute("""INSERT INTO kg.participant VALUES
-            (5,NULL,'family','input',1,NULL,NULL,1,'v2','unmapped')""")
+        graph.execute("""INSERT INTO kg.identifier(namespace,accession,source_release,kind)
+            VALUES ('local','unknown','r1','family')""")
     graph.execute("SET CONSTRAINTS ALL IMMEDIATE")
 
 
@@ -508,4 +534,43 @@ def test_context_association(graph: Database) -> None:
         False,
         "none",
         None,
+    )
+
+
+def test_family_complex_and_gene_roles(graph: Database) -> None:
+    graph.execute("""
+        INSERT INTO kg.entity(stable_id,kind,display_name) VALUES ('family','family','related');
+        INSERT INTO kg.reaction(entity_id,namespace,source_release,original_id,event_type,inferred,
+                                participant_count)
+        VALUES (5,'local','r1','expression','expression',false,1);
+        INSERT INTO kg.participant VALUES (5,6,'gene','input',1,NULL,NULL);
+        SET CONSTRAINTS ALL IMMEDIATE
+    """)
+    graph.execute(
+        EDGE,
+        (
+            "family-effect",
+            "regulates",
+            8,
+            "family",
+            4,
+            "complex",
+            False,
+            "required",
+            -1,
+        ),
+    )
+    graph.execute(
+        EDGE,
+        (
+            "complex-effect",
+            "inferred_to_regulate",
+            4,
+            "complex",
+            8,
+            "family",
+            False,
+            "optional",
+            None,
+        ),
     )

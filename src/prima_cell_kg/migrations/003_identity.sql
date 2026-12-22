@@ -30,10 +30,17 @@ CREATE TABLE kg.identifier (
     taxon integer CHECK (taxon > 0),
     taxon_key integer GENERATED ALWAYS AS (coalesce(taxon, 0)) STORED,
     UNIQUE (id, kind, taxon_key),
-    revision integer NOT NULL DEFAULT 1 CHECK (revision > 0),
-    obsolete boolean NOT NULL DEFAULT false,
-    UNIQUE NULLS NOT DISTINCT (namespace, accession, source_release, version, kind, taxon, revision),
+    UNIQUE NULLS NOT DISTINCT (namespace, accession, source_release, version, kind, taxon),
     UNIQUE (id, kind)
+);
+
+-- Corrections to the status of an accession never create a second
+-- participant identity. Each crosswalk pins an explicit status revision.
+CREATE TABLE kg.identifier_revision (
+    identifier_id bigint REFERENCES kg.identifier NOT NULL,
+    revision integer NOT NULL CHECK (revision > 0),
+    obsolete boolean NOT NULL,
+    PRIMARY KEY (identifier_id, revision)
 );
 
 CREATE TABLE kg.entity_mapping (
@@ -47,6 +54,9 @@ CREATE TABLE kg.entity_mapping (
     status text NOT NULL CHECK (status IN ('resolved','ambiguous','unmapped','unknown')),
     candidate_count integer NOT NULL DEFAULT 0,
     entity_taxon_key integer,
+    identifier_revision integer NOT NULL DEFAULT 1,
+    FOREIGN KEY (identifier_id, identifier_revision)
+        REFERENCES kg.identifier_revision (identifier_id, revision),
     CHECK ((entity_id IS NULL) = (entity_taxon_key IS NULL)),
     CHECK (taxon_key = 0 OR entity_taxon_key IS NULL OR taxon_key = entity_taxon_key),
     UNIQUE (identifier_id, mapping_release, entity_id),
@@ -137,6 +147,14 @@ INSERT INTO kg.endpoint_rule VALUES
     ('inferred_to_regulate','protein','gene'),
     ('inferred_to_regulate','small_molecule','protein'),
     ('inferred_to_regulate','protein','protein');
+-- Retain family and complex effects as such, without expanding membership.
+INSERT INTO kg.endpoint_rule
+SELECT p.name, s.kind::kg.kind, t.kind::kg.kind
+FROM kg.predicate p
+CROSS JOIN (VALUES ('complex'),('family'),('protein'),('small_molecule')) s(kind)
+CROSS JOIN (VALUES ('complex'),('family'),('protein'),('gene')) t(kind)
+WHERE p.name IN ('regulates','inferred_to_regulate')
+  AND (s.kind IN ('complex','family') OR t.kind IN ('complex','family'));
 
 -- Incomplete site records stay in source staging until exact qualifiers are available.
 CREATE TABLE kg.assertion (
@@ -211,7 +229,7 @@ CREATE TABLE kg.participant (
         REFERENCES kg.entity_mapping (identifier_id, mapping_release, kind, status),
     FOREIGN KEY (identifier_id, mapping_release, entity_id)
         REFERENCES kg.entity_mapping (identifier_id, mapping_release, entity_id),
-    CHECK (kind IN ('protein','complex','small_molecule','transcript','family')),
+    CHECK (kind IN ('protein','complex','small_molecule','transcript','family','gene')),
     CHECK (role <> 'catalyst' OR kind IN ('protein','complex','transcript','family'))
 );
 -- Crosswalk revisions and alias choice must never add participants.
@@ -221,6 +239,7 @@ CREATE UNIQUE INDEX participant_entity ON kg.participant
 CREATE UNIQUE INDEX participant_identifier ON kg.participant
     (reaction_id, identifier_id, role, molecular_state, compartment)
     NULLS NOT DISTINCT WHERE identifier_id IS NOT NULL;
+CREATE INDEX participant_event ON kg.participant (reaction_id);
 CREATE INDEX participant_source ON kg.participant (identifier_id, mapping_release, reaction_id)
     WHERE identifier_id IS NOT NULL;
 CREATE INDEX participant_reverse ON kg.participant (entity_id, reaction_id);
@@ -238,7 +257,7 @@ DECLARE
     relation text;
 BEGIN
     FOREACH relation IN ARRAY ARRAY[
-        'assertion', 'identifier', 'entity_mapping', 'mapping_candidate',
+        'assertion', 'identifier', 'identifier_revision', 'entity_mapping', 'mapping_candidate',
         'reaction', 'participant', 'predicate', 'predicate_label', 'endpoint_rule'
     ] LOOP
         EXECUTE format('CREATE TRIGGER immutable_identity BEFORE UPDATE OR DELETE OR TRUNCATE
