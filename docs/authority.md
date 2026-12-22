@@ -14,7 +14,9 @@ only synthetic records in a disposable PostgreSQL 16 cluster.
    from research projections. Never use trust authentication outside CI.
 2. As owner, call the installer below exactly once. It uses the packaged
    migration in a transaction. An existing schema is an error. Verify the
-   installed revision against the reviewed package before enrolling anyone.
+   owner-only `SELECT version, script_digest FROM authority.migration`
+   returns exactly one row with version 1 and the SHA-256 of the reviewed
+   SQL file bytes. Stop on any mismatch before enrolling anyone.
 
    ```python
    from prima_cell_kg.authority import install_authority
@@ -29,10 +31,14 @@ only synthetic records in a disposable PostgreSQL 16 cluster.
    them with `enabled = false` and revoke access when retired. Do not reuse
    names or update identity fields. Only enroll designated approvers,
    independent accountants and independent reviewers. Producers get no
-   privileges. Enrollment binds the authenticated login by name and role OID.
+   privileges. Retired producer identities remain available for attribution.
+   Enrollment binds the authenticated login by name and role OID.
 4. Repeat the role denials and accounting checks in
-   [the CI fixture](../tests/test_authority.py) with disposable records and
-   the target access controls. Verify independent metering, hard resource
+   [the CI fixture](../tests/test_authority.py) using disposable records and
+   the target access controls. Adapt the checks to the independent environment.
+   Never point the fixture itself at an administered database. It creates and
+   drops logins and a database in disposable CI only (`GITHUB_ACTIONS=true`).
+   Verify independent metering, hard resource
    limits, active accounting and reconciliation against the actual backend
    before any live submission, including a smoke test. Keep dispatch disabled
    until the owner approves a cap and the administrator verifies all gates.
@@ -63,14 +69,18 @@ Call `authority.reserve(scope_id, policy_version, attempt_uuid, route,
 request_digest, units, gpu_seconds)` in a short transaction. The digest
 pins the complete request including the bound inputs. Check the commit
 before dispatch. Only true means a new reservation. False means an exact
-replay, even after settlement. Reconcile ambiguous outcomes by attempt and
+replay in an active scope, even after settlement. An inactive scope raises
+an error even on replay. Check `authority.reservation` by attempt ID in
+that case. The error says nothing about whether a prior attempt committed.
+Reconcile ambiguous outcomes by attempt and
 backend ID before retrying. Use a fresh attempt for new work. Recheck
 authority, expiry, holds and the external writer lease at submission.
 On serialization failure or deadlock retry the whole transaction with
 the same identifiers. A scope row update serializes balance checks even
 under a fixed transaction snapshot.
 
-The accountant calls `authority.settle(attempt_uuid, source_id, receipt_id,
+In a READ COMMITTED transaction the accountant calls
+`authority.settle(attempt_uuid, source_id, receipt_id,
 observed_at, used_units, used_gpu_seconds, cancelled)` only with independent
 final evidence. Cancellation requires verified zero liability. Use the
 source observation time, never substitute ingestion time. A late observation
@@ -94,8 +104,9 @@ Kinds are `batch`, `individual` and `adjudication`. Decisions are `accept`,
 `reject` and `quarantine`. The immutable external record must pin the evidence,
 sampling details, exceptions, prompt, reasons and retry history. The ledger
 records one decision per scope, subject, kind and reviewer and checks distinct
-enrolled models. Admission must independently match the producer and subject
-to the artifact and validate the full record, coverage and disagreements.
+enrolled models. An adjudicator must use a separate model from earlier
+reviewers of the same subject. Admission must independently match the
+producer and subject to the artifact and validate the full record, coverage and disagreements.
 
 Only the scope approver can record manual approval via
 `authority.approve_candidate(scope_id, candidate_digest)`. It inherits the

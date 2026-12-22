@@ -31,6 +31,11 @@ $$;
 CREATE DOMAIN authority.digest AS text
     CHECK (VALUE COLLATE "C" ~ '^[0-9a-f]{64}$');
 
+CREATE TABLE authority.migration (
+    version integer PRIMARY KEY CHECK (version = 1),
+    script_digest authority.digest NOT NULL
+);
+
 CREATE TABLE authority.scope (
     scope_id text PRIMARY KEY CHECK (btrim(scope_id) <> ''),
     policy_version text NOT NULL CHECK (btrim(policy_version) <> ''),
@@ -94,10 +99,11 @@ $$;
 CREATE FUNCTION authority.check_scope(budget authority.scope) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog, authority, pg_temp AS $$
 BEGIN
-    IF budget.held OR budget.expires_at <= clock_timestamp() OR NOT EXISTS (
-        SELECT FROM principal p JOIN pg_roles r ON r.oid = p.role_id AND r.rolname = p.login
-        WHERE p.login = budget.approver AND p.duty = 'approver' AND p.enabled
-    ) THEN
+    -- Serialize concurrent revocation even under a fixed snapshot.
+    PERFORM 1 FROM principal p JOIN pg_roles r ON r.oid = p.role_id AND r.rolname = p.login
+    WHERE p.login = budget.approver AND p.duty = 'approver' AND p.enabled
+    FOR SHARE OF p;
+    IF NOT FOUND OR budget.held OR budget.expires_at <= clock_timestamp() THEN
         RAISE EXCEPTION 'inactive scope';
     END IF;
 END
@@ -217,6 +223,15 @@ BEGIN
 END
 $$;
 
+CREATE FUNCTION authority.hold_conflict(scope_key text, source_key text, receipt_key text)
+RETURNS void LANGUAGE sql SET search_path = pg_catalog, authority, pg_temp AS $$
+    UPDATE authority.scope SET held = true
+    WHERE scope_id = scope_key OR scope_id IN (
+        SELECT r.scope_id FROM authority.reservation r JOIN authority.receipt c USING (attempt_id)
+        WHERE c.source_id = source_key AND c.receipt_id = receipt_key
+    );
+$$;
+
 CREATE FUNCTION authority.settle(
     attempt uuid, source_key text, receipt_key text, observed timestamptz,
     units bigint, gpu_seconds bigint, cancellation boolean
@@ -229,6 +244,10 @@ DECLARE
     seen timestamptz;
 BEGIN
     PERFORM actor('accountant');
+    -- Conflict handling must see other scopes' recently committed receipts.
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'settlement requires read committed';
+    END IF;
     SELECT * INTO STRICT pending FROM reservation WHERE attempt_id = attempt;
     PERFORM lock_scope(pending.scope_id);
     SELECT * INTO prior FROM receipt WHERE attempt_id = attempt;
@@ -236,7 +255,7 @@ BEGIN
         IF (prior.source_id, prior.receipt_id, prior.observed_at, prior.used_units,
             prior.used_gpu_seconds, prior.cancelled)
            IS DISTINCT FROM (source_key, receipt_key, observed, units, gpu_seconds, cancellation) THEN
-            UPDATE scope SET held = true WHERE scope_id = pending.scope_id;
+            PERFORM hold_conflict(pending.scope_id, source_key, receipt_key);
             RETURN 'conflict';
         END IF;
         RETURN 'replay';
@@ -255,11 +274,7 @@ BEGIN
             cancellation, session_user, seen)
     ON CONFLICT (source_id, receipt_id) DO NOTHING;
     IF NOT FOUND THEN
-        UPDATE scope SET held = true
-        WHERE scope_id = pending.scope_id OR scope_id IN (
-            SELECT r.scope_id FROM reservation r JOIN receipt c USING (attempt_id)
-            WHERE c.source_id = source_key AND c.receipt_id = receipt_key
-        );
+        PERFORM hold_conflict(pending.scope_id, source_key, receipt_key);
         RETURN 'conflict';
     END IF;
     -- Preserve real charges even on a broken external bound and stop new work.
@@ -298,15 +313,25 @@ SET search_path = pg_catalog, authority, pg_temp AS $$
 DECLARE
     author principal;
     verifier principal;
+    budget scope;
 BEGIN
     verifier := actor('reviewer');
-    PERFORM check_scope(lock_scope(scope_key));
+    budget := lock_scope(scope_key);
+    PERFORM check_scope(budget);
     SELECT * INTO STRICT author FROM principal
-    WHERE login::text = produced_by AND duty = 'producer' AND enabled FOR SHARE;
+    WHERE login::text = produced_by AND duty = 'producer' FOR SHARE;
+    IF EXISTS (
+        SELECT FROM verdict v WHERE v.scope_id = scope_key AND v.subject = subject_hash
+          AND v.reviewer_model = verifier.model
+          AND (v.kind = 'adjudication') <> (review_kind = 'adjudication')
+    ) THEN
+        RAISE EXCEPTION 'adjudication requires a separate reviewer model';
+    END IF;
     INSERT INTO verdict (scope_id, subject, kind, producer, producer_model, producer_version,
                          reviewer, reviewer_model, reviewer_version, decision, record_digest)
     VALUES (scope_key, subject_hash, review_kind, author.login, author.model, author.model_version,
             verifier.login, verifier.model, verifier.model_version, decision, record_hash);
+    PERFORM check_scope(budget);
 END
 $$;
 

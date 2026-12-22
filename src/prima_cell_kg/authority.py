@@ -1,5 +1,6 @@
 """Install the protected accounting schema on a fresh database."""
 
+from hashlib import sha256
 from importlib.resources import files
 
 import psycopg
@@ -8,8 +9,13 @@ import psycopg
 def install_authority(connection: psycopg.Connection[tuple[object, ...]]) -> None:
     """Apply once as an independent owner. Never commit a caller's transaction."""
     script = files("prima_cell_kg").joinpath("migrations", "001_authority.sql")
+    content = script.read_bytes()
     with connection.transaction():
-        connection.execute(script.read_text(encoding="utf-8"))
+        connection.execute(content.decode("utf-8"))
+        connection.execute(
+            "INSERT INTO authority.migration VALUES (1, %s)",
+            (sha256(content).hexdigest(),),
+        )
 
 
 def _positive(*values: int) -> None:

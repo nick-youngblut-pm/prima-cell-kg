@@ -4,6 +4,8 @@ import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from hashlib import sha256
+from importlib.resources import files
 from threading import Barrier
 from uuid import UUID, uuid4
 
@@ -103,6 +105,10 @@ def test_access(logins: dict[str, Connection], scope: str) -> None:
     reviewer = logins["reviewer"]
     owner = logins["owner"]
     args = (scope, HASH, producer.info.user, "b" * 64)
+    script = files("prima_cell_kg").joinpath("migrations", "001_authority.sql")
+    assert owner.execute("SELECT * FROM authority.migration").fetchall() == [
+        (1, sha256(script.read_bytes()).hexdigest())
+    ]
     with pytest.raises(errors.DuplicateSchema):
         install_authority(owner)
     for duty in ("owner", "reviewer", "accountant", "approver"):
@@ -202,6 +208,8 @@ def test_expiry_and_late_receipt(logins: dict[str, Connection], scope: str) -> N
     )
     with pytest.raises(errors.RaiseException, match="inactive"):
         accountant.execute(RESERVE, (scope, "v1", uuid4(), "slurm", HASH, 1, 0))
+    with pytest.raises(errors.RaiseException, match="inactive"):
+        accountant.execute(RESERVE, args)
     now, stale, future = owner.execute(
         "SELECT clock_timestamp(), clock_timestamp() - interval '2 minutes', clock_timestamp() + interval '1 day'"
     ).fetchall()[0]
@@ -267,3 +275,128 @@ def test_racing_reservations(
     assert logins["accountant"].execute(BALANCE, (scope, "slurm")).fetchall() == [
         (6, 2, 1)
     ]
+
+
+def test_cross_scope_conflict(logins: dict[str, Connection], scope: str) -> None:
+    accountant, approver = logins["accountant"], logins["approver"]
+    other = uuid4().hex
+    approver.execute(APPROVE, (other,))
+    approver.execute(ALLOW, (other, "slurm", 10, 4))
+    a, b = uuid4(), uuid4()
+    for key, attempt in ((scope, a), (other, b)):
+        accountant.execute(RESERVE, (key, "v1", attempt, "slurm", HASH, 1, 0))
+        now = accountant.execute("SELECT clock_timestamp()").fetchall()[0][0]
+        accountant.execute(SETTLE, (attempt, "meter", key, now, 1, 0, False))
+    assert accountant.execute(
+        SETTLE, (a, "meter", other, now, 1, 0, False)
+    ).fetchall() == [("conflict",)]
+    for key in (scope, other):
+        with pytest.raises(errors.RaiseException, match="inactive"):
+            accountant.execute(RESERVE, (key, "v1", uuid4(), "slurm", HASH, 1, 0))
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+def test_stale_snapshot(
+    logins: dict[str, Connection], scope: str, revoke: bool
+) -> None:
+    owner, accountant = logins["owner"], logins["accountant"]
+    info = accountant.info
+    try:
+        with (
+            connect(info.dbname, info.user) as stale,
+            pytest.raises(errors.SerializationFailure),
+            stale.transaction(),
+        ):
+            stale.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            stale.execute(BALANCE, (scope, "slurm"))
+            if revoke:
+                owner.execute(
+                    "UPDATE authority.principal SET enabled = false WHERE duty = 'approver'"
+                )
+            else:
+                accountant.execute(RESERVE, (scope, "v1", uuid4(), "slurm", HASH, 6, 0))
+            stale.execute(RESERVE, (scope, "v1", uuid4(), "slurm", HASH, 6, 0))
+        if revoke:
+            with pytest.raises(errors.RaiseException, match="inactive"):
+                accountant.execute(RESERVE, (scope, "v1", uuid4(), "slurm", HASH, 1, 0))
+    finally:
+        if revoke:
+            owner.execute(
+                "UPDATE authority.principal SET enabled = true WHERE duty = 'approver'"
+            )
+
+
+def test_overlapping_settlements(logins: dict[str, Connection], scope: str) -> None:
+    accountant = logins["accountant"]
+    attempt = uuid4()
+    args = (scope, "v1", attempt, "slurm", HASH, 7, 3)
+    accountant.execute(RESERVE, args)
+    accountant.execute(RESERVE, (scope, "v1", uuid4(), "slurm", HASH, 3, 1))
+    now = accountant.execute("SELECT clock_timestamp()").fetchall()[0][0]
+    receipt = (attempt, "meter", scope, now, 4, 1, False)
+    with connect(accountant.info.dbname, accountant.info.user) as second:
+        with accountant.transaction():
+            assert accountant.execute(SETTLE, receipt).fetchall() == [("settled",)]
+            second.execute("SET lock_timeout = '100ms'")
+            with pytest.raises(errors.LockNotAvailable):
+                second.execute(SETTLE, receipt)
+        assert second.execute(SETTLE, receipt).fetchall() == [("replay",)]
+    assert accountant.execute(RESERVE, args).fetchall() == [(False,)]
+    assert accountant.execute(BALANCE, (scope, "slurm")).fetchall() == [(7, 2, 1)]
+    for units, gpu in ((4, 0), (1, 3)):
+        with pytest.raises(errors.RaiseException, match="ceiling"):
+            accountant.execute(
+                RESERVE, (scope, "v1", uuid4(), "slurm", HASH, units, gpu)
+            )
+    accountant.execute(RESERVE, (scope, "v1", uuid4(), "slurm", HASH, 3, 2))
+    assert accountant.execute(BALANCE, (scope, "slurm")).fetchall() == [(10, 4, 2)]
+
+
+def test_historical_attribution_and_adjudication(
+    logins: dict[str, Connection], scope: str
+) -> None:
+    owner = logins["owner"]
+    reviewer = logins["reviewer"]
+    producer = logins["producer"].info.user
+    decide = "SELECT authority.record_verdict(%s, %s, %s, %s, 'reject', %s)"
+    try:
+        owner.execute(
+            "UPDATE authority.principal SET enabled = false WHERE duty = 'producer'"
+        )
+        for subject, first, second in (
+            (HASH, "individual", "adjudication"),
+            ("b" * 64, "adjudication", "individual"),
+        ):
+            reviewer.execute(decide, (scope, subject, first, producer, HASH))
+            with pytest.raises(errors.RaiseException, match="separate reviewer"):
+                reviewer.execute(decide, (scope, subject, second, producer, HASH))
+    finally:
+        owner.execute(
+            "UPDATE authority.principal SET enabled = true WHERE duty = 'producer'"
+        )
+
+
+def test_expiry_during_verdict(logins: dict[str, Connection], scope: str) -> None:
+    owner = logins["owner"]
+    reviewer = logins["reviewer"]
+    args = (scope, HASH, logins["producer"].info.user, HASH)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with owner.transaction():
+            owner.execute(
+                "SELECT * FROM authority.principal WHERE duty = 'producer' FOR UPDATE"
+            )
+            with connect(owner.info.dbname, owner.info.user) as clock:
+                clock.execute(
+                    "UPDATE authority.scope SET expires_at = clock_timestamp() + interval '300 milliseconds' WHERE scope_id = %s",
+                    (scope,),
+                )
+            future = pool.submit(reviewer.execute, VERDICT, args)
+            owner.execute("SELECT pg_sleep(0.35)")
+        with pytest.raises(errors.RaiseException, match="inactive"):
+            future.result()
+    assert (
+        owner.execute(
+            "SELECT * FROM authority.verdict WHERE scope_id = %s", (scope,)
+        ).fetchall()
+        == []
+    )
