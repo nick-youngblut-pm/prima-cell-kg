@@ -19,6 +19,11 @@ def plan_digest(plan: dict[str, Any]) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def _require_idle(db: psycopg.Connection[tuple[object, ...]]) -> None:
+    if db.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+        raise ValueError("Idle session required")
+
+
 @dataclass(frozen=True)
 class Target:
     """Construct in a trusted launcher for each step, using fresh owner metadata."""
@@ -55,19 +60,28 @@ class Target:
         duty = "provisioner" if provisioner else HISTORIES[self.tier]
         login = config["administrators"][duty]
         row = db.execute(
-            "SELECT current_database(), session_user, current_user, rolcreatedb, "
-            "rolsuper, rolcreaterole FROM pg_catalog.pg_roles WHERE rolname = current_user"
+            """
+            SELECT current_database(), session_user, current_user, me.rolcreatedb
+            FROM pg_catalog.pg_roles me
+            WHERE me.rolname = current_user
+              AND NOT (me.rolsuper OR me.rolcreaterole OR me.rolreplication OR me.rolbypassrls)
+              AND NOT EXISTS (
+                  SELECT FROM pg_catalog.pg_roles other
+                  WHERE other.oid <> me.oid
+                    AND (other.rolsuper OR other.rolcreaterole OR other.rolcreatedb
+                         OR other.rolreplication OR other.rolbypassrls)
+                    AND pg_catalog.pg_has_role(me.oid, other.oid, 'MEMBER')
+              )
+            """
         ).fetchone()
-        if row != (database, login, login, provisioner, False, False):
+        if row != (database, login, login, provisioner):
             raise PermissionError("Unexpected database or administrator")
         return config
 
     def create_empty(self, admin: psycopg.Connection[tuple[object, ...]]) -> None:
         """Provisioner only. A failed initialization leaves connections disabled."""
-        if (
-            not admin.autocommit
-            or admin.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
-        ):
+        _require_idle(admin)
+        if not admin.autocommit:
             raise ValueError("Idle autocommit session required")
         config = self._checked(admin, provisioner=True, maintenance=True)
         database = sql.Identifier(config["databases"][self.tier])
@@ -95,6 +109,7 @@ class Target:
 
     def prepare(self, db: psycopg.Connection[tuple[object, ...]]) -> None:
         """Provisioner only, on the newly created target."""
+        _require_idle(db)
         with db.transaction():
             config = self._checked(db, provisioner=True)
             owner = sql.Identifier(config["administrators"][HISTORIES[self.tier]])
@@ -109,6 +124,7 @@ class Target:
     def migrate(self, db: psycopg.Connection[tuple[object, ...]]) -> str:
         """Run only as the independently pinned migration login for this history."""
         history = HISTORIES[self.tier]
+        _require_idle(db)
         with db.transaction():
             config = self._checked(db)
             revision = config["revisions"][history]
@@ -128,6 +144,7 @@ class Target:
 
     def grant(self, db: psycopg.Connection[tuple[object, ...]]) -> str:
         """After independent load verification, recheck revision before initial grants."""
+        _require_idle(db)
         with db.transaction():
             config = self._checked(db)
             history = HISTORIES[self.tier]

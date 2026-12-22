@@ -67,8 +67,8 @@ for all other identities. Never put credential
 contents, service keys or static database passwords in configuration or logs.
 
 - Use a private network with no public SQL endpoint. Require encrypted
-  transport, Cloud SQL PostgreSQL 16 IAM authentication and the Python
-  Connector with private IP and automatic IAM authentication. Bind only
+  transport and Cloud SQL PostgreSQL 16 IAM authentication. Use the Python
+  Connector with private IP and automatic IAM authentication for the SDK. Bind only
   necessary instance connection and login permissions. Confirm the
   [IAM login name](https://docs.cloud.google.com/sql/docs/postgres/iam-logins)
   for each account by removing the final `.gserviceaccount.com`.
@@ -83,6 +83,8 @@ contents, service keys or static database passwords in configuration or logs.
   Inspect existing grants, inherited membership, role assumption, ownership,
   privileged attributes and default grants for **every** creator. Stop on
   any unexpected access, including via IAM groups or impersonation.
+  Grant the provisioner explicit CONNECT on `postgres` only for the approved
+  creation window and revoke it immediately afterward.
 - Install reviewed object definitions while closed. The bootstrap SQL
   assumes a staging table, a guarded publication function and vetted SDK
   views with the names below. These are integration contracts. The test
@@ -107,6 +109,17 @@ Use owner-approved GCP infrastructure tooling for the Cloud SQL instance.
 sessions only. It has no client factory or credential provider. Keep it
 behind an independent administrator launcher with workload access denied.
 Never expose these operations to the SDK, main agent or a job manifest.
+
+For administrators, approve and verify a dedicated
+[Cloud SQL Auth Proxy v2](https://docs.cloud.google.com/sql/docs/postgres/connect-auth-proxy)
+per login with `--private-ip` and
+[automatic IAM](https://docs.cloud.google.com/sql/docs/postgres/iam-logins)
+(`--auto-iam-authn`). Bind the exact approved instance connection name and
+use a local Unix socket directory accessible only to that administrator.
+Connect psycopg through that socket with the pinned database and login.
+Check the proxy identity, instance, encrypted upstream path, renewal and
+local access denials. Stop if instance or session binding cannot be proven.
+All transport setup and verification remain pending.
 
 The owner pins distinct provisioner and migration account IDs and approved
 Alembic revision IDs in the independent pin. Select the working history for
@@ -172,7 +185,7 @@ on revision metadata.
 | Publisher | Read approved staging objects, create release objects and invoke working `publication.promote(text)` after checks. |
 | Builder | Read authorized frozen objects. Load only a closed generation via separately approved temporary access, then revoke. |
 | Reader and sibling reader | Each connects only to its own database and selects its `sdk.projection`. |
-| Provisioner | Approved infrastructure changes only. No standing application data access. |
+| Provisioner | Approved creation, temporary maintenance CONNECT and initial database setup. No standing application data access. |
 
 Batch limits are proposals only. The recovery workload needs a separately
 approved submitter, runtime identity, job and account-use grants, logging,

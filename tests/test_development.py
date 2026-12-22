@@ -208,6 +208,7 @@ def test_invalid_config(settings: Path, pin: Path, old: str, new: str) -> None:
         ("test-working", "test-protected"),
         ("p000_base", "s000_base"),
         ("w001_base", "head"),
+        ("w001_base", "w999_missing"),
         ("s000_base", ""),
     ],
 )
@@ -278,6 +279,19 @@ def test_database_grants(
                 root.execute, sql.SQL("DROP ROLE {}").format(sql.Identifier(login))
             )
 
+        # Check the maintenance ACL without persisting server-wide changes.
+        with root.transaction(force_rollback=True):
+            root.execute("REVOKE CONNECT ON DATABASE postgres FROM PUBLIC")
+            root.execute(
+                sql.SQL("GRANT CONNECT ON DATABASE postgres TO {}").format(
+                    sql.Identifier(creator)
+                )
+            )
+            for login in [*logins.values(), creator, owner]:
+                assert root.execute(
+                    "SELECT has_database_privilege(%s::name, 'postgres', 'CONNECT')",
+                    (login,),
+                ).fetchone() == (login == creator,)
         with pytest.raises(PermissionError):
             target.create_empty(root)
         with psycopg.connect(
@@ -291,15 +305,38 @@ def test_database_grants(
             ):
                 with pytest.raises(ValueError):
                     bad.create_empty(admin)
+            original = pin.read_text()
+            pin.write_text(original.replace("w001_base", "w999_missing"))
+            with pytest.raises(ValueError, match="packaged history"):
+                target.create_empty(admin)
+            pin.write_text(original)
             target.create_empty(admin)
             cleanup.callback(
                 root.execute, sql.SQL("DROP DATABASE {}").format(sql.Identifier(name))
             )
         with psycopg.connect(dsn, dbname=name, user=creator) as db:
+            with db.transaction(), pytest.raises(ValueError, match="Idle"):
+                target.prepare(db)
             target.prepare(db)
             with pytest.raises(PermissionError):
                 target.migrate(db)
         with psycopg.connect(dsn, dbname=name, user=owner) as db:
+            for step in (target.migrate, target.grant):
+                with db.transaction(), pytest.raises(ValueError, match="Idle"):
+                    step(db)
+            root.execute(
+                sql.SQL("GRANT {} TO {}").format(
+                    sql.Identifier(creator), sql.Identifier(owner)
+                )
+            )
+            for step in (target.migrate, target.grant):
+                with pytest.raises(PermissionError):
+                    step(db)
+            root.execute(
+                sql.SQL("REVOKE {} FROM {}").format(
+                    sql.Identifier(creator), sql.Identifier(owner)
+                )
+            )
             with pytest.raises(RuntimeError):
                 target.grant(db)
             assert target.migrate(db) == revision
@@ -320,6 +357,7 @@ def test_database_grants(
                     "SELECT has_database_privilege(%s::name, current_database(), 'CONNECT')",
                     (login,),
                 ).fetchone() == (False,)
+            db.commit()
             assert target.grant(db) == revision
         with psycopg.connect(dsn, dbname=name) as db:
             check_access(db, tier, logins, allowed)

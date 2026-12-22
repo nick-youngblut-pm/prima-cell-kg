@@ -55,7 +55,8 @@ value in history.
 
 ## PostgreSQL schema revisions
 
-Provision an empty database and its roles separately. The migration API
+[Plan development access and provision an empty database](development/README.md)
+separately from schema migration. Live use remains on hold. The migration API
 requires a psycopg connection at `READ COMMITTED` isolation. It runs packaged, forward-only
 Alembic revisions using SQLAlchemy 2.x and the PostgreSQL dialect. It
 generates SQL from the current revision to the requested revision, then

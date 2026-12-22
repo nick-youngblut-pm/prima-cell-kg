@@ -8,6 +8,7 @@ from typing import Any
 from psycopg import sql
 
 from prima_cell_kg.schema import Target as History
+from prima_cell_kg.schema import _history
 
 # Application access after bootstrapping empty databases. The independent
 # authority owner grants narrower entry points through the protected migration.
@@ -192,8 +193,9 @@ def development_plan(
     if set(accounts.values()) & set(admins.values()):
         raise ValueError("Administrator cannot be a workload")
     revisions = _fields(pin["revisions"], histories)
-    for history, revision in revisions.items():
-        _name(revision, history[0] + r"[0-9]{3}_[a-z][a-z0-9_]{0,26}")
+    for history in set(HISTORIES.values()):
+        if revisions[history] not in _history(history):
+            raise ValueError("Revision not in packaged history")
     accounts.update(admins)
     logins = {duty: f"{account}@{project}.iam" for duty, account in accounts.items()}
     if any(len(login) > 63 for login in logins.values()):
