@@ -212,7 +212,8 @@ class Schedule:
                 and self.container.matches_target(
                     self.controls.target.project, self.controls.target.region
                 )
-                and self.container.reference.startswith(f"{self.controls.registry}/"),
+                and self.container.reference.rsplit("/", 1)[0]
+                == self.controls.registry,
                 "invalid image target",
             )
         names = {t.grant.work.name for t in self.tasks}

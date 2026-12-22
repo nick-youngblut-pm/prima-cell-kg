@@ -142,7 +142,6 @@ def test_lost_ack_and_delayed_billing() -> None:
         {"development": development() | {"environment": "production"}},
         {"development": development() | {"region": ""}},
         {"development": development() | {"network": "other-network"}},
-        {"development": development() | {"registry": "other-registry"}},
         {"worker": WORKER.replace("worker", "reader")},
         {"worker": WORKER.replace(PROJECT, "other-project")},
         {"approved_reference": JOB.image.replace(OCI, SQUASHFS)},
@@ -305,6 +304,18 @@ def test_failed_job_still_costs_money(recorded: Recorded) -> None:
             receipt=FINAL,
             slurm=replace(SLURM, job_id="124"),
         )
+
+
+@pytest.mark.parametrize(
+    "registry",
+    [
+        f"{REGION}-docker.pkg.dev/other-project/test-registry",
+        f"other-region-docker.pkg.dev/{PROJECT}/test-registry",
+    ],
+)
+def test_registry_must_match_project_and_region(registry: str) -> None:
+    with pytest.raises(ValueError, match="development target mismatch"):
+        plan(development=development() | {"registry": registry})
 
 
 def test_valid_conversion_in_another_repository_is_rejected() -> None:

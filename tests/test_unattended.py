@@ -123,6 +123,13 @@ def test_unbounded_work(example: tuple[Schedule, Probe]) -> None:
                 schedule.controls, registry=schedule.controls.registry + "-other"
             ),
         )
+    with pytest.raises(Hold, match="image target"):
+        replace(
+            schedule,
+            controls=replace(
+                schedule.controls, registry=schedule.controls.registry.rsplit("/", 1)[0]
+            ),
+        )
     with pytest.raises(Hold, match="delegate"):
         replace(schedule, delegate_caps=())
     with pytest.raises(ValueError):
