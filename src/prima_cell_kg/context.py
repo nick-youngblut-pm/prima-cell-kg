@@ -14,7 +14,15 @@ type Missing = Literal["unknown", "unreported", "inapplicable", "withheld"]
 
 def install_context(connection: Database) -> None:
     """Upgrade the working schema to context support before loading assertions."""
-    upgrade(connection, "working", "w004_context")
+    with connection.transaction():
+        try:
+            revision = verify_ledger(connection)
+        except RuntimeError:
+            # Empty and baseline databases have no verified ledger yet.
+            # upgrade independently rejects unknown or hidden histories.
+            revision = None
+        if revision is None or revision in {"w002_rights", "w003_identity"}:
+            upgrade(connection, "working", "w004_context")
 
 
 @dataclass(frozen=True)
@@ -65,6 +73,12 @@ def store_context(
     if terms.keys() & missing.keys():
         raise ValueError("a dimension cannot be both reported and missing")
     with connection.transaction():
+        # Share the migration lock until this transaction finishes writing.
+        if connection.execute("SHOW transaction_isolation").fetchone() != (
+            "read committed",
+        ):
+            raise RuntimeError("Context writes require READ COMMITTED")
+        connection.execute("SELECT pg_catalog.pg_advisory_xact_lock_shared(735856, 1)")
         if verify_ledger(connection) in {"w002_rights", "w003_identity"}:
             raise RuntimeError("Unsupported context revision")
         try:

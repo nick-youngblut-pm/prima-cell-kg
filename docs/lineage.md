@@ -13,27 +13,42 @@ Use an existing PostgreSQL database and the working migration role.
 `w005_lineage` and verifies that revision. It follows `w004_context` and
 uses the [rights ledger](rights.md) in `public`. Restore a previous database
 if you need to revert. The migration has no destructive downgrade.
+Context installation on an already upgraded working database preserves its
+revision. Use `READ COMMITTED` for context writes. They share the migration
+lock through the end of the transaction.
 
 1. Supply namespaced study and sample accessions and publication identifiers.
-   For each experiment, declare the number of samples and publications.
-   Insert both link sets in the same transaction. Use `unpublished` or
-   `unknown` when no paper is linked. A publication may describe several
-   experiments and an experiment may appear in several publications.
+   Seal the sample set by declaring its size and inserting all sample links
+   in the same transaction as the experiment. Record `unpublished` or
+   `unknown` as the initial status before linking papers. Append publication
+   links as they become known. A publication may describe several experiments
+   and an experiment may appear in several publications.
+   `kg.experiment_publication_status` reports `linked` once a link exists.
 2. Pin each original and result in `source_release`, including all direct
-   inputs exactly once. Insert parents first in both the ledger and the
-   graph. Use the ledger artifact ID as `kg.artifact.stable_id`. Each
+   inputs exactly once. Set `lineage_complete` to true only after verifying
+   the complete list. Stage unresolved manifests separately. Ledger rows
+   are immutable and the graph rejects incomplete ones. Insert parents
+   first in both the ledger and the graph. Use the ledger artifact ID as
+   `kg.artifact.stable_id`. Each
    primary artifact references a dataset version and declares its experiment
    count. Insert those `kg.artifact_experiment` links in the same transaction.
    Keep the dataset manifest digest separate from each file digest.
+   For an original reference file, set `origin_kind` to `reference` and
+   the experiment count to zero. A reference supplies no observation.
 3. For each output, record an analysis run with the workflow run ID, method
    version, code revision, configuration and container digests and applicable
    seed. Outputs from the same workflow can share a workflow run ID. Set
-   `run_id` on the artifact and declare zero direct experiments. PostgreSQL
+   `origin_kind` to `derived` and `run_id` to that analysis run. Declare zero
+   direct experiments. PostgreSQL
    derives its edges from the immutable ledger. Each parent must have a
    smaller local ID than its child. This invariant also holds during concurrent
    inserts. Preserve this order on restore.
-4. Link a report locator to its assertion and artifact in
-   `kg.assertion_artifact`. A proposition by itself carries no evidence.
+4. In `kg.assertion_artifact`, pair the report locator with `reporting_id`,
+   the exact ledger release containing the report. Link the assertion to
+   the origin or result through `artifact_id`. Assess rights separately
+   for the reporting release and the traced artifact. A proposition by
+   itself carries no evidence. A link to a reference alone supplies no
+   experimental support.
    Keep unresolved inputs in staging. Check deferred constraints before
    accepting the batch and recheck current rights before use.
 
@@ -43,8 +58,11 @@ Set a statement timeout on the connection. Call
 `trace_artifacts(connection, "mixed")` to return the exact version and SHA-256
 of every input and the output itself. Shared ancestors occur once. Pass
 `descendants=True` to follow dependencies from an excluded input to every
-affected result. Unknown inputs, filtered visibility or an oversized
-closure fail the query. Treat any error as a hold.
+affected result. Both directions default to a maximum of 1,000 artifacts
+including the seed. Unknown inputs, filtered visibility or an oversized
+closure fail the query. Treat any error as a hold. For a widely reused
+input, trusted auditors may retry with a larger `descendant_limit` within
+the approved resources and query timeout. Upstream rights limits still apply.
 
 Record exclusions in `kg.artifact_exclusion` against the policy digest.
 Recompute the affected closure for each candidate. For a corrected or

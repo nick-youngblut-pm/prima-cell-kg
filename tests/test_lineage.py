@@ -2,6 +2,7 @@
 
 import os
 import tomllib
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -12,23 +13,25 @@ import psycopg
 import pytest
 from psycopg import sql
 
-from prima_cell_kg.context import store_context
+from prima_cell_kg.context import install_context, store_context
 from prima_cell_kg.lineage import install_lineage, trace_artifacts
 from prima_cell_kg.rights import Artifact, Operation, Use, assess_rights
-from prima_cell_kg.schema import Database, upgrade, verify_revision
+from prima_cell_kg.schema import Database, upgrade, verify_ledger, verify_revision
 
 pytestmark = pytest.mark.postgres
 DATA = tomllib.loads((Path(__file__).parent / "fixtures/evidence.toml").read_text())
 
 
-def release(db: Database, name: str, *parents: str, complete: bool = True) -> None:
+def release(
+    db: Database, name: str, *parents: str, complete: bool = True, version: str = "v1"
+) -> None:
     db.execute(
         """INSERT INTO source_release
            (artifact_id, resource, release_version, file_sha256, file_url,
             file_retrieved_at, partition_name, upstream_ids, lineage_complete)
-           VALUES (%s, %s, 'v1', repeat('a',64), 'https://example.org/file',
+           VALUES (%s, %s, %s, repeat('a',64), 'https://example.org/file',
                    now(), 'public', %s, %s)""",
-        (name, name, list(parents), complete),
+        (name, name, version, list(parents), complete),
     )
 
 
@@ -41,8 +44,8 @@ def derived(db: Database, name: str) -> None:
         (name,),
     )
     db.execute(
-        """INSERT INTO kg.artifact(stable_id, run_id, experiment_count)
-           SELECT stable_id, id, 0 FROM kg.analysis_run WHERE stable_id = %s""",
+        """INSERT INTO kg.artifact(stable_id, run_id, experiment_count, origin_kind)
+           SELECT stable_id, id, 0, 'derived' FROM kg.analysis_run WHERE stable_id = %s""",
         (name,),
     )
 
@@ -54,6 +57,8 @@ def graph(db: Database) -> Database:
 
 def populate(db: Database) -> Database:
     install_lineage(db)
+    for name, row in DATA["sources"].items():
+        release(db, name, version=row["release"])
     for name, row in DATA["experiments"].items():
         release(db, name)
         db.execute(
@@ -73,9 +78,9 @@ def populate(db: Database) -> Database:
         )
         db.execute(
             """INSERT INTO kg.experiment
-               (stable_id,study_id,assay,sample_count,publication_count,publication_status)
-               SELECT %s,id,%s,1,%s,'linked' FROM kg.study WHERE stable_id = %s""",
-            (name, DATA["predicate"]["assay"], 2 if name == "b" else 1, row["study"]),
+               (stable_id,study_id,assay,sample_count)
+               SELECT %s,id,%s,1 FROM kg.study WHERE stable_id = %s""",
+            (name, DATA["predicate"]["assay"], row["study"]),
         )
         db.execute(
             """INSERT INTO kg.experiment_sample
@@ -134,6 +139,7 @@ def test_upgrade_preserves_pins_and_constraints(db: Database) -> None:
         INSERT INTO kg.study(stable_id,accession) VALUES ('study','accession')
     """)
     install_lineage(db)
+    install_context(db)
     assert verify_revision(db, "working", "w005_lineage") == "w005_lineage"
     assert db.execute("""
         SELECT release_version,file_sha256 FROM public.source_release WHERE artifact_id='seed'
@@ -167,11 +173,13 @@ def test_trace_assertion_and_exclude_study(graph: Database) -> None:
          is_symmetric,sign_rule,sign)
         VALUES ('up','regulates',1,'protein',2,'protein','rest',false,'required',1);
         INSERT INTO kg.assertion_artifact
-        SELECT 1,id,'repeat' FROM kg.artifact WHERE stable_id='mirror'
+        SELECT 1,id,'repeat','digest' FROM kg.artifact WHERE stable_id='mirror'
     """)
     assert graph.execute("""
-        SELECT s.stable_id, a.stable_id, r.workflow_run, e.stable_id, t.stable_id, m.stable_id
+        SELECT s.stable_id, a.stable_id, r.workflow_run, e.stable_id, t.stable_id, m.stable_id,
+               l.locator, f.resource, f.release_version, f.file_sha256
         FROM kg.assertion s JOIN kg.assertion_artifact l ON l.assertion_id=s.id
+        JOIN public.source_release f ON f.artifact_id=l.reporting_id
         JOIN kg.artifact a ON a.id=l.artifact_id
         JOIN kg.analysis_run r ON r.id=a.run_id
         JOIN kg.derivation d ON d.child_id=a.id
@@ -180,7 +188,9 @@ def test_trace_assertion_and_exclude_study(graph: Database) -> None:
         JOIN kg.study t ON t.id=e.study_id
         JOIN kg.experiment_sample x ON x.experiment_id=e.id
         JOIN kg.sample m ON m.id=x.sample_id
-    """).fetchall() == [("up", "mirror", "batch", "a", "one", "s1")]
+    """).fetchall() == [
+        ("up", "mirror", "batch", "a", "one", "s1", "repeat", "digest", "2", "a" * 64)
+    ]
     assert graph.execute("""
         SELECT e.stable_id,p.stable_id FROM kg.experiment_publication l
         JOIN kg.experiment e ON e.id=l.experiment_id
@@ -254,19 +264,19 @@ def test_no_mutating_or_incomplete_lineage(graph: Database) -> None:
     rejects(graph, "UPDATE kg.artifact SET run_id = NULL")
     rejects(graph, "TRUNCATE kg.derivation")
     rejects(graph, "INSERT INTO kg.experiment_sample VALUES (1,2,1)")
-    rejects(graph, "INSERT INTO kg.experiment_publication VALUES (1,2)")
+    rejects(graph, "DELETE FROM kg.experiment_publication")
     rejects(graph, "INSERT INTO kg.artifact_experiment VALUES (1,2)")
     rejects(
         graph,
         """INSERT INTO kg.experiment
-        (stable_id,study_id,assay,sample_count,publication_count,publication_status)
-        VALUES ('incomplete',1,'test',1,0,'unknown')""",
+        (stable_id,study_id,assay,sample_count,initial_publication_status)
+        VALUES ('incomplete',1,'test',1,'unknown')""",
     )
     graph.execute("""
         SET CONSTRAINTS ALL DEFERRED;
         INSERT INTO kg.experiment
-        (stable_id,study_id,assay,sample_count,publication_count,publication_status)
-        VALUES ('unpublished',1,'test',1,0,'unpublished');
+        (stable_id,study_id,assay,sample_count,initial_publication_status)
+        VALUES ('unpublished',1,'test',1,'unpublished');
         INSERT INTO kg.experiment_sample
         SELECT id,1,1 FROM kg.experiment WHERE stable_id='unpublished';
         SET CONSTRAINTS ALL IMMEDIATE
@@ -299,10 +309,29 @@ def test_history(graph: Database) -> None:
     assert [p.artifact_id for p in trace_artifacts(graph, "refit")] == ["e", "refit"]
 
 
-def test_concurrent_cycle() -> None:
-    # Committed fixtures in an isolated database allow real overlapping transactions.
+@pytest.fixture
+def committed() -> Iterator[Database]:
+    # Only the disposable cluster setup role needs database creation rights.
     dsn = os.environ["TEST_DATABASE_URL"]
     name = "lineage_" + uuid4().hex
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            with psycopg.connect(dsn, dbname=name) as setup:
+                install_lineage(setup)
+                assert (
+                    setup.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+                )
+                populate(setup)
+                setup.commit()
+                yield setup
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+
+
+def test_concurrent_cycle(committed: Database) -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    name = committed.info.dbname
     start = Barrier(2, timeout=10)
 
     def attempt(pair: tuple[int, int]) -> None:
@@ -318,19 +347,8 @@ def test_concurrent_cycle() -> None:
             ):
                 release(writer, f"node{pair[0]}", f"node{pair[1]}")
 
-    with psycopg.connect(dsn, autocommit=True) as admin:
-        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
-        try:
-            with psycopg.connect(dsn, dbname=name) as setup:
-                install_lineage(setup)
-                assert (
-                    setup.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
-                )
-                populate(setup)
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                list(pool.map(attempt, [(1, 2), (2, 1)]))
-        finally:
-            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(attempt, [(1, 2), (2, 1)]))
 
 
 def test_shared_parent_and_staging_table(graph: Database) -> None:
@@ -375,3 +393,108 @@ def test_primary_input_covers_multiple_experiments(graph: Database) -> None:
         """INSERT INTO kg.dataset_version(stable_id,accession,version,manifest_sha256)
         VALUES ('bad','bad','v1','invalid')""",
     )
+
+
+def test_reference_input_and_declared_order(graph: Database) -> None:
+    release(graph, "mapping")
+    graph.execute("""
+        INSERT INTO kg.artifact(stable_id,origin_kind,experiment_count)
+        VALUES ('mapping','reference',0)
+    """)
+    release(graph, "mapped", "mapping", "a")
+    derived(graph, "mapped")
+    assert [p.artifact_id for p in trace_artifacts(graph, "mapped")] == [
+        "a",
+        "mapped",
+        "mapping",
+    ]
+    with pytest.raises(ValueError):
+        trace_artifacts(graph, "mapping", descendants=True, descendant_limit=1)
+    assert [
+        p.artifact_id
+        for p in trace_artifacts(graph, "mapping", descendants=True, descendant_limit=2)
+    ] == ["mapped", "mapping"]
+    assert graph.execute("""
+        SELECT count(*) FROM kg.artifact_experiment e JOIN kg.artifact a
+        ON a.id=e.artifact_id WHERE a.stable_id='mapping'
+    """).fetchone() == (0,)
+
+    release(graph, "out_of_order", "mapped")
+    with pytest.raises(psycopg.errors.CheckViolation) as failure, graph.transaction():
+        graph.execute("""
+            INSERT INTO kg.analysis_run
+              (stable_id, workflow_run, method_version, code_revision, config_sha256, container_sha256)
+            VALUES ('early','batch','v1','rev',repeat('a',64),repeat('b',64));
+            INSERT INTO kg.artifact(id,stable_id,run_id,experiment_count,origin_kind)
+            OVERRIDING SYSTEM VALUE
+            SELECT 0,'out_of_order',id,0,'derived' FROM kg.analysis_run WHERE stable_id='early'
+        """)
+    assert failure.value.diag.constraint_name == "input_precedes_output"
+
+
+def test_late_publication(committed: Database) -> None:
+    committed.execute("""
+        INSERT INTO kg.publication(stable_id,identifier) VALUES ('late','late');
+        INSERT INTO kg.experiment_publication(experiment_id,publication_id)
+        SELECT e.id,p.id FROM kg.experiment e,kg.publication p
+        WHERE e.stable_id='a' AND p.stable_id='late'
+    """)
+    committed.commit()
+    assert committed.execute("""
+        SELECT a.stable_id, s.publication_status FROM kg.experiment_publication ep
+        JOIN kg.experiment_publication_status s USING (experiment_id)
+        JOIN kg.publication p ON ep.publication_id=p.id
+        JOIN kg.artifact_experiment o USING (experiment_id)
+        JOIN kg.artifact a ON o.artifact_id=a.id WHERE p.stable_id='late'
+    """).fetchall() == [("a", "linked")]
+    assert [
+        p.artifact_id for p in trace_artifacts(committed, "a", descendants=True)
+    ] == ["a", "mirror"]
+
+
+def test_reject_unknown_and_filtered_history(graph: Database) -> None:
+    with graph.transaction(force_rollback=True):
+        graph.execute("UPDATE public.alembic_working SET version_num='future'")
+        with pytest.raises(RuntimeError):
+            trace_artifacts(graph, "a")
+        with pytest.raises(RuntimeError):
+            install_context(graph)
+        with pytest.raises(RuntimeError):
+            store_context(graph, "invalid", state="unknown")
+    graph.execute("""
+        CREATE ROLE lineage_reader NOLOGIN;
+        GRANT USAGE ON SCHEMA kg TO lineage_reader;
+        GRANT SELECT ON public.alembic_working,public.source_release,kg.artifact,kg.derivation TO lineage_reader;
+        ALTER TABLE kg.derivation ENABLE ROW LEVEL SECURITY;
+        SET LOCAL ROLE lineage_reader
+    """)
+    with pytest.raises(LookupError):
+        trace_artifacts(graph, "mixed")
+
+
+def test_revision_changes_before_traversal(
+    committed: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def change_after_check(db: Database) -> str:
+        checked = verify_ledger(db)
+        with psycopg.connect(
+            os.environ["TEST_DATABASE_URL"], dbname=db.info.dbname
+        ) as other:
+            other.execute("UPDATE public.alembic_working SET version_num='future'")
+        return checked
+
+    monkeypatch.setattr("prima_cell_kg.lineage.verify_ledger", change_after_check)
+    with pytest.raises(LookupError):
+        trace_artifacts(committed, "mixed")
+
+
+def test_context_writer_blocks_migration(committed: Database) -> None:
+    with committed.transaction():
+        store_context(committed, "independent", state="independent")
+        with psycopg.connect(
+            os.environ["TEST_DATABASE_URL"], dbname=committed.info.dbname
+        ) as other:
+            other.execute("SET LOCAL lock_timeout='300ms'")
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                upgrade(other, "working", "w005_lineage")
+    assert verify_revision(committed, "working", "w005_lineage") == "w005_lineage"

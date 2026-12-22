@@ -26,11 +26,8 @@ CREATE TABLE kg.experiment (
     study_id bigint NOT NULL REFERENCES kg.study,
     assay kg.label NOT NULL,
     sample_count integer NOT NULL CHECK (sample_count > 0),
-    publication_count integer NOT NULL CHECK (publication_count >= 0),
-    publication_status text NOT NULL CHECK (
-        publication_status IN ('linked', 'unpublished', 'unknown')
-    ),
-    CHECK ((publication_status = 'linked') = (publication_count > 0)),
+    initial_publication_status text NOT NULL DEFAULT 'unknown'
+        CHECK (initial_publication_status IN ('unpublished', 'unknown')),
     UNIQUE (id, study_id)
 );
 CREATE INDEX experiment_study ON kg.experiment (study_id);
@@ -48,9 +45,19 @@ CREATE INDEX sample_experiments ON kg.experiment_sample (sample_id, experiment_i
 CREATE TABLE kg.experiment_publication (
     experiment_id bigint NOT NULL REFERENCES kg.experiment,
     publication_id bigint NOT NULL REFERENCES kg.publication,
+    recorded_at timestamptz NOT NULL DEFAULT statement_timestamp(),
     PRIMARY KEY (experiment_id, publication_id)
 );
 CREATE INDEX publication_experiments ON kg.experiment_publication (publication_id, experiment_id);
+
+-- Discoveries append to the history without changing experimental identity.
+CREATE VIEW kg.experiment_publication_status WITH (security_invoker = true) AS
+    SELECT e.id AS experiment_id,
+           CASE WHEN EXISTS (
+               SELECT FROM kg.experiment_publication p WHERE p.experiment_id = e.id
+           ) THEN 'linked' ELSE e.initial_publication_status END AS publication_status
+    FROM kg.experiment e
+    WHERE NOT row_security_active('kg.experiment_publication');
 
 CREATE TABLE kg.dataset_version (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -80,8 +87,14 @@ CREATE TABLE kg.artifact (
     dataset_version_id bigint REFERENCES kg.dataset_version,
     run_id bigint UNIQUE REFERENCES kg.analysis_run,
     experiment_count integer NOT NULL CHECK (experiment_count >= 0),
-    CHECK ((run_id IS NULL) = (experiment_count > 0)),
-    CHECK (dataset_version_id IS NOT NULL OR run_id IS NOT NULL)
+    origin_kind text NOT NULL DEFAULT 'observation',
+    CHECK (CASE origin_kind
+        WHEN 'observation' THEN run_id IS NULL AND dataset_version_id IS NOT NULL
+            AND experiment_count > 0
+        WHEN 'reference' THEN run_id IS NULL AND experiment_count = 0
+        WHEN 'derived' THEN run_id IS NOT NULL AND experiment_count = 0
+        ELSE false
+    END)
 );
 CREATE INDEX dataset_artifacts ON kg.artifact (dataset_version_id);
 
@@ -106,9 +119,6 @@ BEGIN
     IF NOT EXISTS (
         SELECT FROM kg.experiment WHERE id = owner_id
         AND sample_count = (SELECT count(*) FROM kg.experiment_sample WHERE experiment_id = owner_id)
-        AND publication_count = (
-            SELECT count(*) FROM kg.experiment_publication WHERE experiment_id = owner_id
-        )
     ) THEN
         RAISE EXCEPTION 'Incomplete or changed experiment' USING ERRCODE = '23514';
     END IF;
@@ -118,8 +128,6 @@ $$;
 CREATE CONSTRAINT TRIGGER experiment_complete AFTER INSERT ON kg.experiment
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION kg.check_experiment();
 CREATE CONSTRAINT TRIGGER samples_complete AFTER INSERT ON kg.experiment_sample
-    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION kg.check_experiment();
-CREATE CONSTRAINT TRIGGER publications_complete AFTER INSERT ON kg.experiment_publication
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION kg.check_experiment();
 
 CREATE FUNCTION kg.check_origins() RETURNS trigger LANGUAGE plpgsql SET row_security = off AS $$
@@ -150,7 +158,7 @@ CREATE TABLE kg.derivation (
     child_id bigint NOT NULL REFERENCES kg.artifact,
     parent_id bigint NOT NULL REFERENCES kg.artifact,
     PRIMARY KEY (child_id, parent_id),
-    CHECK (parent_id < child_id)
+    CONSTRAINT input_precedes_output CHECK (parent_id < child_id)
 );
 CREATE INDEX derivation_outputs ON kg.derivation (parent_id, child_id);
 
@@ -200,8 +208,10 @@ CREATE TABLE kg.assertion_artifact (
     assertion_id bigint NOT NULL REFERENCES kg.assertion,
     artifact_id bigint NOT NULL REFERENCES kg.artifact,
     locator kg.label NOT NULL,
-    PRIMARY KEY (assertion_id, artifact_id, locator)
+    reporting_id kg.label NOT NULL REFERENCES public.source_release (artifact_id),
+    PRIMARY KEY (assertion_id, artifact_id, locator, reporting_id)
 );
+CREATE INDEX reporting_assertions ON kg.assertion_artifact (reporting_id, locator);
 CREATE INDEX artifact_assertions ON kg.assertion_artifact (artifact_id, assertion_id);
 
 CREATE TABLE kg.artifact_exclusion (

@@ -17,7 +17,11 @@ def install_lineage(connection: Database) -> None:
 
 
 def trace_artifacts(
-    connection: Database, stable_id: str, *, descendants: bool = False
+    connection: Database,
+    stable_id: str,
+    *,
+    descendants: bool = False,
+    descendant_limit: int = 1000,
 ) -> tuple[Artifact, ...]:
     """Return exact rights pins, including the seed, once per reachable artifact.
 
@@ -28,6 +32,9 @@ def trace_artifacts(
     revision = verify_ledger(connection)
     if revision in {"w002_rights", "w003_identity", "w004_context"}:
         raise RuntimeError("The working database needs the lineage revision")
+    if type(descendant_limit) is not int or not 1 <= descendant_limit < 2**63 - 1:
+        raise ValueError("Invalid descendant limit")
+    limit = descendant_limit if descendants else MAX_ARTIFACTS
     source, target = ("child_id", "parent_id")
     if descendants:
         source, target = target, source
@@ -52,7 +59,7 @@ def trace_artifacts(
         """
     ).format(source=sql.Identifier(source), target=sql.Identifier(target))
     with connection.cursor(row_factory=class_row(Artifact)) as cursor:
-        cursor.execute(query, (stable_id, MAX_ARTIFACTS + 1, revision))
+        cursor.execute(query, (stable_id, limit + 1, revision))
         pins = tuple(cursor)
     if not pins:
         raise LookupError("Unknown artifact, incomplete visibility or changed revision")
