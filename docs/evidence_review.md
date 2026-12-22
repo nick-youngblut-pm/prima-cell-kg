@@ -33,7 +33,9 @@ The reviewer gets only the privileges granted by the authority enrollment.
    prompt or model version cannot establish independence.
 3. Independently derive a `Batch` from frozen staging. Hash the exact staged
    bytes, adapter, mapping rules and release diff with SHA-256. Include
-   versions and prior review digests in retry order.
+   versions and prior review digests in retry order. For new code, follow
+   [same-run adapter validation](adapter-validation.md) to compute
+   `adapter_sha256` and check corrections against the executable.
    Provide every row once in ascending stable ID order. Use the source
    locator, canonical endpoint and context IDs, predicate and registered
    sign rule, explicit caveats and strength. Use 1 for activation, -1 for
