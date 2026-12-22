@@ -1,6 +1,7 @@
 """Synthetic delta format and negative cases for each schema level."""
 
 import json
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -168,3 +169,14 @@ def test_reviewed_fields() -> None:
         for key, value in report.items()
         if key not in ("experiment_ids", "precision")
     }
+
+
+def test_review_bounds_compare_by_value() -> None:
+    report = dict(
+        REPORT, stance="qualified_null", precision=dict(PRECISION, ci_low="0")
+    )
+    item = parse_changes(staged(dict(FIRST, report=report)))[0].report
+    assert item
+    for spelling in ("0.10", "0.100"):
+        other = replace(item, ci_low=Decimal("-0.00"), margin_high=Decimal(spelling))
+        assert review_strength(item) == review_strength(other)

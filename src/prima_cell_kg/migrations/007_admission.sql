@@ -71,6 +71,21 @@ CREATE INDEX change_predecessor ON kg.admission_change (previous_sha256);
 
 CREATE INDEX change_observation ON kg.admission_change (artifact_id, assertion_id, locator);
 
+-- A registrar binds a relocated withdrawal notice to its exact historical
+-- observation. Registration grants no permission to alter the observation.
+CREATE TABLE kg.withdrawal_target (
+    previous_sha256 public.rights_digest NOT NULL REFERENCES kg.admission_change,
+    assertion_id bigint NOT NULL,
+    artifact_id bigint NOT NULL,
+    locator kg.label NOT NULL,
+    reporting_id kg.label NOT NULL,
+    PRIMARY KEY (assertion_id, artifact_id, locator, reporting_id),
+    FOREIGN KEY (assertion_id, artifact_id, locator, reporting_id)
+        REFERENCES kg.assertion_artifact (assertion_id, artifact_id, locator, reporting_id)
+);
+CREATE TRIGGER withdrawal_history BEFORE UPDATE OR DELETE OR TRUNCATE ON kg.withdrawal_target
+    FOR EACH STATEMENT EXECUTE FUNCTION kg.protect_lineage();
+
 -- Admission serializes writers before ID allocation. Check the final state,
 -- so correction keeps the same locator while the predecessor becomes history.
 CREATE FUNCTION kg.check_admission_change() RETURNS trigger

@@ -18,8 +18,9 @@ stage 'admission'. Only the staged digest and bounded diagnostics are retained.
 Limit a delta to 10,000 rows and 100,000 expanded sample rows before review.
 Each nontraceable report contributes one expanded row.
 Use review_strength on the independently reconstructed Observation, including
-resolved experiment IDs. Access pins reporting rights and the mapping digest
-pins origin rights. Exclude both Access.policy_version and the standing
+resolved experiment IDs. Access pins reporting rights. Batch.mapping_version
+pins the origin rights digest and the applicable cross-scope review digests.
+Batch.mapping_sha256 identifies the mappings alone. Exclude both Access.policy_version and the standing
 Adapter.rules_sha256 across all scopes authorized under those rules.
 
 Submit the same Inputs to admit after review. Keep retry histories in their
@@ -30,7 +31,10 @@ same reporting resource in manifest.notes.reviews and correct every dispute.
 Without retained records even an unrelated opaque denial requires a hold.
 Code verdicts use distinct routeless rules scopes and their own retry policy.
 
-A missing report is an explicit withdrawal with the previous version and claim.
+A null report withdraws a specific record and previous version. Use
+withdrawal_strength with the independently verified predecessor locator.
+A changed withdrawal locator or artifact requires an independently registered
+kg.withdrawal_target link before projection. Only a trusted registrar may add it.
 Inputs are deltas. Omitting a record leaves its last version in force.
 Use one reporting release (source and source_bytes) and one pinned observation
 artifact (origin) per batch. Pre-register their joint assertion links and locators.
@@ -104,9 +108,20 @@ class Observation:
 
 def review_strength(report: Observation) -> str:
     """Encode all report fields for blind comparison, including exact bounds."""
+
+    def fixed(value: Decimal) -> str:
+        # Keep exact fixed point independent of the ambient decimal context.
+        text = format(value, "f") if value else "0"
+        return text.rstrip("0").rstrip(".") if "." in text else text
+
     return json.dumps(
-        asdict(report), sort_keys=True, separators=(",", ":"), default=str
+        asdict(report), sort_keys=True, separators=(",", ":"), default=fixed
     )
+
+
+def withdrawal_strength(record: str, previous: str, locator: str) -> str:
+    """Identify the prior record, version and original source locator."""
+    return json.dumps(["withdrawal", record, previous, locator], separators=(",", ":"))
 
 
 @dataclass(frozen=True)
@@ -320,6 +335,7 @@ class _Identity:
     after_state: str | None
     publication_id: int | None
     experiments: list[str]
+    prior_locator: str | None
 
 
 @dataclass(frozen=True)
@@ -329,11 +345,14 @@ class _Entry:
     content: str
     version: str
 
-    def review_row(self) -> Row:
+    def review_row(self, *, disputed: bool) -> Row:
         row, key = self.change, self.identity
         report = row.report
         if report is None:
-            caveats = strength = "withdrawal"
+            if key.prior_locator is None or row.previous is None:
+                raise ValueError("Unregistered withdrawal target")
+            caveats = "withdrawal"
+            strength = withdrawal_strength(row.record, row.previous, key.prior_locator)
         else:
             if (
                 key.design in ("observational", "interventional")
@@ -372,7 +391,7 @@ class _Entry:
             # Only canonical assertions with resolved endpoints reach this path.
             ambiguous=False,
             missing_context=key.missing,
-            exception=row.previous is not None,
+            exception=disputed or row.previous is not None,
             interpreted=report is not None and report.method == "interpretation",
         )
 
@@ -401,13 +420,13 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
                      a.sequence_ref, a.residue, a.site, a.after_state)::text AS qualifiers,
                    a.mechanism, a.source_state, a.target_state,
                    a.sequence_ref, a.residue, a.site, a.after_state,
-                   p.id AS publication_id,
+                   p.id AS publication_id, prior.locator AS prior_locator,
                    ARRAY(SELECT e.stable_id::text FROM kg.experiment_publication ep
                          JOIN kg.experiment e ON e.id = ep.experiment_id
                          WHERE ep.publication_id = p.id
                          ORDER BY e.stable_id COLLATE "C") AS experiments
-            FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[]) WITH ORDINALITY
-                AS i(record, assertion, locator, publication, pos)
+            FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::text[]) WITH ORDINALITY
+                AS i(record, assertion, locator, publication, predecessor, pos)
             LEFT JOIN kg.publication p ON p.stable_id = i.publication
             JOIN kg.assertion a ON a.stable_id = i.assertion
             JOIN kg.entity x ON x.id = a.source_id
@@ -417,6 +436,16 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
             JOIN kg.artifact f ON f.id = o.artifact_id
             JOIN public.source_release s ON s.artifact_id = o.reporting_id
             JOIN public.source_release origin ON origin.artifact_id = f.stable_id
+            LEFT JOIN kg.admission_change prior ON prior.version_sha256 = i.predecessor
+              AND prior.record_id = i.record AND prior.resource = s.resource
+              AND prior.assertion_id = a.id AND prior.evidence_id IS NOT NULL
+              AND ((prior.locator = i.locator AND prior.artifact_id = f.id
+                    AND prior.reporting_id = s.artifact_id) OR EXISTS (
+                  SELECT FROM kg.withdrawal_target t
+                  WHERE t.previous_sha256 = prior.version_sha256
+                    AND t.assertion_id = a.id AND t.artifact_id = f.id
+                    AND t.locator = i.locator AND t.reporting_id = s.artifact_id
+              ))
             WHERE s.artifact_id = %s AND s.release_version = %s AND s.file_sha256 = %s
               AND origin.artifact_id = %s AND origin.release_version = %s
               AND origin.file_sha256 = %s
@@ -427,6 +456,7 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
                 [r.assertion for r in changes],
                 [r.locator for r in changes],
                 [r.report.publication if r.report else None for r in changes],
+                [r.previous if r.report is None else None for r in changes],
                 inputs.source.artifact_id,
                 inputs.source.release_version,
                 inputs.source.file_sha256,
@@ -487,14 +517,14 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
             key.qualifiers,
             key.experiments,
         )
-        mappings.append(mapping)
+        mappings.append((change.record, change.locator, mapping))
         content = _digest(
             "observation-v1",
             asdict(inputs.source),
             asdict(inputs.origin),
             mapping,
             change.locator,
-            asdict(change.report) if change.report else None,
+            review_strength(change.report) if change.report else None,
         )
         version = _digest(
             "version-v1", key.resource, change.record, change.previous, content
@@ -503,16 +533,51 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
     # Access pins the reporting decisions. Bind the independent observation
     # rights chain to review as well, even when both versions remain allowed.
     origin = assess_rights(db, inputs.origin, _use(inputs.access))
+    other = _related_denials(db, inputs, identities[0].resource)
+    attempts = (*inputs.previous_reviews, *other)
+    # A systematic failure requires a blind comparison of every proposed row,
+    # even if a different scope would ordinarily sample only a subset. Individual
+    # disputes follow both their record ID and locator through renames and edits.
+    systematic = any(
+        p.component != "sample" for prior in attempts for p in prior.inspection.problems
+    )
+    disputed_ids: set[str] = set()
+    disputed_locations: set[str] = set()
+    for prior in attempts:
+        disputed = {p.row_id for p in prior.inspection.problems}
+        disputed.update(c.row_id for c in prior.comparisons if c.differences)
+        for row in prior.batch.rows:
+            if row.row_id in disputed:
+                disputed_locations.add(row.locator)
+                disputed_ids.add(row.row_id)
+    rows = tuple(
+        entry.review_row(
+            disputed=(
+                systematic
+                or entry.change.record in disputed_ids
+                or entry.change.locator in disputed_locations
+            )
+        )
+        for entry in entries
+    )
+    bindings = json.dumps(
+        [
+            "canonical-v1",
+            _digest("origin-rights-v1", [asdict(item) for item in origin.findings]),
+            sorted(prior.digest for prior in other),
+        ],
+        separators=(",", ":"),
+    )
     batch = Batch(
         inputs.access,
         inputs.source,
         sha256(inputs.staged).hexdigest(),
         inputs.adapter.run.revision,
         inputs.adapter.digest,
-        "canonical-v1",
-        _digest("canonical-v1", mappings, [asdict(item) for item in origin.findings]),
+        bindings,
+        _digest("canonical-v1", mappings),
         _digest("delta-v1", [e.version for e in entries]),
-        tuple(e.review_row() for e in entries),
+        rows,
         tuple(r.digest for r in inputs.previous_reviews),
     )
     return batch, entries
@@ -587,8 +652,28 @@ def _eligible(db: Database, inputs: Inputs, entries: list[_Entry]) -> None:
         raise PermissionError("Excluded or superseded input")
 
 
+def _related_denials(db: Database, inputs: Inputs, resource: str) -> tuple[Review, ...]:
+    if not inputs.other_denials:
+        return ()
+    sources = {
+        str(key): name
+        for key, name in db.execute(
+            "SELECT artifact_id, resource FROM public.source_release WHERE artifact_id = ANY(%s)",
+            ([prior.batch.source.artifact_id for prior, _ in inputs.other_denials],),
+        )
+    }
+    applicable = []
+    for prior, _ in inputs.other_denials:
+        key = prior.batch.source.artifact_id
+        if key not in sources:
+            raise PermissionError("Unresolved earlier reporting resource")
+        if sources[key] == resource:
+            applicable.append(prior)
+    return tuple(applicable)
+
+
 def _check_other_scopes(
-    db: Database, inputs: Inputs, batch: Batch, manifest: Manifest
+    db: Database, inputs: Inputs, batch: Batch, manifest: Manifest, resource: str
 ) -> None:
     # The protected ledger stores digests, not locators or proposal text. Match
     # every negative before using retained records to decide which ones apply.
@@ -620,20 +705,10 @@ def _check_other_scopes(
             inputs.adapter.executable_digest == adapter.executable_digest
         ):
             raise ValueError("Uncorrected adapter from another scope")
-        pair = db.execute(
-            """
-            SELECT old.resource = current_source.resource FROM public.source_release old
-            CROSS JOIN public.source_release current_source
-            WHERE old.artifact_id = %s AND current_source.artifact_id = %s
-            """,
-            (prior.batch.source.artifact_id, batch.source.artifact_id),
-        ).fetchone()
-        if pair is None:
-            raise PermissionError("Unresolved earlier reporting resource")
-        if pair[0]:
-            _require_correction(prior, batch)
-            if prior.digest not in manifest.notes.reviews:
-                raise PermissionError("Missing linked rejection from another scope")
+    for prior in _related_denials(db, inputs, resource):
+        _require_correction(prior, batch)
+        if prior.digest not in manifest.notes.reviews:
+            raise PermissionError("Missing linked rejection from another scope")
 
 
 def _changes(db: Database, entries: list[_Entry]) -> list[_Entry]:
@@ -863,7 +938,7 @@ def admit(
             previous_adapters=inputs.previous_adapters,
         )
         _eligible(db, inputs, entries)
-        _check_other_scopes(db, inputs, batch, manifest)
+        _check_other_scopes(db, inputs, batch, manifest, entries[0].identity.resource)
         replay = db.execute(
             "SELECT 1 FROM kg.admission_batch WHERE batch_sha256 = %s",
             (batch.digest,),

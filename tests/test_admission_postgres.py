@@ -10,6 +10,7 @@ import pytest
 from psycopg import errors
 
 from prima_cell_kg.adapter_validation import (
+    Adapter,
     CodeReview,
     record_adapter_evidence,
     record_code_review,
@@ -22,6 +23,7 @@ from prima_cell_kg.admission import (
     cutoff,
     project_batch,
     review_strength,
+    withdrawal_strength,
 )
 from prima_cell_kg.checkpoint import Manifest
 from prima_cell_kg.context import store_context
@@ -33,6 +35,7 @@ from prima_cell_kg.evidence_review import (
     Claim,
     Database,
     Inspection,
+    Problem,
     Readers,
     Review,
     Sample,
@@ -56,6 +59,7 @@ ORIGINAL = b"alpha:+ beta:+ corrected:- retired:- mention:+ p1"
 SOURCE = Artifact("atlas", "1", sha256(ORIGINAL).hexdigest())
 OTHER = Artifact("digest", "1", sha256(ORIGINAL).hexdigest())
 ORIGIN = Artifact("panel", "1", sha256(b"one observation").hexdigest())
+type Denials = tuple[tuple[Review, Adapter], ...]
 type Attempt = tuple[Inputs, Manifest, CodeReview, Review]
 
 
@@ -191,8 +195,6 @@ def reconstruct(source: Artifact, locator: str) -> Claim:
             margin_high=None,
         )
     )
-    if locator == "retired":
-        caveats = strength = "withdrawal"
     return Claim(
         "x",
         "y",
@@ -237,6 +239,8 @@ def prepare(
     source: Artifact = SOURCE,
     reader: Callable[[Artifact, str], Claim] = reconstruct,
     rules: str | None = None,
+    denials: Denials = (),
+    problem: Problem | None = None,
 ) -> Attempt:
     db, reviewer = graph["owner"], graph["reviewer"]
     access = Access(
@@ -261,10 +265,16 @@ def prepare(
     if rules is not None:
         adapter = replace(adapter, rules_sha256=rules)
     approve_rules(graph, adapter)
-    inputs = Inputs(access, source, ORIGINAL, payload, adapter, origin=ORIGIN)
+    inputs = Inputs(
+        access, source, ORIGINAL, payload, adapter, origin=ORIGIN, other_denials=denials
+    )
     batch = project_batch(db, inputs)
     code = evaluate(adapter, batch)
     review = simulate_review(batch, reader, inspect)
+    if problem:
+        review = replace(
+            review, inspection=replace(review.inspection, problems=(problem,))
+        )
     if persist:
         record_code_review(reviewer, Readers(db, db), batch, code)
         record_adapter_evidence(reviewer, Readers(db, db), adapter, review, code=code)
@@ -388,6 +398,10 @@ def test_atomic_lifecycle(graph: Sessions) -> None:
     assert set(original) == {"alpha", "beta"}
     reports = load_reports(db, frozenset(original.values()))
     assert len(group_reports(list(reports.values())).groups) == 1
+    wrong_target = dict(FIRST, previous=original["alpha"], report=None, locator="beta")
+    with pytest.raises(ValueError, match="withdrawal target"):
+        prepare(graph, staged(wrong_target))
+    assert population(db, cutoff(db)) == original
     explicit = dict(SECOND, report=dict(REPORT, experiment_ids=["shared"]))
     noop = prepare(graph, staged(explicit))
     assert admit(db, *noop) == at
@@ -440,7 +454,24 @@ def test_atomic_lifecycle(graph: Sessions) -> None:
     withdrawal = dict(
         corrected, locator="retired", report=None, previous=current["corrected"]
     )
-    end = admit(db, *prepare(graph, staged(withdrawal)))
+    with pytest.raises(ValueError, match="withdrawal target"):
+        prepare(graph, staged(withdrawal))
+    db.execute(
+        """
+        INSERT INTO kg.withdrawal_target
+        VALUES (%s,2,1,'retired','atlas')
+    """,
+        (current["corrected"],),
+    )
+
+    def notice(source: Artifact, locator: str) -> Claim:
+        return replace(
+            reconstruct(source, locator),
+            caveats="withdrawal",
+            strength=withdrawal_strength("a", current["corrected"], "corrected"),
+        )
+
+    end = admit(db, *prepare(graph, staged(withdrawal), reader=notice))
     assert population(db, end) == {"beta": original["beta"]}
     assert population(db, second) == current
     assert db.execute("SELECT count(*) FROM kg.evidence").fetchone() == (4,)
@@ -479,7 +510,9 @@ def test_atomic_lifecycle(graph: Sessions) -> None:
 
     def retiring(source: Artifact, locator: str) -> Claim:
         return replace(
-            reconstruct(source, locator), caveats="withdrawal", strength="withdrawal"
+            reconstruct(source, locator),
+            caveats="withdrawal",
+            strength=withdrawal_strength("b", original["beta"], "beta"),
         )
 
     renumbered = staged(
@@ -547,7 +580,11 @@ def _check_quarantine_and_retry(graph: Sessions, before: int) -> None:
     assert not evidence.comparisons[0].differences
     with pytest.raises(PermissionError, match="cross-scope"):
         admit(db, other, record, accepted, evidence)
-    other = replace(other, other_denials=((quarantine, inputs.adapter),))
+    denials = ((quarantine, inputs.adapter),)
+    other, record, accepted, evidence = prepare(
+        graph, wrong, reader=disagree, denials=denials
+    )
+    assert quarantine.digest in evidence.batch.mapping_version
     with pytest.raises(ValueError, match="Uncorrected disputed"):
         admit(db, other, record, accepted, evidence)
     assert cutoff(db) == before
@@ -580,3 +617,107 @@ def _check_quarantine_and_retry(graph: Sessions, before: int) -> None:
     history = replace(manifest.notes, reviews=(*manifest.notes.reviews, fixed.digest))
     after = admit(db, retry, replace(manifest, notes=history), code, fixed)
     assert after > before and "corrected" in population(db, after)
+
+    # A corrected cross-scope attempt requires the retained denial in its
+    # manifest too. Once linked it replays the corrected observation.
+    fresh, state, implementation_review, accepted_review = prepare(
+        graph, staged(row), denials=denials
+    )
+    with pytest.raises(PermissionError, match="Missing linked"):
+        admit(db, fresh, state, implementation_review, accepted_review)
+    assert (
+        admit(db, fresh, _link(state, denials), implementation_review, accepted_review)
+        == after
+    )
+    _check_retry_modes(graph, denials, after)
+
+
+def _link(manifest: Manifest, denials: Denials) -> Manifest:
+    linked = (*manifest.notes.reviews, *(prior.digest for prior, _ in denials))
+    return replace(manifest, notes=replace(manifest.notes, reviews=linked))
+
+
+def _check_retry_modes(graph: Sessions, denials: Denials, at: int) -> None:
+    db = graph["owner"]
+    direct = dict(REPORT, quality_assessment="fail", precision=PRECISION)
+    interpreted = dict(direct, method="interpretation")
+    disputed = dict(SECOND, record="e", report=interpreted)
+    attempt, _, prior_code, failed = prepare(graph, staged(disputed), denials=denials)
+    assert failed.comparisons[0].differences == ("strength",)
+    edited = staged(dict(disputed, report=direct))
+    retry = replace(
+        attempt,
+        staged=edited,
+        previous_reviews=(failed,),
+        previous_adapters=(attempt.adapter,),
+    )
+    respelled = dict(interpreted, precision=dict(PRECISION, margin_high="0.100"))
+    same = project_batch(
+        db, replace(retry, staged=staged(dict(disputed, report=respelled)))
+    )
+    assert same.release_diff_sha256 == failed.batch.release_diff_sha256
+    with pytest.raises(ValueError, match="Uncorrected disputed"):
+        record_adapter_evidence(
+            graph["reviewer"],
+            Readers(db, db),
+            retry.adapter,
+            simulate_review(same, reconstruct, inspect),
+            code=prior_code,
+            previous=retry.previous_reviews,
+            previous_adapters=retry.previous_adapters,
+        )
+    denials = (*denials, (failed, attempt.adapter))
+    renamed = prepare(
+        graph,
+        staged(dict(SECOND, record="renamed", report=direct)),
+        denials=denials,
+        persist=False,
+    )[0]
+    for candidate in (retry, renamed):
+        review = simulate_review(project_batch(db, candidate), reconstruct, inspect)
+        assert review.comparisons[0].differences == ("strength",)
+
+    # A new authorization changes the review envelope but cannot by itself
+    # repair a systematic mapping defect.
+    first = dict(FIRST, record="f", locator="corrected", assertion="down")
+    second = dict(SECOND, record="g")
+    third = dict(
+        FIRST,
+        record="h",
+        locator="mention",
+        report=dict(REPORT, independence="publication_only", publication="p1"),
+    )
+    original = staged(dict(first, report=direct), dict(second, report=direct), third)
+    initial, _, _, rejected = prepare(
+        graph,
+        original,
+        problem=Problem(None, "systematic", "Wrong mappings", "mapping"),
+    )
+    decision(db, 4, True, ORIGIN)
+    renewed = project_batch(db, initial)
+    assert renewed.mapping_version != rejected.batch.mapping_version
+    assert renewed.mapping_sha256 == rejected.batch.mapping_sha256
+    denials = (*denials, (rejected, initial.adapter))
+    unchanged = prepare(graph, staged(first, second, third), denials=denials)
+    with pytest.raises(ValueError, match="Uncorrected review component"):
+        admit(db, unchanged[0], _link(unchanged[1], denials), *unchanged[2:])
+
+    # The fresh scope fixes only the first row and omits the third. The
+    # remaining defect must still be individually compared and quarantined.
+    subset = staged(first, dict(second, report=direct))
+    retry_inputs, record, code, partial = prepare(graph, subset, denials=denials)
+    assert partial.sample.individual == ("f", "g")
+    assert [c.differences for c in partial.comparisons] == [(), ("strength",)]
+    with pytest.raises(PermissionError, match="quarantined"):
+        admit(db, retry_inputs, _link(record, denials), code, partial)
+    denials = (*denials, (partial, retry_inputs.adapter))
+    invalid, _, _, problem = prepare(
+        graph,
+        staged(second),
+        problem=Problem(None, "systematic", "Invalid executable", "adapter"),
+    )
+    denials = (*denials, (problem, invalid.adapter))
+    other, state, accepted, evidence = prepare(graph, staged(first), denials=denials)
+    with pytest.raises(ValueError, match="Uncorrected adapter"):
+        admit(db, other, _link(state, denials), accepted, evidence)
+    assert cutoff(db) == at
