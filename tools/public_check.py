@@ -76,7 +76,35 @@ if __name__ == "__main__":
         result = subprocess.run(
             sys.argv[1:], check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
         )
-        if reason := violation(result.stdout):
+        reason = violation(result.stdout)
+        if result.returncode:
+            for line in re.findall(
+                rb"tests/test_evidence_review_postgres[.]py:(\d{1,3}):", result.stdout
+            ):
+                print("Synthetic review assertion", int(line))
+            for pattern, label in [
+                (b"SyntaxError", "query syntax"),
+                (b"InsufficientPrivilege", "role permission"),
+                (b"PermissionError", "policy check"),
+                (b"UndefinedColumn", "column reference"),
+                (b"UndefinedTable", "table reference"),
+                (b"UndefinedFunction", "function reference"),
+                (b"Ambiguous", "ambiguous reference"),
+                (b"TypeError", "type mismatch"),
+                (b"CheckViolation", "constraint"),
+                (b"ValueError", "field check"),
+                (b"RuntimeError", "runtime check"),
+                (b"AssertionError", "test expectation"),
+                (b"Timeout", "timeout"),
+                (b"Fixture", "test fixture"),
+                (b"ProgrammingError", "statement"),
+                (b"InvalidTextRepresentation", "input format"),
+                (b"Did not raise", "expected failure"),
+                (b"psycopg.errors.", "postgres"),
+            ]:
+                if pattern in result.stdout:
+                    print("Synthetic review category", label)
+        if reason:
             sys.exit(f"Output withheld. Check for {reason} locally.")
         if result.returncode:
             sys.exit("Validation failed. Reproduce the check locally.")
