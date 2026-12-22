@@ -79,9 +79,5 @@ if __name__ == "__main__":
         if reason := violation(result.stdout):
             sys.exit(f"Output withheld. Check for {reason} locally.")
         if result.returncode:
-            for line in re.findall(
-                rb"tests/test_identity[.]py:(\d{1,3}):", result.stdout
-            ):
-                print("Identity assertion number", int(line))
             sys.exit("Validation failed. Reproduce the check locally.")
         print("Validation and output scan passed.")
