@@ -99,8 +99,11 @@ class Target:
             config = self._checked(db, provisioner=True)
             owner = sql.Identifier(config["administrators"][HISTORIES[self.tier]])
             db.execute("REVOKE ALL ON SCHEMA public FROM PUBLIC")
+            db.execute(sql.SQL("GRANT CREATE ON SCHEMA public TO {}").format(owner))
             db.execute(
-                sql.SQL("GRANT USAGE, CREATE ON SCHEMA public TO {}").format(owner)
+                sql.SQL("GRANT USAGE ON SCHEMA public TO {} WITH GRANT OPTION").format(
+                    owner
+                )
             )
 
     def migrate(self, db: psycopg.Connection[tuple[object, ...]]) -> str:

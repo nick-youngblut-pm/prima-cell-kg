@@ -139,7 +139,7 @@ Serialize changes per database and keep external login gates closed.
    to manage objects. Remove provisioner access outside approved windows.
 3. As the pinned migration administrator without CREATEDB, call
    `migrate(db)` on the existing database. It applies the selected Alembic
-   history through SQLAlchemy 2.x and verifies the exact revision. Record
+   history at READ COMMITTED through SQLAlchemy 2.x and verifies the exact revision. Record
    the committed result against the database, and for serving include it in
    the restricted generation catalog. Upgrade only under change approval
    with traffic drained. Never install raw SQL separately.
@@ -155,7 +155,11 @@ Serialize changes per database and keep external login gates closed.
 ### Expected application permissions
 
 Grant only these operations. Test every other identity against each action,
-including writes, deletes, grant changes and role assumption.
+including writes, deletes, grant changes and role assumption. Every login
+with application CONNECT also receives public schema usage and read-only
+access to that database's Alembic revision table for compatibility checks.
+Verify the exact revision under that login and reject active row security
+on revision metadata.
 
 | Identity | Allowed after verification |
 | --- | --- |

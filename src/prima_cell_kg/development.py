@@ -3,9 +3,11 @@
 import re
 import tomllib
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from psycopg import sql
+
+from prima_cell_kg.schema import Target as History
 
 # Application access after bootstrapping empty databases. The independent
 # authority owner grants narrower entry points through the protected migration.
@@ -20,7 +22,7 @@ _ACCOUNTS = {duty for duties in _CONNECTIONS.values() for duty in duties} | {
     "worker",
     "builder",
 }
-HISTORIES: dict[str, Literal["working", "protected", "serving"]] = {
+HISTORIES: dict[str, History] = {
     "working": "working",
     "authority": "protected",
     "snapshot": "serving",
@@ -84,8 +86,14 @@ def _grants(tier: str, database: str, logins: dict[str, str]) -> str:
     ]
     for duty in _CONNECTIONS[tier]:
         login = sql.Identifier(logins[duty])
-        statements.append(
-            sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(db, login)
+        statements.extend(
+            [
+                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(db, login),
+                sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(login),
+                sql.SQL("GRANT SELECT ON public.{} TO {}").format(
+                    sql.Identifier(f"alembic_{HISTORIES[tier]}"), login
+                ),
+            ]
         )
         if tier in ("snapshot", "sibling"):
             statements.extend(

@@ -13,6 +13,9 @@ import pytest
 from psycopg import sql
 
 from prima_cell_kg.development import development_plan
+from prima_cell_kg.provision import Target, plan_digest
+from prima_cell_kg.schema import Target as History
+from prima_cell_kg.schema import verify_revision
 
 TEMPLATES = Path(__file__).parents[1] / "development"
 PROJECT = "example-test"
@@ -235,10 +238,13 @@ def test_independent_inputs(settings: Path, pin: Path) -> None:
     ],
 )
 def test_database_grants(
-    settings: Path, pin: Path, tier: str, history: str, revision: str, allowed: set[str]
+    settings: Path,
+    pin: Path,
+    tier: str,
+    history: History,
+    revision: str,
+    allowed: set[str],
 ) -> None:
-    from prima_cell_kg.provision import Target, plan_digest
-
     dsn = os.environ.get("TEST_DATABASE_URL")
     if not dsn:
         pytest.fail("Set TEST_DATABASE_URL or select -m 'not postgres'")
@@ -321,6 +327,16 @@ def test_database_grants(
             if duty in allowed:
                 with psycopg.connect(dsn, dbname=name, user=login) as db:
                     assert db.execute("SELECT session_user").fetchone() == (login,)
+                    assert verify_revision(db, history, revision) == revision
+                    with (
+                        pytest.raises(psycopg.errors.InsufficientPrivilege),
+                        db.transaction(),
+                    ):
+                        db.execute(
+                            sql.SQL("DELETE FROM public.{}").format(
+                                sql.Identifier(f"alembic_{history}")
+                            )
+                        )
             else:
                 with pytest.raises(
                     psycopg.OperationalError, match="permission denied for database"
