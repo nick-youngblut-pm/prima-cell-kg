@@ -17,7 +17,13 @@ All values below are illustrative.
 ```python
 from fractions import Fraction
 from prima_cell_kg.calibration import (
-    Case, Challenge, Decision, Plan, Scope, Stratum, evaluate,
+    Case,
+    Challenge,
+    Decision,
+    Plan,
+    Scope,
+    Stratum,
+    evaluate,
 )
 
 scope = Scope("toy", "sign", "support", "p1", "a", "r1", "b", "v1")
@@ -42,7 +48,8 @@ assert plan.minimum_per_cell == 8
 digest = plan.digest
 rows = [
     Decision(digest, i, producer_accepts=False, reviewer_accepts=False)
-    for sample in plan.samples for i in sample.selected_ids
+    for sample in plan.samples
+    for i in sample.selected_ids
 ]
 report = evaluate(plan, rows)
 assert report.counts.total == 115 and report.within_limit
