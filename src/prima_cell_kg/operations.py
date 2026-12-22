@@ -1,0 +1,219 @@
+"""Offline reporting. Only telemetry_json produces a routine log payload."""
+
+import json
+from dataclasses import dataclass, fields
+from enum import Enum
+from hashlib import sha256
+from uuid import UUID
+
+
+class ErrorClass(Enum):
+    INVALID_INPUT = "invalid_input"
+    DENIED = "denied"
+    TIMEOUT = "timeout"
+    UNAVAILABLE = "unavailable"
+    INTERNAL = "internal"
+
+
+def _count(value: int) -> int:
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise ValueError("Expected a nonnegative signed 64-bit integer")
+    return value
+
+
+def _identifier(value: UUID) -> UUID:
+    if type(value) is not UUID or value.int == 0:
+        raise ValueError("Expected a nonzero UUID")
+    return value
+
+
+def _tag(value: UUID) -> str:
+    return sha256(_identifier(value).bytes).hexdigest()
+
+
+def telemetry_json(
+    *,
+    run: UUID,
+    release: UUID,
+    snapshot: UUID,
+    policy: UUID,
+    software: UUID,
+    result_count: int,
+    latency_ms: int,
+    error: ErrorClass | None = None,
+) -> str:
+    """Encode opaque revision IDs and measurements without accepting free text."""
+    if error is not None and type(error) is not ErrorClass:
+        raise ValueError("Unknown error class")
+    return json.dumps(
+        {
+            "run": _tag(run),
+            "release": _tag(release),
+            "snapshot": _tag(snapshot),
+            "policy": _tag(policy),
+            "software": _tag(software),
+            "result_count": _count(result_count),
+            "latency_ms": _count(latency_ms),
+            "error_class": error.value if error is not None else None,
+        },
+        allow_nan=False,
+    )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReleaseCosts:
+    """Disjoint costs in millionths of a US dollar for one published release."""
+
+    release: UUID
+    model: int | None = None
+    worker: int | None = None
+    database: int | None = None
+    storage: int | None = None
+    backup: int | None = None
+    snapshot: int | None = None
+    transfer: int | None = None
+
+    def __post_init__(self) -> None:
+        _identifier(self.release)
+        for amount in self.components.values():
+            if amount is not None:
+                _count(amount)
+
+    @property
+    def components(self) -> dict[str, int | None]:
+        return {
+            "model": self.model,
+            "worker": self.worker,
+            "database": self.database,
+            "storage": self.storage,
+            "backup": self.backup,
+            "snapshot": self.snapshot,
+            "transfer": self.transfer,
+        }
+
+    @property
+    def total_micro_usd(self) -> int | None:
+        total = 0
+        for amount in self.components.values():
+            if amount is None:
+                return None
+            total += amount
+        return total
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReleaseProfile:
+    """Restricted aggregates. Each distribution partitions accepted records."""
+
+    release: UUID
+    accepted: int
+    rejected: int
+    source: dict[str, int]
+    predicate: dict[str, int]
+    context: dict[str, int]
+    support: dict[str, int]
+    missingness: dict[str, int]
+    disagreement: dict[str, int]
+    coverage: dict[str, int]
+    rights_by_source: dict[str, str]
+
+    def validate(self) -> None:
+        _identifier(self.release)
+        _count(self.accepted)
+        _count(self.rejected)
+        for distribution in self.distributions.values():
+            if any(type(key) is not str or not key.strip() for key in distribution):
+                raise ValueError("Invalid distribution key")
+            if sum(_count(n) for n in distribution.values()) != self.accepted:
+                raise ValueError("Distribution does not reconcile with accepted count")
+        if self.source.keys() != self.rights_by_source.keys() or any(
+            type(value) is not str or not value.strip()
+            for value in self.rights_by_source.values()
+        ):
+            raise ValueError("Expected a rights revision for each source")
+
+    @property
+    def distributions(self) -> dict[str, dict[str, int]]:
+        return {
+            "source": self.source,
+            "predicate": self.predicate,
+            "context": self.context,
+            "support": self.support,
+            "missingness": self.missingness,
+            "disagreement": self.disagreement,
+            "coverage": self.coverage,
+        }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class IntegrityChecks:
+    """Independent candidate results. Omitted checks remain unverified."""
+
+    release: UUID
+    row_counts: bool | None = None
+    keys: bool | None = None
+    coverage: bool | None = None
+    dependency_closure: bool | None = None
+    checksums: bool | None = None
+    permitted_audiences: bool | None = None
+    current_rights: bool | None = None
+    restore: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseDrift:
+    previous: UUID
+    candidate: UUID
+    accepted_delta: int
+    rejected_delta: int
+    count_deltas: dict[str, dict[str, int]]
+    rights_changes: dict[str, tuple[str | None, str | None]]
+    blockers: tuple[str, ...]
+
+    def require_integrity(self) -> None:
+        """Raise on failed or missing checks. Success conveys no authority."""
+        if self.blockers:
+            raise ValueError("Candidate integrity is unverified")
+
+
+def compare_releases(
+    previous: ReleaseProfile, candidate: ReleaseProfile, checks: IntegrityChecks
+) -> ReleaseDrift:
+    """Compare two releases, keeping ordinary changes separate from failures."""
+    previous.validate()
+    candidate.validate()
+    if previous.release == candidate.release:
+        raise ValueError("Expected distinct releases")
+    if (
+        type(checks) is not IntegrityChecks
+        or _identifier(checks.release) != candidate.release
+    ):
+        raise ValueError("Integrity results belong to a different release")
+
+    counts = {}
+    baseline = previous.distributions
+    for name, after in candidate.distributions.items():
+        before = baseline[name]
+        counts[name] = {
+            key: after.get(key, 0) - before.get(key, 0)
+            for key in sorted(before.keys() | after.keys())
+            if before.get(key, 0) != after.get(key, 0)
+        }
+    old, new = previous.rights_by_source, candidate.rights_by_source
+    return ReleaseDrift(
+        previous.release,
+        candidate.release,
+        candidate.accepted - previous.accepted,
+        candidate.rejected - previous.rejected,
+        counts,
+        {
+            key: (old.get(key), new.get(key))
+            for key in sorted(old.keys() | new.keys())
+            if old.get(key) != new.get(key)
+        },
+        tuple(
+            field.name
+            for field in fields(IntegrityChecks)
+            if field.name != "release" and getattr(checks, field.name) is not True
+        ),
+    )
