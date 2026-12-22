@@ -228,7 +228,9 @@ isolate the target, revoke bindings and drain sessions before investigating.
    Confirm held scopes reject reservations. Independently verify a fresh
    operational scope and all bounds before any real dispatch.
 2. **Every attempt, including smoke tests.** Enforce concurrency and attempt
-   caps outside the agent. Reserve the full maximum before dispatch under a
+   caps outside the agent. Count concurrent jobs across the run. Count the
+   initial attempt and retries per work item across restarts. Apply all
+   independent scope limits. Reserve the full maximum before dispatch under a
    unique attempt. For Slurm multiply requested CPUs and GPUs by wall seconds
    separately and reconcile against scheduler accounting. For Batch bound
    resources, duration, retries, transfer and rates in USD micros and verify
