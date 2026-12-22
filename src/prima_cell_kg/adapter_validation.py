@@ -77,7 +77,10 @@ class Adapter:
         names = []
         for pin in pins:
             if type(pin) is not str or not re.fullmatch(
-                r"[a-z0-9]+(?:-[a-z0-9]+)*==[0-9]+(?:\.[0-9]+)*", pin
+                r"[a-z0-9]+(?:-[a-z0-9]+)*==(?:[1-9][0-9]*!)?[0-9]+(?:\.[0-9]+)*"
+                r"(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?"
+                r"(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?",
+                pin,
             ):
                 raise ValueError("Expected canonical package and exact release")
             names.append(pin.split("==")[0])
@@ -301,7 +304,7 @@ def _check_corrections(
             raise ValueError("Mismatched adapter history")
         if adapter.executable_digest in rejected:
             raise ValueError("Uncorrected adapter in retry history")
-        if any(p.component == "adapter" for p in review.inspection.problems):
+        if _adapter_problem(review):
             rejected.add(adapter.executable_digest)
     if current.executable_digest in rejected:
         raise ValueError("Uncorrected adapter implementation")
@@ -329,12 +332,66 @@ def _check_recorded_evidence(
         raise PermissionError("Omitted evidence history")
 
 
+def _check_code_verdict(
+    reader: Database, code: CodeReview, manifest: Manifest | None = None
+) -> None:
+    producer, reviewer = code.access.producer, code.access.reviewer
+    actual = reader.execute(
+        """
+        SELECT subject, kind, decision, record_digest,
+               producer, producer_model, producer_version,
+               reviewer, reviewer_model, reviewer_version,
+               recorded_at >= r.approved_at
+        FROM authority.verdict v
+        JOIN authority.route r ON r.scope_id = %s AND r.route = 'model'
+        WHERE v.scope_id = %s
+          AND NOT pg_catalog.row_security_active('authority.verdict'::text)
+        """,
+        (code.access.scope_id, code.adapter.rules_scope),
+    ).fetchall()
+    if manifest is not None and any(
+        entry[3] not in manifest.notes.reviews for entry in actual
+    ):
+        raise PermissionError("Missing or conflicting code review history")
+    current = [entry for entry in actual if entry[0] == code.subject]
+    required = (
+        code.subject,
+        "individual",
+        "accept",
+        code.digest,
+        producer.login,
+        producer.model,
+        producer.version,
+        reviewer.login,
+        reviewer.model,
+        reviewer.version,
+        True,
+    )
+    if code.verdict != "accept" or current != [required]:
+        raise PermissionError("Missing, failed or conflicting code verification")
+
+
+def _has_verdict(reader: Database, adapter: Adapter) -> bool:
+    return (
+        reader.execute(
+            "SELECT 1 FROM authority.verdict WHERE scope_id = %s AND subject = %s",
+            (adapter.rules_scope, adapter.executable_digest),
+        ).fetchone()
+        is not None
+    )
+
+
+def _adapter_problem(review: Review) -> bool:
+    return any(p.component == "adapter" for p in review.inspection.problems)
+
+
 def record_adapter_evidence(
     connection: Database,
     readers: Readers,
     adapter: Adapter,
     evidence: Review,
     *,
+    code: CodeReview | None = None,
     previous: tuple[Review, ...] = (),
     previous_adapters: tuple[Adapter, ...] = (),
 ) -> None:
@@ -350,6 +407,13 @@ def record_adapter_evidence(
     _check_corrections(batch, adapter, previous, previous_adapters)
     verify_revision(readers.protected, "protected")
     _check_rules(readers.protected, adapter)
+    if code is not None:
+        _check_binding(batch, code)
+        _check_code_verdict(readers.protected, code)
+    elif _has_verdict(readers.protected, adapter) or any(
+        _adapter_problem(prior) for prior in previous
+    ):
+        raise PermissionError("Accepted code record required before evidence")
     record_review(connection, readers, evidence, previous=previous)
 
 
@@ -375,10 +439,13 @@ def record_code_review(
         check_access(readers, batch, previous=previous)
         _check_rules(readers.protected, code.adapter)
         _check_recorded_evidence(readers.protected, batch, previous, recorded_evidence)
-        if readers.protected.execute(
-            "SELECT 1 FROM authority.verdict WHERE scope_id = %s AND subject = %s",
-            (code.adapter.rules_scope, code.subject),
-        ).fetchone():
+        if (
+            recorded_evidence is not None
+            and _adapter_problem(recorded_evidence)
+            and code.verdict == "accept"
+        ):
+            raise PermissionError("Evidence rejected this adapter")
+        if _has_verdict(readers.protected, code.adapter):
             raise PermissionError(
                 "Code verdict already final for this executable and run"
             )
@@ -428,36 +495,5 @@ def verify_adapter(
     _check_corrections(batch, expected, previous, previous_adapters)
     sample = verify_review(readers, batch, evidence, previous=previous)
     _check_rules(readers.protected, expected)
-    producer, reviewer = code.access.producer, code.access.reviewer
-    actual = readers.protected.execute(
-        """
-        SELECT subject, kind, decision, record_digest,
-               producer, producer_model, producer_version,
-               reviewer, reviewer_model, reviewer_version,
-               recorded_at >= r.approved_at
-        FROM authority.verdict v
-        JOIN authority.route r ON r.scope_id = %s AND r.route = 'model'
-        WHERE v.scope_id = %s
-          AND NOT pg_catalog.row_security_active('authority.verdict'::text)
-        """,
-        (code.access.scope_id, expected.rules_scope),
-    ).fetchall()
-    if any(entry[3] not in manifest.notes.reviews for entry in actual):
-        raise PermissionError("Missing or conflicting code review history")
-    current = [entry for entry in actual if entry[0] == code.subject]
-    required = (
-        code.subject,
-        "individual",
-        "accept",
-        code.digest,
-        producer.login,
-        producer.model,
-        producer.version,
-        reviewer.login,
-        reviewer.model,
-        reviewer.version,
-        True,
-    )
-    if code.verdict != "accept" or current != [required]:
-        raise PermissionError("Missing, failed or conflicting code verification")
+    _check_code_verdict(readers.protected, code, manifest)
     return sample

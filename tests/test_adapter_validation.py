@@ -117,8 +117,17 @@ def test_retest_after_changes() -> None:
 
 def test_require_exact_pins_and_fixture() -> None:
     adapter = implementation(BATCH)
+    for pin in (
+        "example==1!2.3rc4",
+        "example==1.0.post1",
+        "example==1.0.dev1",
+        "example==4.5+build.1",
+    ):
+        assert replace(adapter, dependencies=(pin,)).dependencies == (pin,)
     for pins in (
         (),
+        ("x==1.dev",),
+        ("x==1+*",),
         ("x==1", "x==2"),
         ("x==latest",),
         ("x==1.*",),

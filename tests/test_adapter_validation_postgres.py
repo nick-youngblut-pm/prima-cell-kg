@@ -123,6 +123,14 @@ def test_evidence_first_requires_corrected_source(
     problem = Problem(None, "systematic", "Adapter drops inhibition", "adapter")
     failed = replace(first, inspection=replace(first.inspection, problems=(problem,)))
     record_adapter_evidence(reviewer, readers, original, failed)
+    conflicting = replace(
+        evaluate(original, batch),
+        result=KnownAnswer(original.digest, original.expected_output),
+    )
+    with pytest.raises(PermissionError, match="Evidence rejected"):
+        record_code_review(
+            reviewer, readers, batch, conflicting, recorded_evidence=failed
+        )
 
     easier = replace(original, known_input=b"activate", expected_output=b"1")
     omitted = stage(batch, easier)
@@ -169,6 +177,25 @@ def test_evidence_first_requires_corrected_source(
     manifest = Manifest(
         original.run, Notes(reviews=(failed.digest, code.digest, evidence.digest))
     )
+    with pytest.raises(PermissionError, match="code"):
+        record_adapter_evidence(
+            reviewer,
+            readers,
+            changed,
+            evidence,
+            previous=(failed,),
+            previous_adapters=(original,),
+        )
+    with pytest.raises(PermissionError, match="code"):
+        record_adapter_evidence(
+            reviewer,
+            readers,
+            changed,
+            evidence,
+            code=code,
+            previous=(failed,),
+            previous_adapters=(original,),
+        )
     record_code_review(
         reviewer,
         readers,
@@ -193,6 +220,7 @@ def test_evidence_first_requires_corrected_source(
         readers,
         changed,
         evidence,
+        code=code,
         previous=(failed,),
         previous_adapters=(original,),
     )
@@ -244,7 +272,7 @@ def test_retain_rejected_code_when_corrected(
     code = evaluate(adapter, batch)
     evidence = simulate_review(batch, reconstruct, inspect)
     record_code_review(reviewer, readers, batch, code)
-    record_adapter_evidence(reviewer, readers, adapter, evidence)
+    record_adapter_evidence(reviewer, readers, adapter, evidence, code=code)
     with pytest.raises(PermissionError, match="history"):
         verify_adapter(
             readers, checkpoint(code, evidence), adapter, batch, code, evidence
@@ -280,7 +308,15 @@ def test_failed_checks_block_admission(
             inspect,
         )
     record_code_review(reviewer, readers, batch, code)
-    record_adapter_evidence(reviewer, readers, adapter, evidence)
+    if failure == "evidence":
+        record_adapter_evidence(reviewer, readers, adapter, evidence, code=code)
+    else:
+        with pytest.raises(PermissionError, match="code"):
+            record_adapter_evidence(reviewer, readers, adapter, evidence, code=code)
+        assert not readers.protected.execute(
+            "SELECT 1 FROM authority.verdict WHERE scope_id = %s",
+            (adapter.run.scope_id,),
+        ).fetchall()
     with pytest.raises(PermissionError):
         verify_adapter(
             readers, checkpoint(code, evidence), adapter, batch, code, evidence
@@ -312,7 +348,7 @@ def test_admission_policy_is_separately_frozen(
         )
     record_code_review(reviewer, readers, batch, code)
     evidence = simulate_review(batch, reconstruct, inspect)
-    record_adapter_evidence(reviewer, readers, adapter, evidence)
+    record_adapter_evidence(reviewer, readers, adapter, evidence, code=code)
     readers.protected.execute(
         "UPDATE authority.scope SET held = true WHERE scope_id = %s",
         (adapter.rules_scope,),
@@ -368,7 +404,7 @@ def test_mapping_retry_reuses_existing_code(
     failed = replace(
         original, inspection=replace(original.inspection, problems=(problem,))
     )
-    record_adapter_evidence(reviewer, readers, adapter, failed)
+    record_adapter_evidence(reviewer, readers, adapter, failed, code=code)
     batch = replace(batch, mapping_sha256="b" * 64, previous_records=(failed.digest,))
     evidence = simulate_review(batch, reconstruct, inspect)
     record_adapter_evidence(
@@ -376,6 +412,7 @@ def test_mapping_retry_reuses_existing_code(
         readers,
         adapter,
         evidence,
+        code=code,
         previous=(failed,),
         previous_adapters=(adapter,),
     )

@@ -12,7 +12,10 @@ rows. A passing result confers no live permissions.
    conversion pins. Include the complete source bytes, sorted exact dependency
    pins, the active admission rules digest and a small input with an independently
    chosen expected output. Pins use lowercase names separated by hyphens
-   and numeric releases such as `python==3.12.0`.
+   and exact versions such as `python==3.12.0` or `example==2.0.post1`.
+   Numeric versions may include an epoch, pre-release, post-release,
+   development or local build segment. Hold unsupported pins without
+   approximating the installed version.
 2. Before any approval, a separate approver verifies the protected revision
    on their own connection with `verify_revision(connection, "protected")`.
    They authorize the evidence scope and call
@@ -32,12 +35,15 @@ rows. A passing result confers no live permissions.
    approved prompt version covering both tasks.
 4. Retain both records' `encode()` bytes by digest in immutable restricted
    storage. Use the authenticated reviewer connection and trusted
-   `Readers(working, protected)` to call `record_code_review` and
-   `record_adapter_evidence`. The latter checks adapter corrections before
+   `Readers(working, protected)`. Normally call `record_code_review` first,
+   then `record_adapter_evidence(connection, readers, adapter, evidence, code=code)`
+   with the accepted code record. The latter checks adapter corrections before
    calling the generic evidence writer. Serialize writes for the run, commit
    each record before the next call and use fresh read-committed readers.
-   If evidence was recorded first, supply that review as `recorded_evidence`
-   to `record_code_review`.
+   On a first attempt with no code verdict, evidence may come first.
+   In that case omit `code` and supply the recorded review as
+   `recorded_evidence` to `record_code_review`. An evidence rejection targeting
+   the adapter rules out a code acceptance for that attempt.
    Checkpoint both digests in `Manifest.notes.reviews`, retaining earlier
    reviews. Recover retained bytes with `CodeReview.decode` and `Review.decode`
    against those digests.
@@ -59,6 +65,8 @@ For a corrected batch, pass the ordered tuple of prior evidence reviews as
 to each recording call and to `verify_adapter`. Preserve rejected verdicts
 in the checkpoint too.
 
+- If code review or the known answer failed, stop before recording evidence.
+  Correct the executable and obtain a fresh accepted code verdict first.
 - If evidence rejected the adapter, correct the executable, retest it and
   record its accepted code verdict before recording the new evidence review.
   A new fixture alone cannot correct the executable. An invalid retry saved
