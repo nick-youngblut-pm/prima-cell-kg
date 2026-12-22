@@ -2,6 +2,9 @@
 
 A standalone Python package for context-specific associations and evidence.
 
+See [offline operational reports](docs/operations.md) for telemetry, cost
+and release comparison inputs and their limits.
+
 ## Clean setup
 
 Install Git and uv 0.13.15. From a fresh checkout, run the commands below.
@@ -91,3 +94,9 @@ starts with a seeded rights ledger and checks preserved records, constraints
 and the new index. Until a release exists, the other histories start at
 their empty baselines. When shipping a release, pin its revisions for the
 next upgrade test.
+
+## Synthetic review calibration
+
+See [synthetic review calibration](docs/calibration.md) to rehearse sampling
+and measure errors on deliberately incorrect examples. These results never
+authorize promotion.
