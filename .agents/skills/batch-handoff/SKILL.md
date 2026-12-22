@@ -1,0 +1,85 @@
+---
+name: batch-handoff
+description: Rehearse a synthetic Google Cloud Batch submission and inspect a saved attempt offline, including lost acknowledgement and delayed billing.
+---
+
+# Batch handoff
+
+**Offline only.** Follow the [shared instructions](../../../AGENTS.md) and
+[compute and recovery rules](../graph-research/SKILL.md#compute-and-recovery).
+Keep normal development compute on Slurm. For this separate check, run
+`uv run --locked pytest tests/test_batch_handoff.py` from the repository root.
+The [tool](../../../tools/batch_handoff.py) compares normalized records in
+memory. One test reloads synthetic files after the writer exits.
+The tool has no provider client, durable store, submission or settlement
+capability. Stop at a proposal for any live action.
+
+## Prepare one submission
+
+1. Use synthetic inputs only. Keep configuration, manifests, receipts, logs
+   and artifacts in restricted storage outside the checkout. Require current
+   independent authorization, a verified development target and enforced
+   limits before any future test, including a smoke test.
+2. Pass the verified `development_plan` result to `plan_probe`. Use the
+   owner's independent project pin. Verify the explicit client and resource
+   projects, region, registry and private network on every operation. Use
+   a separately approved short-lived worker identity with only the access
+   needed for the probe image, isolated work volume and restricted logging.
+   Verify effective permissions, including denial of submission, account
+   administration, graph and release access. A distinct name proves no grant.
+3. Require a verified Linux amd64 conversion. Supply the approved OCI
+   platform digest independently and pass the `Conversion` fields
+   `oci_manifest`, `recipe` and `squashfs` after byte verification. The
+   image must be named `probe` in the planned registry. Pin the successful
+   second-phase Slurm job ID. Use its verified input `v1 10\n` (one LF)
+   as `/work/checkpoint` on a fresh isolated volume. Run the same image
+   default command once. Keep the volume private and preserve the output.
+4. Model one task, one CPU, 512 MiB, 300 seconds, no external IP, no retries.
+   Have an independent accountant verify and reserve the maximum in USD
+   micros against current limits, including machine allocation, startup,
+   storage, transfers, logging, billing increments and applicable rates.
+   Check concurrency, outstanding commitments and separate model limits.
+   Hold if any exposure is unbounded. Proposed limits confer no authority.
+5. Bind `Probe.request_digest` to the approved Batch work and its target.
+   Require a single attempt. The broker must persist the run, request,
+   reservation reference, UUID, project, region and intended job ID before submission.
+   Under an expiring lease with generation checks, fence acceptance against
+   takeover. Recheck authority, lease and confirmed independent reservation
+   at acceptance. Only the current holder may submit. Project the saved attempt
+   into `Recorded` using the target, intent UUID, saved job ID, work digest,
+   route, state and output digest. `Recorded.bind(probe)` checks the expected
+   identity. Never synthesize a missing saved ID from an observation.
+
+## Inspect without submitting
+
+- After interruption or a lost acknowledgement, start from the restricted
+  run ID. Acquire a fresh lease, recheck authority and accounting, reconstruct
+  the probe independently and reload the recorded attempt. Collect the union
+  of active and historical matches by UUID or fully qualified job ID plus
+  staging records. Require complete history and one submission. Confirm
+  effective resources and request digest from actual configuration, worker
+  identity, image, logs and exit status independently of request labels.
+- Pass all matches to `inspect`. Each observation binds one job to its
+  restricted log reference and staged result. Require verified origin and
+  completeness before extracting the exact probe return bytes from a clean
+  exit on each backend. Preserve full stdout including package and version
+  separately. Supply the verified Slurm job, SquashFS digest, checkpoint and
+  return bytes as `SlurmResult`. Require both results to equal `sum=55`.
+- Reconnect to active work, reuse verified success and record failures.
+  Hold on any exception, uncertainty, missing or conflicting evidence.
+  Preserve partial output. Never resubmit. Save the verified state and
+  digest through fenced reconciliation. Keep the full reservation charged
+  until independent settlement. Supply `Receipt` only for authenticated,
+  fresh final evidence for this job from approved sources. Reconcile priced
+  usage with billing once. `Inspection` describes exposure for one attempt
+  and must never be added as another ledger entry.
+
+## Pending deployment proof
+
+Require a separately reviewed provider adapter, protected accounting and
+durable fenced broker. Under separate approval, demonstrate one submission,
+end the initiating session, then recover by run ID in a fresh invocation
+without chat history or access to other repositories. Retain private audit
+evidence of identity, one submission, output parity and final charges.
+Share only sanitized conclusions. The offline rehearsal cannot pass this
+gate or authorize production.

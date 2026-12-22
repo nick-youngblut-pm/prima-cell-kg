@@ -1,0 +1,244 @@
+"""One synthetic attempt and independent records. No backend or account."""
+
+import json
+import subprocess
+import sys
+from dataclasses import asdict, replace
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+
+from tools.batch_handoff import (
+    Inspection,
+    Job,
+    Observation,
+    Probe,
+    Receipt,
+    Recorded,
+    SlurmResult,
+    inspect,
+    plan_probe,
+)
+
+PROJECT = "example-test"
+REGION = "test-region"
+WORKER = f"probe-worker@{PROJECT}.iam.gserviceaccount.com"
+OCI = "sha256:" + "a" * 64
+SQUASHFS = "sha256:" + "b" * 64
+SLURM = SlurmResult("123", SQUASHFS, b"v1 10\n", b"sum=55")
+
+
+def development() -> dict[str, Any]:
+    return {
+        "environment": "development",
+        "project": PROJECT,
+        "region": REGION,
+        "registry": f"{REGION}-docker.pkg.dev/{PROJECT}/test-registry",
+        "network": f"projects/{PROJECT}/global/networks/test-network",
+        "service_accounts": {"reader": WORKER.replace("worker", "reader")},
+        "proposed_routes": {"batch": {"unit": "usd_micros", "ceiling": 100}},
+    }
+
+
+def plan(**changes: Any) -> Probe:
+    fields: dict[str, Any] = {
+        "development": development(),
+        "owner_project": PROJECT,
+        "worker": WORKER,
+        "approved_oci": OCI,
+        "oci_manifest": OCI,
+        "recipe": "sha256:" + "c" * 64,
+        "squashfs": SQUASHFS,
+        "slurm_job_id": "123",
+        "maximum_usd_micros": 100,
+    }
+    return plan_probe(**(fields | changes))
+
+
+PROBE = plan()
+ATTEMPT = uuid4()
+SAVED = Recorded(
+    PROJECT,
+    REGION,
+    ATTEMPT,
+    f"job-{ATTEMPT.hex}",
+    PROBE.request_digest,
+    "batch",
+    "unknown",
+    None,
+)
+JOB = Job(
+    f"projects/{PROJECT}/locations/{REGION}/jobs/job-{ATTEMPT.hex}",
+    ATTEMPT,
+    PROBE.request_digest,
+    WORKER,
+    f"{development()['registry']}/probe@{OCI}",
+)
+DONE = Observation(JOB, "succeeded", "test-log", b"sum=55")
+FINAL = Receipt(JOB, 30, 30)
+
+
+def test_recover_after_fixture_writer_exits(tmp_path: Path) -> None:
+    # Separate synthetic checkpoint and scheduler records, no acknowledgement.
+    writer = """
+from dataclasses import asdict
+import json
+from pathlib import Path
+import sys
+from tests.test_batch_handoff import SAVED, JOB
+directory = Path(sys.argv[1])
+for name, record in [("attempt", SAVED), ("backend", JOB)]:
+    (directory / name).write_text(json.dumps(asdict(record), default=str))
+"""
+    subprocess.run(
+        [sys.executable, "-c", writer, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+        capture_output=True,
+    )
+
+    def load(name: str) -> dict[str, Any]:
+        fields: dict[str, Any] = json.loads((tmp_path / name).read_text())
+        fields["attempt_id"] = UUID(fields["attempt_id"])
+        return fields
+
+    restored = Recorded(**load("attempt"))
+    backend = Job(**load("backend"))
+    assert backend.attempt_id != ATTEMPT
+    result = inspect(plan(), restored, (replace(DONE, job=backend),), slurm=SLURM)
+    assert result == Inspection("succeeded", sha256(b"sum=55").hexdigest(), 100, True)
+
+
+def test_lost_ack_and_delayed_billing() -> None:
+    assert SAVED.bind(PROBE) == JOB
+    # Reconstruct the projection without an acknowledgement from submission.
+    restored = Recorded(**asdict(SAVED))
+    for state in ("pending", "running", "failed"):
+        job = Observation(JOB, state, "test-log")
+        assert inspect(plan(), restored, (job,)) == Inspection(state, None, 100, True)
+    digest = sha256(b"sum=55").hexdigest()
+    assert inspect(plan(), restored, (DONE,), slurm=SLURM) == Inspection(
+        "succeeded", digest, 100, True
+    )
+    saved = replace(restored, state="succeeded", output_digest=digest)
+    for _ in range(2):
+        assert inspect(
+            plan(), saved, (DONE,), slurm=SLURM, receipt=FINAL
+        ) == Inspection("succeeded", digest, 30, False)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"owner_project": "other-project"},
+        {"development": development() | {"environment": "production"}},
+        {"development": development() | {"region": ""}},
+        {"development": development() | {"network": "other-network"}},
+        {"development": development() | {"registry": "other-registry"}},
+        {"worker": WORKER.replace("worker", "reader")},
+        {"worker": WORKER.replace(PROJECT, "other-project")},
+        {"oci_manifest": SQUASHFS},
+        {"approved_oci": "latest", "oci_manifest": "latest"},
+        {"recipe": ""},
+        {"squashfs": "unverified"},
+        {"maximum_usd_micros": 0},
+        {"maximum_usd_micros": 101},
+        {"maximum_usd_micros": True},
+    ],
+)
+def test_bad_proposal(changes: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        plan(**changes)
+
+
+@pytest.mark.parametrize(
+    "recorded",
+    [
+        replace(SAVED, project="other-project"),
+        replace(SAVED, region="other-region"),
+        replace(SAVED, route="slurm"),
+        replace(SAVED, attempt_id=uuid4()),
+        replace(SAVED, job_id=None),
+        replace(SAVED, job_id="other"),
+        replace(SAVED, request_digest=plan(maximum_usd_micros=99).request_digest),
+        replace(SAVED, state="failed"),
+        replace(SAVED, output_digest="0" * 64),
+    ],
+)
+def test_checkpoint_drift(recorded: Recorded) -> None:
+    with pytest.raises(ValueError):
+        inspect(PROBE, recorded, (DONE,), slurm=SLURM)
+
+
+@pytest.mark.parametrize(
+    "matches",
+    [
+        (),
+        (DONE, DONE),
+        (replace(DONE, state="unknown"),),
+        (replace(DONE, log_ref=""),),
+        (replace(DONE, state="running"),),
+        (replace(DONE, staged=None),),
+        (replace(DONE, staged=b"sum=54"),),
+        *(
+            (replace(DONE, job=job),)
+            for job in [
+                replace(JOB, resource="other"),
+                replace(JOB, attempt_id=uuid4()),
+                replace(JOB, worker="other"),
+                replace(JOB, image="other"),
+                replace(JOB, request_digest="0" * 64),
+            ]
+        ),
+    ],
+)
+def test_ambiguous_or_conflicting_records(matches: tuple[Observation, ...]) -> None:
+    with pytest.raises(ValueError):
+        inspect(PROBE, SAVED, matches, slurm=SLURM)
+
+
+@pytest.mark.parametrize(
+    "slurm",
+    [
+        None,
+        replace(SLURM, job_id="124"),
+        replace(SLURM, squashfs=OCI),
+        replace(SLURM, checkpoint=b"v1 1"),
+        replace(SLURM, result=b"sum=54"),
+    ],
+)
+def test_require_matching_conversion_and_fixture(slurm: SlurmResult | None) -> None:
+    with pytest.raises(ValueError):
+        inspect(PROBE, SAVED, (DONE,), slurm=slurm)
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        replace(FINAL, job=replace(JOB, resource="other")),
+        replace(FINAL, usage_usd_micros=31),
+        Receipt(JOB, 101, 101),
+        Receipt(JOB, -1, -1),
+        Receipt(JOB, True, 1),
+    ],
+)
+def test_conflicting_accounting(receipt: Receipt) -> None:
+    with pytest.raises(ValueError):
+        inspect(PROBE, SAVED, (DONE,), slurm=SLURM, receipt=receipt)
+
+
+def test_no_settlement_while_running() -> None:
+    with pytest.raises(ValueError):
+        inspect(PROBE, SAVED, (Observation(JOB, "running", "test-log"),), receipt=FINAL)
+
+
+def test_running_cannot_return_to_pending() -> None:
+    with pytest.raises(ValueError):
+        inspect(
+            PROBE,
+            replace(SAVED, state="running"),
+            (Observation(JOB, "pending", "test-log"),),
+        )
