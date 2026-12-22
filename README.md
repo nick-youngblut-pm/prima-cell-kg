@@ -24,12 +24,15 @@ wait for it to accept connections. This example trusts local connections
 and binds only to loopback. Remove the container after testing.
 
 ```sh
+(
+set -e
 docker run -d --rm --name test-db -p 127.0.0.1:5432:5432 \
   -e POSTGRES_HOST_AUTH_METHOD=trust \
   postgres@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
-docker exec test-db pg_isready -h 127.0.0.1 -U postgres
+trap 'docker stop test-db' EXIT
+timeout 60 bash -c 'until docker exec test-db pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done'
 TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres uv run --locked pytest -m postgres
-docker stop test-db
+)
 ```
 
 ## Public contributions
@@ -41,3 +44,8 @@ the Git index for unexpected file types and common sensitive patterns.
 This heuristic cannot identify all private content. Review each change
 before pushing. CI runs without private inputs, scans captured build and
 test output and prints only status. Reproduce failures locally.
+
+The check covers the current index, excluding commit history. Inspect every
+commit before sharing a branch. If a credential is exposed, revoke or rotate
+it immediately. Removing the line in a later commit leaves the original
+value in history.

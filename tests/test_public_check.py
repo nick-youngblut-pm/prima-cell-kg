@@ -1,14 +1,20 @@
 import pytest
 
-from tools.public_check import safe_file, safe_text
+from tools.public_check import file_violation, violation
 
 
 @pytest.mark.parametrize(
     "name",
-    ["table." + "csv", "dataset." + "parquet", "private" + "/test.py", "." + "env"],
+    [
+        "review/report.md",
+        "table." + "csv",
+        "dataset." + "parquet",
+        "private" + "/test.py",
+        "." + "env",
+    ],
 )
 def test_block_artifacts(name: str) -> None:
-    assert not safe_file(name, b"example")
+    assert file_violation(name, b"example")
 
 
 @pytest.mark.parametrize(
@@ -23,13 +29,32 @@ def test_block_artifacts(name: str) -> None:
     ],
 )
 def test_block_output(data: bytes) -> None:
-    assert not safe_text(data)
+    assert violation(data)
 
 
 def test_allow_source() -> None:
-    assert safe_file("src/example.py", b"print('hello')")
+    assert file_violation("src/example.py", b"print(row.key)") is None
 
 
 def test_ignore_patterns_still_check_secrets() -> None:
-    assert safe_file(".gitignore", b"*." + b"csv\n")
-    assert not safe_file(".gitignore", b"ghp_" + b"x" * 36)
+    assert file_violation(".gitignore", b"*." + b"h5ad\n") is None
+    assert file_violation(".gitignore", b"ghp_" + b"x" * 36)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "DB_PASSWORD",
+        "PGPASSWORD",
+        "AWS_SECRET_ACCESS_KEY",
+        "HF_TOKEN",
+        "access_token",
+        "api-key",
+    ],
+)
+def test_config_and_output(key: str) -> None:
+    for value in (f"{key}=example", f'{{"{key}": "example"}}'):
+        assert violation(value.encode()) == "credential"
+        assert file_violation("settings.toml", value.encode()) == "credential"
+    assert violation(f"{key}=${{EXAMPLE}}".encode()) is None
+    assert violation(b"task-level-identifiers") is None

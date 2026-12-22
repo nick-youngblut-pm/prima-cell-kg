@@ -17,3 +17,7 @@ data/
 private/
 outputs/
 review/
+*.h5ad
+*.fastq
+*.bam
+*.rds
