@@ -1,4 +1,4 @@
--- Apply once in a transaction. The schema owner maintains the vocabulary.
+-- Working revision w003_identity. The schema owner maintains the vocabulary.
 CREATE SCHEMA kg;
 CREATE DOMAIN kg.label AS text CHECK (VALUE !~ '^[[:space:]]|[[:space:]]$' AND VALUE <> '');
 CREATE TYPE kg.kind AS ENUM (

@@ -382,3 +382,32 @@ def test_unknown_source_taxon(graph: Database) -> None:
             VALUES ('no-change','modifies',1,'protein',2,'protein','rest',false,'none',
                 'phosphorylation','native','isoform-1','S',52,'native')
         """)
+
+
+def test_seeded_identity_upgrade(db: Database) -> None:
+    from prima_cell_kg.rights import assess_rights
+    from prima_cell_kg.schema import upgrade, verify_revision
+    from tests.test_rights_postgres import ROOT, USE, decide, source, terms
+
+    upgrade(db, "working", "w002_rights")
+    source(db, "root")
+    terms(db, "root")
+    decide(db, "root")
+    assert assess_rights(db, ROOT, USE).allowed
+    install_identity(db)
+    db.execute("""INSERT INTO kg.entity(stable_id,kind,taxon,display_name)
+                  VALUES ('seed','gene',1,'seed')""")
+    install_identity(db)
+    assert verify_revision(db, "working", "w003_identity") == "w003_identity"
+    assert db.execute("SELECT artifact_id FROM source_release").fetchall() == [
+        ("root",)
+    ]
+    assert assess_rights(db, ROOT, USE).allowed
+    assert db.execute("SELECT stable_id FROM kg.entity").fetchall() == [("seed",)]
+    assert db.execute(
+        "SELECT to_regclass('kg.assertion_reverse') IS NOT NULL"
+    ).fetchone() == (True,)
+    rejects(
+        db,
+        "INSERT INTO kg.entity(stable_id,kind,display_name) VALUES ('bad','gene','bad')",
+    )

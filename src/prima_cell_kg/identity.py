@@ -1,12 +1,9 @@
 """Install the baseline graph vocabulary and identity constraints."""
 
-from importlib.resources import files
-
-import psycopg
+from prima_cell_kg.schema import Database, upgrade, verify_revision
 
 
-def install_identity(connection: psycopg.Connection[tuple[object, ...]]) -> None:
-    """Apply once on PostgreSQL 16 as the graph schema owner."""
-    script = files("prima_cell_kg").joinpath("migrations", "003_identity.sql")
-    with connection.transaction():
-        connection.execute(script.read_text(encoding="utf-8"))
+def install_identity(connection: Database) -> None:
+    """Upgrade an empty or rights-only working target to the identity revision."""
+    upgrade(connection, "working", "w003_identity")
+    verify_revision(connection, "working", "w003_identity")
