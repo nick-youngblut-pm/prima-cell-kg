@@ -1,6 +1,7 @@
 """Private configuration contract using only synthetic inputs."""
 
 import os
+import tomllib
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -47,10 +48,19 @@ def plan(settings: Path, pin: Path) -> dict[str, Any]:
     )
 
 
+def expected_logins(settings: Path) -> dict[str, str]:
+    accounts = tomllib.loads(settings.read_text())["accounts"]
+    return {duty: f"{account}@{PROJECT}.iam" for duty, account in accounts.items()}
+
+
 def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CLOUDSDK_CORE_PROJECT", "other-project")
     result = plan(settings, pin)
     assert result == plan(settings, pin)
+    assert result["service_accounts"] == {
+        duty: f"{login}.gserviceaccount.com"
+        for duty, login in expected_logins(settings).items()
+    }
     assert result["project"] == PROJECT
     assert result["project_flag"] == f"--project={PROJECT}"
     assert result["managed_credential"]["project"] == PROJECT
@@ -148,6 +158,7 @@ def test_no_plan_on_mismatch(
         ('"test-release-bucket"', '"test-staging-bucket"'),
         ('"sibling"', '"snapshot"'),
         ('"snapshot"', '"postgres"'),
+        ('"snapshot"', '"cloudsqladmin"'),
         ('"working"', '"template0"'),
         ('"authority"', '"template1"'),
         ('"snapshot"', '"a/b"'),
@@ -224,10 +235,7 @@ def test_database_grants(
         settings.read_text().replace(f'"{tier}"', f'"{db.info.dbname}"')
     )
     result = plan(settings, pin)
-    logins = {
-        k: v.removesuffix(".gserviceaccount.com")
-        for k, v in result["service_accounts"].items()
-    }
+    logins = expected_logins(settings)
     for login in logins.values():
         db.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(login)))
     db.execute("""
@@ -243,6 +251,12 @@ def test_database_grants(
     with pytest.raises(psycopg.errors.RaiseException), db.transaction():
         db.execute(scripts["working" if tier != "working" else "snapshot"])
     db.execute(scripts[tier])
+    if tier == "working":
+        for duty, login in logins.items():
+            assert db.execute(
+                "SELECT has_function_privilege(%s::name, 'publication.promote(text)'::regprocedure::oid, 'EXECUTE')",
+                (login,),
+            ).fetchone() == (duty == "publisher",)
     checks = [
         ("INSERT INTO staging.candidate VALUES (1)", "ingestion"),
         ("SELECT publication.promote('test')", "publisher"),

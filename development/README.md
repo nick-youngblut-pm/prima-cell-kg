@@ -73,8 +73,10 @@ contents, service keys or static database passwords in configuration or logs.
   for each account by removing the final `.gserviceaccount.com`.
 - Start with fresh, isolated databases closed to all workload traffic.
   Use independent administrators and non-workload owners. Remove PUBLIC
-  connect, temporary and create rights on every connectable database,
-  including maintenance and connectable template databases. Remove PUBLIC
+  connect, temporary and create rights on every administrator-managed database,
+  including maintenance and connectable template databases. Leave provider
+  system objects untouched. Reserve `cloudsqladmin` and verify denial for
+  every workload on any provider-managed database. Remove PUBLIC
   privileges on application schemas and functions. If the provider prevents
   isolation, hold activation and record the constraint.
   Inspect existing grants, inherited membership, role assumption, ownership,
@@ -88,8 +90,8 @@ contents, service keys or static database passwords in configuration or logs.
   with rollback on error. It cannot repair existing privileges. Keep network
   and login gates closed until all database and object checks pass.
 - In the separate authority database, an independent administrator installs
-  the versioned `001_authority.sql` once as dedicated owner through the
-  protected installer. Verify the migration version and script digest.
+  only approved protected Alembic revisions using the dedicated migration
+  role. Check the target database and verify the applied revision before use.
   Create the producer IAM database user solely to bind a login name and
   role ID. Grant it neither instance connection nor IAM login permissions
   nor database CONNECT. Verify actual connection attempts fail.
@@ -121,6 +123,12 @@ approved submitter, runtime identity, job and account-use grants, logging,
 registry pull and staging paths. Keep Batch closed until those bindings,
 paths, denials and accounting have been verified under its recovery plan.
 
+Release export and restoration checks also require separate approval.
+Keep publication closed until an isolated exporter has verified access to
+the frozen working view and a distinct export staging prefix. Assign and
+verify a restore checker before accepting a final manifest. The worker
+upload grants below cannot serve as export privileges.
+
 Use separate restricted buckets per audience and rights partition, uniform
 access and public access prevention. Restrict create and get to exact
 approved prefixes. For each bucket both operations require a literal
@@ -148,8 +156,10 @@ policy, target, region, identity, expected and observed outcome, audit
 reference and expiry. Mark each pending until observed. Stop on any failure,
 isolate the target, revoke bindings and drain sessions before investigating.
 
-1. **Accounting before dispatch.** Have the approver bind a finite scope,
-   policy, expiry and each reviewed route to the independent ledger. Compare
+1. **Accounting before dispatch.** Isolate destructive drills in separately
+   approved disposable verification scopes with unique synthetic receipt
+   namespaces and attempts. Never reuse operational receipts. Have the
+   approver bind a finite scope, policy, expiry and each reviewed route to the independent ledger. Compare
    stored units, ceilings, receipt sources and maximum ages with the plan.
    Exercise denial of direct writes to scope, caps, approvals, verdicts,
    reservations and receipts, and cross-duty calls under real logins.
@@ -162,6 +172,8 @@ isolate the target, revoke bindings and drain sessions before investigating.
    On false or uncertain commit, reconcile without resubmitting. Settle at
    READ COMMITTED. Expect `settled` then `replay` for identical receipts.
    Commit `conflict` or `overrun` to preserve the hold and stop work.
+   Confirm held scopes reject reservations. Independently verify a fresh
+   operational scope and all bounds before any real dispatch.
 2. **Every attempt, including smoke tests.** Enforce concurrency and attempt
    caps outside the agent. Reserve the full maximum before dispatch under a
    unique attempt. For Slurm multiply requested CPUs and GPUs by wall seconds
@@ -183,8 +195,10 @@ isolate the target, revoke bindings and drain sessions before investigating.
    issuer, audience and subject binding to the worker account. Test private
    routing for token exchange and scoped impersonation, and denial for a
    different cluster principal. Hold if keyless authentication is unavailable.
-   Within the VPC verify private SQL routing and DNS separately. Require
-   private API paths for staging reads by ingestion and publisher, release
+   Within the VPC verify private SQL routing and DNS separately. Each SQL
+   workload needs private HTTPS routes to the Cloud SQL Admin API and its
+   credential source for [connector authentication](https://docs.cloud.google.com/sql/docs/postgres/connect-connectors).
+   Require private API paths for staging reads by ingestion and publisher, release
    writes by publisher, release reads by builder and credential retrieval by
    ingestion. All paths remain pending. Deny other routes and
    model transfers by default. Verify rights including commercial use and
@@ -192,8 +206,10 @@ isolate the target, revoke bindings and drain sessions before investigating.
    worker upload and authorized reads by ingestion and publisher. Compare
    size and digest, verify wrong-prefix,
    wrong-identity, overwrite and delete denials, then arrange approved cleanup.
-4. **Connection.** From each approved origin verify private routing, encrypted
-   connector negotiation and `SELECT session_user, current_user, current_database()`.
+4. **Connection.** Test Admin API and credential access for approved SQL
+   identities and denials for others. From each approved origin verify
+   private routing, encrypted connector negotiation and
+   `SELECT session_user, current_user, current_database()`.
    Force a new physical connection after the original token expires in the
    same process. Verify automatic renewal without manually supplied credentials
    and confirm a revoked login fails. Test every allow and denial above with

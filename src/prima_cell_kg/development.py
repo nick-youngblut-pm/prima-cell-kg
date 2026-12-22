@@ -169,7 +169,9 @@ def development_plan(
     databases = _distinct(
         config["databases"], set(_CONNECTIONS), r"[a-z][a-z0-9_]{0,62}"
     )
-    if {"postgres", "template0", "template1"} & set(databases.values()):
+    if {"postgres", "template0", "template1", "cloudsqladmin"} & set(
+        databases.values()
+    ):
         raise ValueError("Application databases required")
     accounts = _distinct(config["accounts"], _ACCOUNTS, _PROJECT)
     logins = {duty: f"{account}@{project}.iam" for duty, account in accounts.items()}
