@@ -150,16 +150,21 @@ def test_access(logins: dict[str, Connection], scope: str) -> None:
     ).fetchall() == [(scope,)]
     with pytest.raises(errors.UniqueViolation):
         logins["approver"].execute(APPROVE, (scope,))
-    with pytest.raises(errors.InsufficientPrivilege):
-        producer.execute(
-            "UPDATE public.alembic_protected SET version_num = 'p000_base'"
-        )
     for duty in ("owner", "reviewer", "accountant", "approver"):
         with pytest.raises(errors.InsufficientPrivilege):
             producer.execute(
                 sql.SQL("SET ROLE {}").format(sql.Identifier(logins[duty].info.user))
             )
     for conn in (producer, reviewer, logins["approver"], logins["accountant"]):
+        if conn != producer:
+            assert (
+                verify_revision(conn, "protected", AUTHORITY_REVISION)
+                == AUTHORITY_REVISION
+            )
+        with pytest.raises(errors.InsufficientPrivilege):
+            conn.execute(
+                "UPDATE public.alembic_protected SET version_num = 'p000_base'"
+            )
         with pytest.raises(errors.InsufficientPrivilege):
             conn.execute("UPDATE authority.scope SET held = false")
         with pytest.raises(errors.InsufficientPrivilege):

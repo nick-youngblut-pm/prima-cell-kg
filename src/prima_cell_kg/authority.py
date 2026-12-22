@@ -11,7 +11,9 @@ def install_authority(
     connection: psycopg.Connection[tuple[object, ...]], *, protected_admin: str
 ) -> None:
     """Apply the protected revision and verify it on the owner's connection."""
-    upgrade(connection, "protected", AUTHORITY_REVISION, protected_admin=protected_admin)
+    upgrade(
+        connection, "protected", AUTHORITY_REVISION, protected_admin=protected_admin
+    )
     verify_revision(connection, "protected", AUTHORITY_REVISION)
 
 

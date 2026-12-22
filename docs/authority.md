@@ -45,7 +45,10 @@ only synthetic records in a disposable PostgreSQL 16 cluster.
    work they review. Enrolling a producer for attribution grants no
    privileges. Retired producer identities remain available for attribution.
    Enrollment binds the authenticated login by name and role OID.
-   Commit enrollment changes separately.
+   Commit enrollment changes separately. Approvers, accountants and
+   reviewers get read-only access to `public.alembic_protected`. Verify
+   the expected revision on each connection before use. Keep the public
+   schema readable to those roles and writable only by trusted owners.
 4. Repeat the role denials and accounting checks in
    [the CI fixture](../tests/test_authority.py) using disposable records and
    the target access controls. Adapt the checks to the independent environment.

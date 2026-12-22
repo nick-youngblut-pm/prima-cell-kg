@@ -21,7 +21,7 @@ uv run --locked pytest -m 'not postgres'
 
 ## PostgreSQL checks
 
-The [protected accounting](docs/authority.md) checks create separate logins
+The [protected accounting](docs/authority.md) role tests create separate logins
 and a database. They run only in GitHub Actions. A local pass skips those
 checks and does not validate the ledger.
 

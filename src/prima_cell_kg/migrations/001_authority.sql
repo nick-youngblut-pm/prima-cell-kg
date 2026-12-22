@@ -361,6 +361,7 @@ BEGIN
         RETURN;
     END IF;
     EXECUTE format('GRANT USAGE ON SCHEMA authority TO %I', login_name);
+    EXECUTE format('GRANT SELECT ON public.alembic_protected TO %I', login_name);
     CASE duty
         WHEN 'approver' THEN
             EXECUTE format('GRANT EXECUTE ON FUNCTION authority.approve_scope,
