@@ -46,11 +46,15 @@ CREATE TABLE kg.entity_mapping (
     origin kg.label NOT NULL,
     status text NOT NULL CHECK (status IN ('resolved','ambiguous','unmapped','unknown')),
     candidate_count integer NOT NULL DEFAULT 0,
+    entity_taxon_key integer,
+    CHECK ((entity_id IS NULL) = (entity_taxon_key IS NULL)),
+    CHECK (taxon_key = 0 OR entity_taxon_key IS NULL OR taxon_key = entity_taxon_key),
+    UNIQUE (identifier_id, mapping_release, entity_id),
     CHECK (CASE WHEN status = 'ambiguous' THEN candidate_count >= 2 ELSE candidate_count = 0 END),
     UNIQUE (identifier_id, mapping_release, kind, status),
     CHECK ((status = 'resolved') = (entity_id IS NOT NULL)),
     FOREIGN KEY (identifier_id, kind, taxon_key) REFERENCES kg.identifier (id, kind, taxon_key),
-    FOREIGN KEY (entity_id, kind, taxon_key) REFERENCES kg.entity (id, kind, taxon_key),
+    FOREIGN KEY (entity_id, kind, entity_taxon_key) REFERENCES kg.entity (id, kind, taxon_key),
     PRIMARY KEY (identifier_id, mapping_release),
     UNIQUE (identifier_id, mapping_release, status, kind, taxon_key)
 );
@@ -69,6 +73,10 @@ CREATE TABLE kg.mapping_candidate (
     FOREIGN KEY (entity_id, kind, candidate_taxon_key) REFERENCES kg.entity (id, kind, taxon_key),
     PRIMARY KEY (identifier_id, mapping_release, entity_id)
 );
+
+CREATE INDEX mapping_reverse ON kg.entity_mapping (entity_id, mapping_release)
+    WHERE entity_id IS NOT NULL;
+CREATE INDEX candidate_reverse ON kg.mapping_candidate (entity_id, mapping_release);
 
 -- Store only the canonical predicate. Its inverse is a traversal label.
 CREATE TABLE kg.predicate (
@@ -100,6 +108,7 @@ INSERT INTO kg.predicate VALUES
     ('co_regulated_with','co_regulated_with',true,'none'),
     ('physically_interacts_with','physically_interacts_with',true,'none'),
     ('member_of','has_member',false,'none'),
+    ('context_associated_with','associated_module',false,'none'),
     ('modifies','modified_by',false,'none'),
     ('regulates','regulated_by',false,'required'),
     ('inferred_to_regulate','inferred_to_be_regulated_by',false,'optional');
@@ -118,6 +127,8 @@ INSERT INTO kg.endpoint_rule VALUES
     ('member_of','protein','complex'),
     ('member_of','protein','pathway'),
     ('member_of','complex','pathway'),
+    ('context_associated_with','module','condition'),
+    ('context_associated_with','module','phenotype'),
     ('modifies','protein','protein'),
     ('regulates','protein','protein'),
     ('regulates','protein','gene'),
@@ -160,11 +171,13 @@ CREATE TABLE kg.assertion (
     CHECK (CASE WHEN predicate = 'modifies'
         THEN num_nonnulls(sequence_ref, residue, site, after_state, mechanism, target_state) = 6 AND target_state <> after_state
         ELSE num_nonnulls(sequence_ref, residue, site, after_state) = 0 END),
-    UNIQUE NULLS NOT DISTINCT (source_id, target_id, predicate, scope_id, sign,
+    UNIQUE NULLS NOT DISTINCT (source_id, predicate, target_id, scope_id, sign,
         mechanism, source_state, target_state, sequence_ref, residue, site, after_state)
 );
 CREATE INDEX assertion_reverse ON kg.assertion (target_id, predicate, source_id);
 
+-- Map an unchanged event in a later release to the same entity through
+-- kg.identifier and kg.entity_mapping. Changed content gets a new entity.
 CREATE TABLE kg.reaction (
     entity_id bigint PRIMARY KEY,
     kind kg.kind GENERATED ALWAYS AS ('reaction'::kg.kind) STORED,
@@ -190,16 +203,24 @@ CREATE TABLE kg.participant (
     compartment kg.label,
     identifier_id bigint,
     mapping_release kg.label,
-    mapping_status text CHECK (mapping_status IN ('ambiguous','unknown','unmapped')),
-    CHECK ((entity_id IS NOT NULL AND identifier_id IS NULL AND mapping_release IS NULL AND mapping_status IS NULL)
-        OR (entity_id IS NULL AND identifier_id IS NOT NULL AND mapping_release IS NOT NULL AND mapping_status IS NOT NULL)),
+    mapping_status text,
+    CHECK ((entity_id IS NOT NULL AND num_nonnulls(identifier_id, mapping_release, mapping_status) = 0)
+        OR (num_nonnulls(identifier_id, mapping_release, mapping_status) = 3
+            AND (mapping_status = 'resolved') = (entity_id IS NOT NULL))),
     FOREIGN KEY (identifier_id, mapping_release, kind, mapping_status)
         REFERENCES kg.entity_mapping (identifier_id, mapping_release, kind, status),
+    FOREIGN KEY (identifier_id, mapping_release, entity_id)
+        REFERENCES kg.entity_mapping (identifier_id, mapping_release, entity_id),
     CHECK (kind IN ('protein','complex','small_molecule','transcript','family')),
-    CHECK (role <> 'catalyst' OR kind IN ('protein','complex','transcript','family')),
-    UNIQUE NULLS NOT DISTINCT (reaction_id, entity_id, identifier_id, mapping_release,
-                               role, molecular_state, compartment)
+    CHECK (role <> 'catalyst' OR kind IN ('protein','complex','transcript','family'))
 );
+-- Crosswalk revisions and alias choice must never add participants.
+CREATE UNIQUE INDEX participant_entity ON kg.participant
+    (reaction_id, entity_id, role, molecular_state, compartment)
+    NULLS NOT DISTINCT WHERE entity_id IS NOT NULL;
+CREATE UNIQUE INDEX participant_identifier ON kg.participant
+    (reaction_id, identifier_id, role, molecular_state, compartment)
+    NULLS NOT DISTINCT WHERE identifier_id IS NOT NULL;
 CREATE INDEX participant_source ON kg.participant (identifier_id, mapping_release, reaction_id)
     WHERE identifier_id IS NOT NULL;
 CREATE INDEX participant_reverse ON kg.participant (entity_id, reaction_id);

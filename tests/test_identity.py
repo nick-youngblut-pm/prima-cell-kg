@@ -45,7 +45,7 @@ def test_alias_history(graph: Database) -> None:
         INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id,candidate_taxon_key)
         VALUES (1,'v1','protein',1,1,1), (1,'v1','protein',1,3,1);
         INSERT INTO kg.entity_mapping VALUES
-        (1,'protein',1,1,'v2','crosswalk','r2','resolved');
+        (1,'protein',1,1,'v2','crosswalk','r2','resolved',0,1);
         UPDATE kg.entity SET display_name = 'renamed' WHERE id = 1
     """)
     assert graph.execute("""
@@ -69,7 +69,7 @@ def test_alias_history(graph: Database) -> None:
         rejects(
             graph,
             """INSERT INTO kg.entity_mapping VALUES
-            (1,'protein',%s,%s,%s,'crosswalk','r1','resolved')""",
+            (1,'protein',%s,%s,%s,'crosswalk','r1','resolved',0,1)""",
             entity,
             taxon,
             version,
@@ -277,17 +277,17 @@ def test_unresolved_event_participant(graph: Database) -> None:
     graph.execute("""
         INSERT INTO kg.participant VALUES (5,NULL,'small_molecule','input',1,NULL,NULL,1,'v1','unmapped');
         INSERT INTO kg.entity_mapping VALUES
-        (1,'small_molecule',8,0,'v2','lookup','r2','resolved');
-        INSERT INTO kg.participant VALUES (9,8,'small_molecule','input',1,NULL,NULL);
+        (1,'small_molecule',8,0,'v2','lookup','r2','resolved',0,0);
+        INSERT INTO kg.participant VALUES (9,8,'small_molecule','input',1,NULL,NULL,1,'v2','resolved');
         SET CONSTRAINTS ALL IMMEDIATE
     """)
     assert graph.execute("""
-        SELECT entity_id,mapping_release FROM kg.participant ORDER BY reaction_id
-    """).fetchall() == [(None, "v1"), (8, None)]
+        SELECT entity_id,mapping_release FROM kg.participant WHERE identifier_id=1 ORDER BY reaction_id
+    """).fetchall() == [(None, "v1"), (8, "v2")]
 
     with pytest.raises(psycopg.errors.ForeignKeyViolation), graph.transaction():
         graph.execute("""INSERT INTO kg.participant VALUES
-            (9,NULL,'small_molecule','input',1,NULL,NULL,1,'v2','unmapped')""")
+            (9,NULL,'small_molecule','output',1,NULL,NULL,1,'v2','unmapped')""")
     graph.execute("""
         SET CONSTRAINTS ALL DEFERRED;
         INSERT INTO kg.entity(stable_id,kind,display_name) VALUES
@@ -295,7 +295,7 @@ def test_unresolved_event_participant(graph: Database) -> None:
         INSERT INTO kg.reaction(entity_id,namespace,source_release,original_id,event_type,inferred,
                                 participant_count,revision)
         VALUES (10,'one','r1','event','conversion',false,2,2);
-        INSERT INTO kg.participant VALUES (10,8,'small_molecule','input',1,NULL,NULL),
+        INSERT INTO kg.participant VALUES (10,8,'small_molecule','input',1,NULL,NULL,1,'v2','resolved'),
             (10,11,'family','catalyst',1,NULL,NULL);
         INSERT INTO kg.identifier(namespace, accession, source_release, kind, obsolete,revision)
         VALUES ('local','compound','r1','small_molecule',true,2);
@@ -372,6 +372,14 @@ def test_unknown_source_taxon(graph: Database) -> None:
         VALUES (1,'v1','protein',0,1,1), (1,'v1','protein',0,8,2);
         SET CONSTRAINTS ALL IMMEDIATE
     """)
+    graph.execute("""
+        INSERT INTO kg.entity_mapping VALUES
+        (1,'protein',8,0,'v2','crosswalk','r2','resolved',0,2)
+    """)
+    assert graph.execute("""
+        SELECT mapping_release, taxon_key, entity_taxon_key, entity_id
+        FROM kg.entity_mapping ORDER BY mapping_release
+    """).fetchall() == [("v1", 0, None, None), ("v2", 0, 2, 8)]
     assert graph.execute(
         "SELECT candidate_taxon_key FROM kg.mapping_candidate ORDER BY 1"
     ).fetchall() == [(1,), (2,)]
@@ -404,10 +412,100 @@ def test_seeded_identity_upgrade(db: Database) -> None:
     ]
     assert assess_rights(db, ROOT, USE).allowed
     assert db.execute("SELECT stable_id FROM kg.entity").fetchall() == [("seed",)]
-    assert db.execute(
-        "SELECT to_regclass('kg.assertion_reverse') IS NOT NULL"
-    ).fetchone() == (True,)
+    for index in ("assertion_reverse", "mapping_reverse", "candidate_reverse"):
+        assert db.execute(
+            "SELECT to_regclass(%s) IS NOT NULL", ("kg." + index,)
+        ).fetchone() == (True,)
     rejects(
         db,
         "INSERT INTO kg.entity(stable_id,kind,display_name) VALUES ('bad','gene','bad')",
+    )
+
+
+def test_crosswalk_correction_preserves_reaction_history(graph: Database) -> None:
+    graph.execute("""
+        INSERT INTO kg.entity(stable_id,kind,taxon,display_name) VALUES
+            ('corrected','reaction',1,'conversion'), ('other','protein',2,'p');
+        INSERT INTO kg.identifier(namespace,accession,source_release,kind,taxon) VALUES
+            ('local','p','r1','protein',1), ('local','evt','r2','reaction',1),
+            ('local','alias','r1','protein',1);
+        INSERT INTO kg.entity_mapping VALUES
+            (1,'protein',1,1,'v1','crosswalk','r1','resolved',0,1),
+            (1,'protein',3,1,'v2','crosswalk','r2','resolved',0,1),
+            (2,'reaction',5,1,'v1','unchanged','r2','resolved',0,1),
+            (3,'protein',1,1,'v1','crosswalk','r1','resolved',0,1);
+        INSERT INTO kg.reaction(entity_id,namespace,source_release,original_id,event_type,inferred,
+                                participant_count,revision) VALUES
+            (5,'local','r1','evt','conversion',false,1,1),
+            (8,'local','r2','evt','conversion',false,1,2);
+        INSERT INTO kg.participant VALUES
+            (5,1,'protein','input',1,NULL,NULL,1,'v1','resolved'),
+            (8,3,'protein','input',1,NULL,NULL,1,'v2','resolved');
+        SET CONSTRAINTS ALL IMMEDIATE
+    """)
+    assert graph.execute("""
+        SELECT r.source_release, r.revision, p.mapping_release, p.entity_id
+        FROM kg.reaction r JOIN kg.participant p ON r.entity_id=p.reaction_id
+        WHERE p.identifier_id=1 ORDER BY r.revision
+    """).fetchall() == [("r1", 1, "v1", 1), ("r2", 2, "v2", 3)]
+    assert graph.execute("""
+        SELECT entity_id FROM kg.entity_mapping WHERE identifier_id=2
+    """).fetchone() == (5,)
+    with pytest.raises(psycopg.errors.ForeignKeyViolation), graph.transaction():
+        graph.execute("""INSERT INTO kg.participant VALUES
+            (5,2,'protein','output',1,NULL,NULL,1,'v1','resolved')""")
+    with pytest.raises(psycopg.errors.UniqueViolation), graph.transaction():
+        graph.execute("""INSERT INTO kg.participant VALUES
+            (5,1,'protein','input',1,NULL,NULL,3,'v1','resolved')""")
+    with pytest.raises(psycopg.errors.CheckViolation), graph.transaction():
+        graph.execute("""INSERT INTO kg.entity_mapping VALUES
+            (1,'protein',9,1,'v3','crosswalk','r3','resolved',0,2)""")
+
+
+def test_same_unresolved_participant_across_releases(graph: Database) -> None:
+    graph.execute("""
+        INSERT INTO kg.identifier(namespace,accession,source_release,kind)
+        VALUES ('local','unknown','r1','family');
+        INSERT INTO kg.entity_mapping VALUES
+            (1,'family',NULL,0,'v1','lookup','r1','unknown'),
+            (1,'family',NULL,0,'v2','lookup','r2','unmapped');
+        INSERT INTO kg.reaction(entity_id,namespace,source_release,original_id,event_type,inferred,participant_count)
+        VALUES (5,'local','r1','evt','conversion',false,1);
+        INSERT INTO kg.participant VALUES (5,NULL,'family','input',1,NULL,NULL,1,'v1','unknown')
+    """)
+    with pytest.raises(psycopg.errors.UniqueViolation), graph.transaction():
+        graph.execute("""INSERT INTO kg.participant VALUES
+            (5,NULL,'family','input',1,NULL,NULL,1,'v2','unmapped')""")
+    graph.execute("SET CONSTRAINTS ALL IMMEDIATE")
+
+
+def test_context_association(graph: Database) -> None:
+    graph.execute("""INSERT INTO kg.entity(stable_id,kind,display_name)
+        VALUES ('module','module','module'), ('state','condition','state')""")
+    graph.execute(
+        EDGE,
+        (
+            "context",
+            "context_associated_with",
+            8,
+            "module",
+            9,
+            "condition",
+            False,
+            "none",
+            None,
+        ),
+    )
+    rejects(
+        graph,
+        EDGE,
+        "inverse",
+        "context_associated_with",
+        9,
+        "condition",
+        8,
+        "module",
+        False,
+        "none",
+        None,
     )
