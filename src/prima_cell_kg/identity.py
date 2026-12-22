@@ -4,5 +4,5 @@ from prima_cell_kg.schema import Database, ensure_working
 
 
 def install_identity(connection: Database) -> None:
-    """Upgrade an empty or rights-only working target to the identity revision."""
+    """Ensure at least the identity revision, preserving later packaged revisions."""
     ensure_working(connection, "w003_identity")

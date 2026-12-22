@@ -57,25 +57,29 @@ def classify(
     observation: Claim,
     *,
     exclusive: bool,
-    interval: tuple[float, float] | None = None,
+    null_interval: tuple[float, float] | None = None,
     equivalence: tuple[float, float] | None = None,
 ) -> Stance | None:
-    """Compare signed effects. None means a separate proposition, outside coverage."""
-    if equivalence is not None and interval is None:
+    """Compare signed effects. None means a separate proposition, outside coverage.
+
+    Supply null_interval only for a reported null test. Directional estimates
+    retain their confidence intervals separately from this comparison.
+    """
+    if equivalence is not None and null_interval is None:
         raise ValueError("equivalence requires an interval")
     if query.scope != observation.scope:
         return None
     if observation.sign != query.sign:
-        if exclusive is not True or interval is not None:
+        if exclusive is not True or null_interval is not None:
             return None
         if any(
             value.strip().casefold() in _MISSING for value in vars(query.scope).values()
         ):
             return None
         return Stance.OPPOSITION
-    if interval is None:
+    if null_interval is None:
         return Stance.SUPPORT
-    low, high = interval
+    low, high = null_interval
     if not (
         type(low) in (int, float)
         and type(high) in (int, float)
@@ -103,7 +107,7 @@ def classify(
 class Report:
     stable_id: str
     stance: Stance
-    # Canonical observation units after resolving experiment and sample aliases.
+    # Sample IDs supplied by the caller after canonical registration.
     # An empty set means independence could not be established.
     units: frozenset[str]
 
@@ -203,43 +207,42 @@ def load_reports(
 ) -> dict[str, Report]:
     """Resolve original samples for an already eligible selection, before comparison.
 
+    Require a statement timeout and one canonical registration per physical
+    sample. Record unresolved aliasing as unknown before selecting reports.
     Stances here refer to each report's own assertion. Apply the predicate's
     comparison rule before passing reports for one proposition to group_reports.
     """
+    if len(ids) > 10_000:
+        raise ValueError("report selection exceeds limit")
     revision = verify_ledger(connection)
     if revision in {"w002_rights", "w003_identity", "w004_context", "w005_lineage"}:
         raise RuntimeError("The working database needs the evidence revision")
     rows = connection.execute(
         """
-        WITH RECURSIVE selected AS (
-            SELECT id, stable_id, stance, independence, artifact_id FROM kg.evidence
-            WHERE stable_id = ANY(%s)
-        ), ancestors(evidence_id, artifact_id) AS (
-            SELECT id, artifact_id FROM selected WHERE independence = 'traceable'
-            UNION
-            SELECT a.evidence_id, d.parent_id FROM ancestors a
-            JOIN kg.derivation d ON d.child_id = a.artifact_id
-        ), origins AS (
-            SELECT DISTINCT a.evidence_id, es.sample_id
-            FROM ancestors a JOIN kg.artifact_experiment ae USING (artifact_id)
-            JOIN kg.experiment_sample es USING (experiment_id)
-        )
         SELECT e.stable_id, e.stance, e.independence, s.stable_id
-        FROM selected e LEFT JOIN origins o ON o.evidence_id = e.id
-        LEFT JOIN kg.sample s ON s.id = o.sample_id
-        WHERE (SELECT count(*) = 1 AND min(version_num) = %s FROM public.alembic_working)
+        FROM kg.evidence e
+        LEFT JOIN LATERAL unnest(e.experiment_ids) AS selected(label) ON true
+        LEFT JOIN kg.experiment x ON x.stable_id = selected.label
+        LEFT JOIN kg.experiment_sample es ON es.experiment_id = x.id
+        LEFT JOIN kg.sample s ON s.id = es.sample_id
+        WHERE e.stable_id = ANY(%s)
+          AND (SELECT count(*) = 1 AND min(version_num) = %s FROM public.alembic_working)
           AND NOT row_security_active('public.alembic_working')
           AND NOT row_security_active('kg.evidence')
           AND NOT row_security_active('kg.derivation')
           AND NOT row_security_active('kg.artifact_experiment')
+          AND NOT row_security_active('kg.experiment')
           AND NOT row_security_active('kg.experiment_sample')
           AND NOT row_security_active('kg.sample')
+        LIMIT 100001
         """,
         (sorted(ids), revision),
     )
     samples: dict[str, set[str]] = defaultdict(set)
     own: dict[str, Stance] = {}
-    for stable_id, stance, independence, sample in rows:
+    for index, (stable_id, stance, independence, sample) in enumerate(rows):
+        if index >= 100_000:
+            raise ValueError("resolved sample rows exceed limit")
         key = str(stable_id)
         own[key] = Stance(str(stance))
         if independence == "traceable":

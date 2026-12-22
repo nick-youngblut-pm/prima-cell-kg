@@ -7,6 +7,9 @@ or database just because its identifier differs.
 
 1. Store each report with its accession, artifact, locator, method,
    epistemic status, quality rule, own-claim stance and grouping reason.
+   Record the assessment under that rule as `pass`, `fail` or `unavailable`.
+   Keep the positive sample size when known and leave it null otherwise.
+   Only passing items are eligible for a vote.
    Keep the reporting release (`reporting_id`) separate from the artifact
    with the underlying observations (`artifact_id`). A locator belongs
    to one reporting release. Admission and snapshot selection must check
@@ -14,21 +17,34 @@ or database just because its identifier differs.
    through two releases never creates another vote.
    The stable ID identifies a report version. A reviewed correction can
    retain the same locator. Select only admitted versions at the requested
-   cutoff before grouping. Resolve the observation through its ancestors
-   to canonical sample IDs.
+   cutoff before grouping. Pin the exact experiment IDs in each traceable
+   report as a sorted, unique array. The insert trigger checks membership
+   in the observation ancestry and can fill an empty array only when that
+   ancestry has one experiment. A pool names every contributing experiment.
+   Register each physical sample once under the original study and model
+   subsequent deposits as derived artifacts. Mark unresolved cross-study
+   aliases as `unknown`. The loader uses the registered IDs directly.
    Repeated use of the same sample counts conservatively as one unit within
    an exact comparison, even under a different assay or analysis. A paper
    can contain several independent samples. Unavoidable ambiguity goes in
    `unknown` or `publication_only` and contributes coverage alone.
+   Leave both experiment arrays empty. A citation with no attributable
+   observations can use a reference artifact with zero experiments and
+   the publication ID. Retain all known sources needed for rights checks
+   independently of the absence of a vote.
 2. Compare signed observations only after resolving ordered endpoints,
    predicate, mechanism, molecular states, biological context, conditions
    and readout. A positive observation of inhibition supports inhibition.
    An opposite sign opposes a claim only under a reviewed rule declaring
    the two effects exclusive. Missing comparison details preclude sign
-   comparison. An interval qualifies as a null only when fully inside
+   comparison. Supply `classify(null_interval=...)` only for a reported
+   null test. Keep confidence intervals for directional results in the
+   evidence row without passing them to that argument. An interval qualifies as a null only when fully inside
    predefined equivalence bounds. Hypotheses carry no observed support.
 3. Group identical sets of samples. Prefer attributable subsets to a
-   pooled estimate. If the remaining minimal sets overlap, withhold both
+   pooled estimate even when the subset is inconclusive. Determine
+   independence before inspecting the direction of the result.
+   If the remaining minimal sets overlap, withhold both
    from voting until resolved. A lone pool contributes at most one vote.
    Keep every pool in provenance. Conflicting informative stances within
    one group yield one unresolved vote. Inconclusive reports alone receive
@@ -38,9 +54,15 @@ or database just because its identifier differs.
    withheld report, an intentionally loose upper limit. It never changes
    the voting denominator.
 
-Use the restricted working graph for origin resolution. A caller must
-supply an authorized set with complete lineage visibility. The recursive query starts from
-the selected reports and withholds results when row security could hide
-part of the lineage. Before a new import changes
-the unit rule, compare the proposed result with this baseline and freeze
+## Use the working graph
+
+Call `prima_cell_kg.evidence.install_evidence(connection)` to install at
+least `w006_evidence`. Supply a trusted connection with complete lineage
+visibility and a finite statement timeout for inserts and reads. Each
+insert traverses at most 1,000 artifacts and permits up to 1,000 distinct
+experiments. Call `load_reports(connection, ids)` on an authorized selection
+of up to 10,000 reports. It rejects more than 100,000 joined sample rows
+or incomplete visibility instead of returning partial groups. Apply the
+predicate comparison and call `group_reports` for one proposition at a time.
+Before changing the unit rule, compare results with this baseline and freeze
 a new version separately.

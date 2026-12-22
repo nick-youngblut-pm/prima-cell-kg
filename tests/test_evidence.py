@@ -47,18 +47,18 @@ def test_precision() -> None:
                 INHIBITION,
                 INHIBITION,
                 exclusive=True,
-                interval=(-extent, extent),
+                null_interval=(-extent, extent),
                 equivalence=(-0.1, 0.1),
             )
             == stance
         )
     assert (
-        classify(ACTIVATION, ACTIVATION, exclusive=True, interval=(-0.01, 0.01))
+        classify(ACTIVATION, ACTIVATION, exclusive=True, null_interval=(-0.01, 0.01))
         == Stance.INCONCLUSIVE
     )
     for invalid in [(0.5, -0.5), (nan, 0.1)]:
         with pytest.raises(ValueError):
-            classify(INHIBITION, INHIBITION, exclusive=True, interval=invalid)
+            classify(INHIBITION, INHIBITION, exclusive=True, null_interval=invalid)
 
 
 def test_grouping_is_order_independent() -> None:
@@ -118,6 +118,31 @@ def test_invalid_scope_and_precision_cannot_establish_a_vote() -> None:
     with pytest.raises(ValueError):
         classify(ACTIVATION, INHIBITION, exclusive=True, equivalence=(-1, 1))
     with pytest.raises(ValueError):
-        classify(ACTIVATION, ACTIVATION, exclusive=True, interval=(False, True))
+        classify(ACTIVATION, ACTIVATION, exclusive=True, null_interval=(False, True))
     with pytest.raises(ValueError):
         Report("id", Stance.SUPPORT, frozenset({" a"}))
+
+
+def test_inconclusive_subset_still_precedes_a_pool() -> None:
+    subset = Report("single", Stance.INCONCLUSIVE, frozenset({"a"}))
+    pooled = Report("pooled", Stance.SUPPORT, frozenset({"a", "b"}))
+    result = group_reports([pooled, subset])
+    assert result.groups == group_reports([subset]).groups
+    assert result.overlapping == ("pooled",)
+
+
+def test_null_test_outside_equivalence_is_not_directional() -> None:
+    assert (
+        classify(
+            ACTIVATION,
+            ACTIVATION,
+            exclusive=True,
+            null_interval=(0.5, 0.9),
+            equivalence=(-0.1, 0.1),
+        )
+        == Stance.INCONCLUSIVE
+    )
+    assert (
+        classify(INHIBITION, ACTIVATION, exclusive=True, null_interval=(0.5, 0.9))
+        is None
+    )

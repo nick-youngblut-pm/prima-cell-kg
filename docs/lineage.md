@@ -9,12 +9,12 @@ writers and auditors with full visibility, including read access to
 ## Load a complete graph
 
 Use an existing PostgreSQL database and the working migration role.
-`prima_cell_kg.lineage.install_lineage(connection)` runs Alembic through
-`w005_lineage` and verifies that revision. It follows `w004_context` and
+`prima_cell_kg.lineage.install_lineage(connection)` guarantees at least
+`w005_lineage` and verifies the installed revision. It follows `w004_context` and
 uses the [rights ledger](rights.md) in `public`. Restore a previous database
 if you need to revert. The migration has no destructive downgrade.
-Context installation on an already upgraded working database preserves its
-revision. Use `READ COMMITTED` for context writes. They share the migration
+The identity, context, lineage and [evidence](grouping.md) installers all
+preserve newer packaged working revisions. Use `READ COMMITTED` for context writes. They share the migration
 lock through the end of the transaction.
 
 1. Supply namespaced study and sample accessions and publication identifiers.
