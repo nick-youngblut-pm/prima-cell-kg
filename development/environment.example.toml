@@ -1,0 +1,51 @@
+# Copy outside the checkout. Blank names and zero limits fail validation.
+environment = "development"
+project = ""
+region = "" # common Cloud SQL, storage, registry and Batch region
+worker_region = "" # external cluster
+network = ""
+instance = ""
+staging_bucket = ""
+release_bucket = ""
+retention_seconds = 0
+registry = ""
+managed_credential_version = 0
+managed_credential_name = ""
+max_parallel_jobs = 0
+max_attempts = 0
+
+[databases]
+working = ""
+authority = ""
+snapshot = ""
+sibling = "" # second isolated generation for denial testing
+
+# Distinct service account IDs, without domains
+[accounts]
+producer = ""
+ingestion = ""
+reviewer = ""
+approver = ""
+accountant = ""
+publisher = ""
+builder = ""
+reader = ""
+sibling_reader = ""
+provisioner = ""
+
+# Proposed bounds only. Approval belongs in the independent store.
+[slurm]
+cpu_seconds = 0
+gpu_seconds = 0
+source_id = ""
+max_age_seconds = 0
+
+[batch]
+usd_micros = 0
+source_id = ""
+max_age_seconds = 0
+
+[model]
+tokens = 0
+source_id = ""
+max_age_seconds = 0
