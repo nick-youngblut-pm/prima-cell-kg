@@ -26,6 +26,7 @@ from prima_cell_kg.checkpoint import (
     MemoryStore,
     Notes,
 )
+from prima_cell_kg.images import ContainerImage
 from prima_cell_kg.operations import IntegrityChecks, ReleaseProfile
 from prima_cell_kg.unattended import (
     Connection,
@@ -73,7 +74,7 @@ OUTPUT = b"synthetic release manifest"
 DIGEST = sha256(OUTPUT).hexdigest()
 
 
-def recorded(attempt: Attempt) -> Recorded:
+def recorded(attempt: Attempt, container: ContainerImage) -> Recorded:
     work = attempt.intent.work
     assert work.batch is not None
     return Recorded(
@@ -85,21 +86,23 @@ def recorded(attempt: Attempt) -> Recorded:
         work.route,
         attempt.state,
         attempt.output_digest,
+        container,
     )
 
 
 @dataclass
 class BatchEvidence:
     probe: Probe
+    saved_container: ContainerImage
     matches: tuple[Observation, ...] = ()
     slurm: SlurmResult | None = None
     nonexecution: Job | None = None
 
-    def binding(self) -> tuple[BatchTarget, str, str, Amount, int]:
+    def binding(self) -> tuple[BatchTarget, ContainerImage, str, Amount, int]:
         probe = self.probe
         return (
             BatchTarget(probe.project, probe.region),
-            probe.image,
+            probe.container,
             probe.request_digest,
             Amount(probe.maximum_usd_micros),
             330,  # Independently modeled 300 seconds plus startup.
@@ -107,19 +110,24 @@ class BatchEvidence:
 
     def __call__(self, attempt: Attempt) -> tuple[str, str | None]:
         if attempt.state == "cancelled":
-            expected = recorded(attempt).bind(self.probe)
+            expected = recorded(attempt, self.saved_container).bind(self.probe)
             if self.matches or self.nonexecution != expected:
                 raise ValueError("unverified Batch cancellation")
             return "cancelled", None
         if self.nonexecution is not None:
             raise ValueError("execution conflicts with nonexecution evidence")
-        result = inspect(self.probe, recorded(attempt), self.matches, slurm=self.slurm)
+        result = inspect(
+            self.probe,
+            recorded(attempt, self.saved_container),
+            self.matches,
+            slurm=self.slurm,
+        )
         return result.state, result.output_digest
 
 
 @pytest.fixture
 def evidence(example: tuple[Schedule, Probe]) -> BatchEvidence:
-    return BatchEvidence(example[1])
+    return BatchEvidence(example[1], example[0].container)
 
 
 @pytest.fixture
@@ -231,7 +239,9 @@ def test_lost_ack_and_delayed_billing(
         1,
     )
     backend.jobs.append(job)
-    saved_probe = recorded(saved.attempts[0])
+    saved_probe = recorded(
+        saved.attempts[0], saved.run.require_container(schedule.controls.target)
+    )
     bound = saved_probe.bind(probe)
     evidence.matches = (Observation(bound, "pending", "example-log"),)
     current = broker.recover(broker.read(current.lease))
@@ -281,7 +291,10 @@ def test_probe_blocks_recovery_and_new_work(
     store, backend, current = begin(ledger)
     current = store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
     probe = evidence.probe
-    bound = recorded(current.manifest.attempts[0]).bind(probe)
+    bound = recorded(
+        current.manifest.attempts[0],
+        current.manifest.run.require_container(ledger.schedule.controls.target),
+    ).bind(probe)
     if problem == "nonexecution":
         evidence.nonexecution = bound
     if problem == "identity":
@@ -318,7 +331,7 @@ def test_enforcement_must_cover_billable_duration(ledger: ScheduledAccounting) -
     ).fetchone() == (0, 0, 0)
 
 
-@pytest.mark.parametrize("mismatch", ["cost", "duration", "image"])
+@pytest.mark.parametrize("mismatch", ["cost", "duration", "image", "conversion"])
 def test_probe_cannot_use_a_mismatched_grant(
     mismatch: str,
     example: tuple[Schedule, Probe],
@@ -333,8 +346,21 @@ def test_probe_cannot_use_a_mismatched_grant(
         changed = replace(schedule, tasks=(*others, low))
     elif mismatch == "duration":
         changed = replace(schedule, tasks=(*others, replace(task, max_seconds=300)))
+    elif mismatch == "conversion":
+        changed = replace(
+            schedule,
+            container=replace(schedule.container, squashfs="sha256:" + "0" * 64),
+        )
     else:
-        changed = replace(schedule, image="0" * 64)
+        changed = replace(
+            schedule,
+            container=replace(
+                schedule.container,
+                reference=schedule.container.reference.split("@")[0]
+                + "@sha256:"
+                + "0" * 64,
+            ),
+        )
     ledger = approved(changed, logins, evidence)
     store, backend, current = begin(ledger)
     with pytest.raises(Hold, match="bound mismatch"):
@@ -352,7 +378,10 @@ def test_batch_cancellation_needs_independent_nonexecution(
 ) -> None:
     store, backend, current = begin(ledger)
     current = store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
-    job = recorded(current.manifest.attempts[0]).bind(evidence.probe)
+    job = recorded(
+        current.manifest.attempts[0],
+        current.manifest.run.require_container(ledger.schedule.controls.target),
+    ).bind(evidence.probe)
     backend.jobs.clear()
     settle(ledger, job.attempt_id, 0, cancelled=True)
     with pytest.raises(Hold, match="Batch evidence"):
@@ -431,7 +460,10 @@ def test_active_probe_keeps_its_original_deadline(
     tight = replace(ledger, meters=(replace(batch, enforced_until=now + 350), *others))
     store, _, current = begin(tight, lambda: now)
     current = store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
-    job = recorded(current.manifest.attempts[0]).bind(evidence.probe)
+    job = recorded(
+        current.manifest.attempts[0],
+        current.manifest.run.require_container(ledger.schedule.controls.target),
+    ).bind(evidence.probe)
     evidence.matches = (Observation(job, "pending", "example-log"),)
     now += 40
     active = store.recover(current).manifest

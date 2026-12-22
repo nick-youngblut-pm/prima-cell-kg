@@ -28,10 +28,11 @@ capability. Stop at a proposal for any live action.
    needed for the probe image, isolated work volume and restricted logging.
    Verify effective permissions, including denial of submission, account
    administration, graph and release access. A distinct name proves no grant.
-3. Require a verified Linux amd64 conversion. Supply the approved OCI
-   platform digest independently and pass the `Conversion` fields
-   `oci_manifest`, `recipe` and `squashfs` after byte verification. The
-   image must be named `probe` in the planned registry. Pin the successful
+3. Require a verified Linux amd64 conversion. Pass the independently
+   approved full Google Artifact Registry (GAR) platform reference as
+   `approved_reference` and the [verified conversion](../../../containers/README.md)
+   as `conversion`. Check the actual Batch job image against the exact GAR
+   reference on submission and recovery. Pin the successful
    second-phase Slurm job ID. Use its verified input `v1 10\n` (one LF)
    as `/work/checkpoint` on a fresh isolated volume. Run the same image
    default command once. Keep the volume private and preserve the output.
@@ -48,7 +49,7 @@ capability. Stop at a proposal for any live action.
    takeover. Recheck authority, lease and confirmed independent reservation
    at acceptance. Only the current holder may submit. Project the saved attempt
    into `Recorded` using the target, intent UUID, saved job ID, work digest,
-   route, state and output digest. `Recorded.bind(probe)` checks the expected
+   route, state, output digest and the saved run’s `ContainerImage`. `Recorded.bind(probe)` checks the expected
    identity. Never synthesize a missing saved ID from an observation.
 
 ## Inspect without submitting

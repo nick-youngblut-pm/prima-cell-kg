@@ -14,6 +14,8 @@ from threading import Lock
 from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
+from prima_cell_kg.images import ContainerImage
+
 Route = Literal["slurm", "batch", "model"]
 State = Literal["pending", "running", "succeeded", "failed", "unknown", "cancelled"]
 Reservation = Literal["absent", "reserved", "cancelled"]
@@ -41,6 +43,19 @@ class Run:
     input_digests: tuple[str, ...]
     revision: str
     image_digest: str
+    # Model-only work does not require a converter or a container job.
+    container: ContainerImage | None = None
+
+    def require_container(self, target: "BatchTarget | None" = None) -> ContainerImage:
+        image = self.container
+        if (
+            not isinstance(image, ContainerImage)
+            or image.oci_manifest != "sha256:" + self.image_digest
+        ):
+            raise Hold("missing or inconsistent container pin")
+        if target and not image.matches_target(target.project, target.region):
+            raise Hold("container target mismatch")
+        return image
 
 
 @dataclass(frozen=True)
@@ -385,6 +400,8 @@ class MemoryAccounting:
             _require(
                 (work.batch is not None) == (work.route == "batch"), "invalid target"
             )
+            if work.route in ("slurm", "batch"):
+                run.require_container(work.batch)
             if work.batch:
                 _require(
                     bool(work.batch.project.strip() and work.batch.region.strip()),

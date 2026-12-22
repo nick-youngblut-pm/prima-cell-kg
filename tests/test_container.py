@@ -12,6 +12,7 @@ import pytest
 
 from containers.probe import probe
 from containers.provenance import Conversion
+from prima_cell_kg.images import ContainerImage
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -100,18 +101,28 @@ def test_conversion_requires_exact_artifacts(tmp_path: Path) -> None:
     manifest.write_bytes(b"platform")
     recipe.write_bytes(b"tool and settings")
     squashfs.write_bytes(b"converted")
-    record = Conversion(sha(b"platform"), sha(b"tool and settings"), sha(b"converted"))
+    reference = "region-docker.pkg.dev/example/registry/probe@" + sha(b"platform")
+    image = ContainerImage(reference, sha(b"tool and settings"), sha(b"converted"))
+    record = Conversion(image)
 
     def verify(approved: str) -> None:
-        record.verify(
-            approved_oci=approved, manifest=manifest, recipe=recipe, squashfs=squashfs
+        assert (
+            record.verify(
+                approved_reference=approved,
+                manifest=manifest,
+                recipe=recipe,
+                squashfs=squashfs,
+            )
+            == image
         )
 
-    verify(sha(b"platform"))
-    unrelated = replace(record, oci_manifest=sha(b"unrelated"))
+    verify(reference)
+    unrelated = Conversion(
+        replace(image, reference=reference.replace("probe@", "other@"))
+    )
     with pytest.raises(ValueError, match="OCI manifest mismatch"):
         unrelated.verify(
-            approved_oci=sha(b"platform"),
+            approved_reference=reference,
             manifest=manifest,
             recipe=recipe,
             squashfs=squashfs,
@@ -123,8 +134,8 @@ def test_conversion_requires_exact_artifacts(tmp_path: Path) -> None:
         original = path.read_bytes()
         path.write_bytes(original + b"!")
         with pytest.raises(ValueError):
-            verify(sha(b"platform"))
+            verify(reference)
         path.write_bytes(original)
     squashfs.unlink()
     with pytest.raises(FileNotFoundError):
-        verify(sha(b"platform"))
+        verify(reference)

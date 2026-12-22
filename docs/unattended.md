@@ -11,13 +11,16 @@ passing [synthetic calibration](calibration.md).
 [The fixture](../tests/test_unattended.py) takes route limits, the protected
 revision, Batch target, concurrent job cap and attempts per work item
 (including the first) from a verified [development plan](../development/README.md).
-The independent operator pins the objective, inputs, software and image,
+The independent operator pins the objective, inputs, software and
+[image and conversion record](../containers/README.md),
 each operation's data class, destination, exact request digest, maximum
 charge, billable duration and attempts. The optional publication scope
 identifies the export task, release, audience, purpose and expected catalog
 generation. Omitting it disables requests.
 
-1. Compute `Schedule.scope_id` from the configuration. Derive the policy
+1. Compute `Schedule.scope_id` from the configuration. The second version
+   of this identifier covers the full image and both conversion digests.
+   Require fresh approval for an older schedule. Derive the policy
    version using that scope ID if needed. The independent approver records
    **both** in the [protected ledger](authority.md), with an expiry and
    explicit limits for each route. For a contributing admission use that
@@ -52,7 +55,7 @@ generation. Omitting it disables requests.
    scope. If acceptance is too late, hold the reservation. At expiry,
    reconcile and settle outstanding charges independently outside this helper.
    The Batch inspector checks the project and region, pinned private
-   Artifact Registry image, request digest, price and duration before
+   Artifact Registry image, conversion digests, request digest, price and duration before
    reservation and again during reconciliation.
 4. After interruption, reload by run ID and reconcile under a new lease.
    Stop on missing history, unknown outcomes or lapsed enforcement. Keep

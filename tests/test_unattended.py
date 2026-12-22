@@ -53,7 +53,7 @@ def example(settings: Path, pin: Path) -> tuple[Schedule, Probe]:
         objective="Rehearse release request",
         inputs=("d" * 64,),
         revision="example",
-        image=probe.image.split("@sha256:")[1],
+        container=probe.container,
         session=uuid4(),
         acceptance_seconds=10,
         main_cap=5,
@@ -83,6 +83,9 @@ def test_scope_commits_to_destinations_and_review(
     first, *rest = schedule.tasks
     for changed in (
         replace(schedule, publication=None),
+        replace(
+            schedule, container=replace(schedule.container, recipe="sha256:" + "1" * 64)
+        ),
         replace(schedule, publication=replace(PUBLISH, purpose="other")),
         replace(schedule, tasks=(replace(first, destination="other"), *rest)),
         replace(schedule, tasks=(replace(first, data_class="other"), *rest)),
@@ -95,6 +98,13 @@ def test_scope_commits_to_destinations_and_review(
 
 def test_unbounded_work(example: tuple[Schedule, Probe]) -> None:
     schedule, _ = example
+    with pytest.raises(Hold, match="image target"):
+        replace(
+            schedule,
+            controls=replace(
+                schedule.controls, registry=schedule.controls.registry + "-other"
+            ),
+        )
     with pytest.raises(Hold, match="delegate"):
         replace(schedule, delegate_caps=())
     with pytest.raises(ValueError):
