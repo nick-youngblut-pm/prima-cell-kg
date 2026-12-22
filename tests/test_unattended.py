@@ -1,0 +1,108 @@
+"""One synthetic schedule using the development and Batch contracts."""
+
+from dataclasses import replace
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from prima_cell_kg.authority import (
+    AUTHORITY_REVISION,
+    batch_bound,
+    model_bound,
+    slurm_bound,
+)
+from prima_cell_kg.checkpoint import Amount, Grant, Hold, Work
+from prima_cell_kg.unattended import Controls, Publication, Schedule, Task
+from tests import test_development
+from tests.test_batch_handoff import plan as batch_plan
+from tests.test_operations import CANDIDATE
+from tools.batch_handoff import Probe
+
+pin = test_development.pin
+settings = test_development.settings
+
+PUBLISH = Publication("export", CANDIDATE, "internal", "rehearsal", 2)
+EXPORT = Work("export", "slurm", "a" * 64)
+SECOND = Work("second", "slurm", "b" * 64)
+
+
+@pytest.fixture
+def example(settings: Path, pin: Path) -> tuple[Schedule, Probe]:
+    settings.write_text(
+        settings.read_text()
+        .replace("usd_micros = 10", "usd_micros = 1000")
+        .replace("max_parallel_jobs = 10", "max_parallel_jobs = 1")
+        .replace("max_attempts = 10", "max_attempts = 2")
+        .replace("max_age_seconds = 10", "max_age_seconds = 120")
+    )
+    pin.write_text(pin.read_text().replace("p000_base", AUTHORITY_REVISION))
+    development = test_development.plan(settings, pin)
+    controls = Controls.from_plan(development)
+    cost = Amount(
+        *batch_bound(seconds=300, micros_per_second=2, fixed_micros=30, tries=1)
+    )
+    probe = batch_plan(development=development, maximum_usd_micros=cost.units)
+    batch = Work("probe", "batch", probe.request_digest, controls.target)
+    overhead = Grant(
+        Work("session", "model", "c" * 64), Amount(*model_bound(5, 2, 3)), 1
+    )
+    compute = Amount(*slurm_bound(cpus=2, gpus=1, seconds=3))
+    return Schedule(
+        run_id=uuid4().hex,
+        objective="Rehearse release request",
+        inputs=("d" * 64,),
+        revision="example",
+        image="e" * 64,
+        session=uuid4(),
+        main_cap=5,
+        delegate_caps=(2, 3),
+        tasks=(
+            Task(overhead, "synthetic", "example-model"),
+            Task(Grant(EXPORT, compute, 2), "synthetic", "staging"),
+            Task(Grant(SECOND, compute, 1), "synthetic", "staging"),
+            Task(Grant(batch, cost, 1), "synthetic", "volume"),
+        ),
+        controls=controls,
+        publication=PUBLISH,
+    ), probe
+
+
+def test_scope_commits_to_destinations_and_review(
+    example: tuple[Schedule, Probe],
+) -> None:
+    schedule, _ = example
+    first, *rest = schedule.tasks
+    for changed in (
+        replace(schedule, publication=None),
+        replace(schedule, publication=replace(PUBLISH, purpose="other")),
+        replace(schedule, tasks=(replace(first, destination="other"), *rest)),
+        replace(schedule, tasks=(replace(first, data_class="other"), *rest)),
+        replace(schedule, controls=replace(schedule.controls, max_parallel_jobs=2)),
+    ):
+        assert changed.scope_id != schedule.scope_id
+    with pytest.raises(Hold):
+        schedule.grant(replace(EXPORT, request_digest="0" * 64))
+
+
+def test_unbounded_work(example: tuple[Schedule, Probe]) -> None:
+    schedule, _ = example
+    with pytest.raises(Hold, match="delegate"):
+        replace(schedule, delegate_caps=())
+    with pytest.raises(ValueError):
+        replace(schedule, main_cap=0)
+    controls = schedule.controls
+    with pytest.raises(Hold):
+        replace(schedule, controls=replace(controls, max_attempts=1))
+    with pytest.raises(Hold):
+        replace(schedule, controls=replace(controls, max_parallel_jobs=0))
+    with pytest.raises(Hold):
+        replace(schedule, controls=replace(controls, limits=controls.limits[1:]))
+    *others, batch = schedule.tasks
+    for invalid in (
+        replace(batch.grant, maximum=Amount(0)),
+        replace(batch.grant, max_attempts=2),
+        replace(batch.grant, work=replace(batch.grant.work, batch=None)),
+    ):
+        with pytest.raises(Hold):
+            replace(schedule, tasks=(*others, replace(batch, grant=invalid)))
