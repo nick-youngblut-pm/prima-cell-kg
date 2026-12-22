@@ -53,7 +53,8 @@ def example(settings: Path, pin: Path) -> tuple[Schedule, Probe]:
         objective="Rehearse release request",
         inputs=("d" * 64,),
         revision="example",
-        image=probe.image.split("@sha256:")[1],
+        image=probe.container.oci_manifest.removeprefix("sha256:"),
+        container=probe.container,
         session=uuid4(),
         acceptance_seconds=10,
         main_cap=5,
@@ -78,11 +79,15 @@ def test_scope_commits_to_destinations_and_review(
     example: tuple[Schedule, Probe],
 ) -> None:
     schedule, _ = example
+    assert schedule.container is not None
     reordered = replace(schedule.controls, limits=schedule.controls.limits[::-1])
     assert replace(schedule, controls=reordered).scope_id == schedule.scope_id
     first, *rest = schedule.tasks
     for changed in (
         replace(schedule, publication=None),
+        replace(
+            schedule, container=replace(schedule.container, recipe="sha256:" + "1" * 64)
+        ),
         replace(schedule, publication=replace(PUBLISH, purpose="other")),
         replace(schedule, tasks=(replace(first, destination="other"), *rest)),
         replace(schedule, tasks=(replace(first, data_class="other"), *rest)),
@@ -93,8 +98,38 @@ def test_scope_commits_to_destinations_and_review(
         schedule.grant(replace(EXPORT, request_digest="0" * 64))
 
 
+def test_only_model_work_may_omit_the_conversion(
+    example: tuple[Schedule, Probe],
+) -> None:
+    schedule, _ = example
+    model, slurm, _, batch = schedule.tasks
+    for task in (slurm, batch):
+        with pytest.raises(Hold, match="image target"):
+            replace(schedule, tasks=(model, task), publication=None, container=None)
+    with pytest.raises(Hold, match="image target"):
+        replace(schedule, image="0" * 64)
+    run = replace(schedule, tasks=(model,), publication=None, container=None).run(
+        "policy"
+    )
+    assert run.container is None and run.image_digest == schedule.image
+
+
 def test_unbounded_work(example: tuple[Schedule, Probe]) -> None:
     schedule, _ = example
+    with pytest.raises(Hold, match="image target"):
+        replace(
+            schedule,
+            controls=replace(
+                schedule.controls, registry=schedule.controls.registry + "-other"
+            ),
+        )
+    with pytest.raises(Hold, match="image target"):
+        replace(
+            schedule,
+            controls=replace(
+                schedule.controls, registry=schedule.controls.registry.rsplit("/", 1)[0]
+            ),
+        )
     with pytest.raises(Hold, match="delegate"):
         replace(schedule, delegate_caps=())
     with pytest.raises(ValueError):

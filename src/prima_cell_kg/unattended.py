@@ -36,6 +36,7 @@ from prima_cell_kg.checkpoint import (
     Run,
     Work,
 )
+from prima_cell_kg.images import ContainerImage
 from prima_cell_kg.operations import IntegrityChecks, ReleaseProfile, compare_releases
 from prima_cell_kg.schema import verify_revision
 
@@ -152,6 +153,7 @@ class Schedule:
     tasks: tuple[Task, ...]
     controls: Controls
     publication: Publication | None = None
+    container: ContainerImage | None = None
 
     @property
     def scope_id(self) -> str:
@@ -163,7 +165,7 @@ class Schedule:
             sort_keys=True,
             separators=(",", ":"),
         )
-        return sha256(b"schedule-v1\0" + config.encode()).hexdigest()
+        return sha256(b"schedule-v2\0" + config.encode()).hexdigest()
 
     def run(self, policy: str) -> Run:
         # The policy can itself include scope_id. The ledger checks both.
@@ -176,6 +178,7 @@ class Schedule:
             self.inputs,
             self.revision,
             self.image,
+            self.container,
         )
 
     def task(self, work: Work) -> Task:
@@ -200,6 +203,19 @@ class Schedule:
             "invalid session attempt",
         )
         _require(_positive(self.acceptance_seconds), "invalid dispatch window")
+        if self.container is not None or any(
+            t.grant.work.route != "model" for t in self.tasks
+        ):
+            _require(
+                isinstance(self.container, ContainerImage)
+                and self.container.oci_manifest == "sha256:" + self.image
+                and self.container.matches_target(
+                    self.controls.target.project, self.controls.target.region
+                )
+                and self.container.reference.rsplit("/", 1)[0]
+                == self.controls.registry,
+                "invalid image target",
+            )
         names = {t.grant.work.name for t in self.tasks}
         digests = {t.grant.work.request_digest for t in self.tasks}
         _require(len(names) == len(digests) == len(self.tasks), "duplicate work")
@@ -280,7 +296,7 @@ class Meter:
 class BatchInspector(Protocol):
     """Trusted offline adapter over a verified probe and independent observations."""
 
-    def binding(self) -> tuple[BatchTarget, str, str, Amount, int]:
+    def binding(self) -> tuple[BatchTarget, ContainerImage, str, Amount, int]:
         """Return target, pinned image, request digest, all-in cost and duration."""
         ...
 
@@ -394,14 +410,11 @@ class ScheduledAccounting:
         inspector = self.inspect_batch
         if inspector is None:
             raise Hold("missing Batch inspector")
-        expected_image = (
-            f"{self.schedule.controls.registry}/probe@sha256:{self.schedule.image}"
-        )
         _require(
             inspector.binding()
             == (
                 work.batch,
-                expected_image,
+                self.schedule.container,
                 work.request_digest,
                 self.schedule.grant(work).maximum,
                 self.schedule.task(work).max_seconds,

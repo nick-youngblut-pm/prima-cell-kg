@@ -12,6 +12,8 @@ from hashlib import sha256
 from typing import Any
 from uuid import UUID
 
+from prima_cell_kg.images import ContainerImage
+
 _CHECKPOINT = b"v1 10\n"
 _RESULT = b"sum=55"
 _NAME = r"[a-z][a-z0-9-]{0,61}[a-z0-9]"
@@ -42,6 +44,10 @@ class Probe:
     maximum_usd_micros: int
 
     @property
+    def container(self) -> ContainerImage:
+        return ContainerImage(self.image, self.recipe, self.squashfs)
+
+    @property
     def request_digest(self) -> str:
         # Internal contract, not a provider payload. Run the image default
         # command against the verified second-phase input on a private volume.
@@ -70,10 +76,8 @@ def plan_probe(
     *,
     owner_project: str,
     worker: str,
-    approved_oci: str,
-    oci_manifest: str,
-    recipe: str,
-    squashfs: str,
+    approved_reference: str,
+    conversion: ContainerImage,
     slurm_job_id: str,
     maximum_usd_micros: int,
 ) -> Probe:
@@ -101,10 +105,9 @@ def plan_probe(
     )
     _require(
         _matches("[1-9][0-9]*", slurm_job_id)
-        and oci_manifest == approved_oci
-        and all(
-            _matches("sha256:[0-9a-f]{64}", d) for d in (approved_oci, recipe, squashfs)
-        ),
+        and isinstance(conversion, ContainerImage)
+        and conversion.reference == approved_reference
+        and approved_reference.startswith(f"{registry}/"),
         "conversion mismatch",
     )
     _require(
@@ -119,9 +122,9 @@ def plan_probe(
         region,
         network,
         worker,
-        f"{registry}/probe@{approved_oci}",
-        recipe,
-        squashfs,
+        conversion.reference,
+        conversion.recipe,
+        conversion.squashfs,
         slurm_job_id,
         maximum_usd_micros,
     )
@@ -148,6 +151,7 @@ class Recorded:
     route: str
     state: str
     output_digest: str | None
+    container: ContainerImage
 
     def bind(self, probe: Probe) -> Job:
         """Match the broker's persisted Batch attempt before modeling submission."""
@@ -157,7 +161,9 @@ class Recorded:
             and isinstance(self.attempt_id, UUID)
             and self.attempt_id.version == 4
             and self.job_id == f"job-{self.attempt_id.hex}"
-            and self.request_digest == probe.request_digest,
+            and self.request_digest == probe.request_digest
+            and self.container == probe.container
+            and self.container.matches_target(self.project, self.region),
             "checkpoint mismatch",
         )
         return Job(
@@ -181,7 +187,7 @@ class Observation:
 @dataclass(frozen=True)
 class SlurmResult:
     job_id: str
-    squashfs: str
+    container: ContainerImage
     checkpoint: bytes
     result: bytes
 
@@ -225,7 +231,7 @@ def inspect(
     if slurm is not None:
         _require(
             slurm.job_id == probe.slurm_job_id
-            and slurm.squashfs == probe.squashfs
+            and slurm.container == probe.container
             and slurm.checkpoint == _CHECKPOINT
             and slurm.result == _RESULT,
             "conflicting Slurm evidence",
