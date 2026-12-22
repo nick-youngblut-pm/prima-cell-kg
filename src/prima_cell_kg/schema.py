@@ -83,6 +83,15 @@ def verify_revision(
     return wanted
 
 
+def verify_ledger(db: Database, namespace: str = "public") -> str:
+    """The rights API accepts known working revisions starting at w002_rights."""
+    versions = _history("working")
+    actual = _current(db, "working", namespace)
+    if actual not in versions[versions.index("w002_rights") :]:
+        raise RuntimeError("Unsupported or missing ledger revision")
+    return str(actual)
+
+
 def _render(target: Target, namespace: str, current: str | None, wanted: str) -> str:
     with _RENDER:
         config = _config(target, namespace)
@@ -109,6 +118,8 @@ def upgrade(
     if wanted not in revisions or (namespace != "public" and wanted != "w002_rights"):
         raise RuntimeError("Unsupported schema revision or namespace")
     with db.transaction():
+        if db.execute("SHOW transaction_isolation").fetchone() != ("read committed",):
+            raise RuntimeError("Migrations require READ COMMITTED")
         identity = db.execute("SELECT session_user, current_user").fetchone()
         if target == "protected" and (
             not protected_admin or identity != (protected_admin, protected_admin)

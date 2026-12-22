@@ -68,7 +68,8 @@ verify_revision(connection, "working", revision)
 ```
 
 - Select `working`, `protected` or `serving` explicitly. Each has a separate
-  revision table in `public`. Working and protected schemas may share a
+  revision table in `public` by default. A custom rights ledger tracks its own
+  working revision in its selected namespace. Working and protected schemas may share a
   database. Use an empty, separate database for serving. Its reader only
   checks compatibility. Never run migrations from a reader.
 - Only a designated administrator runs the protected history. Supply

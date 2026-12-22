@@ -199,7 +199,7 @@ def test_filtered_ledger_cannot_reveal_stale_grant(ledger: Database) -> None:
     decide(ledger, "root", revision=2, status="suspended")
     ledger.execute("CREATE ROLE rights_test_reader NOLOGIN")
     ledger.execute(
-        "GRANT SELECT ON source_release, terms_observation, license_decision TO rights_test_reader"
+        "GRANT SELECT ON source_release, terms_observation, license_decision, alembic_working TO rights_test_reader"
     )
     ledger.execute("ALTER TABLE license_decision ENABLE ROW LEVEL SECURITY")
     ledger.execute(
@@ -291,3 +291,25 @@ def test_custom_ledger_is_independent_of_public(ledger: Database) -> None:
     assert assess_rights(ledger, ROOT, USE).allowed
     result = assess_rights(ledger, ROOT, USE, schema="Ledger")
     assert result.findings[0].reasons == ("status:suspended",)
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_unversioned_or_future_ledger_cannot_approve(
+    ledger: Database, custom: bool
+) -> None:
+    namespace = "public"
+    if custom:
+        namespace = "Ledger"
+        ledger.execute('CREATE SCHEMA "Ledger"')
+        upgrade(ledger, "working", "w002_rights", namespace=namespace)
+        ledger.execute('SET LOCAL search_path TO "Ledger"')
+    source(ledger, "root")
+    terms(ledger, "root")
+    decide(ledger, "root")
+    assert assess_rights(ledger, ROOT, USE, schema=namespace).allowed
+    ledger.execute("UPDATE alembic_working SET version_num='future'")
+    with pytest.raises(RuntimeError, match="ledger revision"):
+        assess_rights(ledger, ROOT, USE, schema=namespace)
+    ledger.execute("DROP TABLE alembic_working")
+    with pytest.raises(RuntimeError, match="ledger revision"):
+        assess_rights(ledger, ROOT, USE, schema=namespace)

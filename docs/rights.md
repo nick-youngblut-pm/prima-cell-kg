@@ -84,3 +84,16 @@ Indexing findings by pin could discard a denial.
 This check supplies one input to admission. Callers still handle identity,
 access, scientific qualification, revocation of existing snapshots and
 caches, and authorized retention. No live source is approved here.
+
+For a custom ledger, provision a trusted schema first. Use the same name
+throughout. The upgrade sets a temporary search path for its own statements.
+Grant the reader SELECT on the ledger's `alembic_working` table too. A
+missing or unknown revision prevents assessment.
+
+```python
+from prima_cell_kg.schema import upgrade, verify_revision
+
+upgrade(connection, "working", "w002_rights", namespace="Ledger")
+verify_revision(connection, "working", "w002_rights", namespace="Ledger")
+result = assess_rights(connection, pin, use, schema="Ledger")
+```

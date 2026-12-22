@@ -92,3 +92,32 @@ def test_seeded_upgrade(empty_db: Database) -> None:
         upgrade(db, "working")
     with pytest.raises(RuntimeError):
         verify_revision(db, "working")
+
+
+@pytest.mark.postgres
+def test_protected_requires_both_roles(db: Database) -> None:
+    with pytest.raises(PermissionError):
+        upgrade(db, "protected")
+    login = db.info.user
+    db.execute("CREATE ROLE schema_test_alternate NOLOGIN")
+    db.execute("SET LOCAL ROLE schema_test_alternate")
+    for claimed in (login, "schema_test_alternate"):
+        with pytest.raises(PermissionError):
+            upgrade(db, "protected", protected_admin=claimed)
+
+
+@pytest.mark.postgres
+def test_stale_snapshot_cannot_mix_histories(empty_db: Database) -> None:
+    db = empty_db
+    db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+    db.execute("SELECT 1 FROM pg_catalog.pg_class LIMIT 1")
+    with psycopg.connect(
+        os.environ["TEST_DATABASE_URL"], dbname=db.info.dbname
+    ) as other:
+        upgrade(other, "serving")
+    with pytest.raises(RuntimeError, match="READ COMMITTED"):
+        upgrade(db, "working")
+    db.rollback()
+    verify_revision(db, "serving")
+    with pytest.raises(RuntimeError, match="separate"):
+        upgrade(db, "working")
