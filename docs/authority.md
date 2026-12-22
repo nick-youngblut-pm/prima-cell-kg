@@ -98,7 +98,12 @@ affected scopes for independent investigation. An overrun records actual
 usage. A conflicting receipt preserves the first settlement. Retain the
 conflicting evidence separately. A disputed source and receipt ID remains
 blocked, even when reported before its first valid use. A later claim
-holds its scope without releasing the original reservation.
+holds its scope without releasing the original reservation. The owner
+inspects `authority.receipt_claim` for the disputed key and first attempt,
+then reconciles all affected scopes against independent records. There
+is no automated correction path. Leave disputed scopes held and unresolved
+bounds charged. Never clear a hold to resume work. Require a newly approved
+scope with those liabilities accounted for before accepting new work.
 `settled` replaces a bound with actual usage
 once and `replay` changes no usage. Inspect `authority.exposure` for charges
 and outstanding counts. Expiry and crashes never release funds.

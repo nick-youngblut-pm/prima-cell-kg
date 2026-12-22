@@ -167,13 +167,19 @@ def test_access(logins: dict[str, Connection], scope: str) -> None:
         producer.execute(VERDICT, args)
     with pytest.raises(errors.CheckViolation):
         logins["peer"].execute(VERDICT, args)
+    with pytest.raises(errors.CheckViolation):
+        reviewer.execute(VERDICT, (*args[:-1], "invalid"))
+    with pytest.raises(errors.CheckViolation):
+        logins["approver"].execute(PROMOTE, (scope, "invalid"))
     reviewer.execute(VERDICT, args)
     with pytest.raises(errors.UniqueViolation):
         reviewer.execute(VERDICT, args)
     assert owner.execute(
-        "SELECT reviewer, reviewer_model, producer FROM authority.verdict WHERE scope_id = %s",
+        "SELECT reviewer, reviewer_model, producer, subject, record_digest FROM authority.verdict WHERE scope_id = %s",
         (scope,),
-    ).fetchall() == [(reviewer.info.user, "independent", producer.info.user)]
+    ).fetchall() == [
+        (reviewer.info.user, "independent", producer.info.user, HASH, "b" * 64)
+    ]
     logins["approver"].execute(PROMOTE, (scope, HASH))
     assert owner.execute(
         "SELECT candidate, approver FROM authority.promotion WHERE scope_id = %s",
@@ -218,6 +224,9 @@ def test_expiry_and_late_receipt(logins: dict[str, Connection], scope: str) -> N
     accountant.execute(RESERVE, args)
     with pytest.raises(errors.RaiseException, match="attempt mismatch"):
         accountant.execute(RESERVE, (*args[:-1], 2))
+    with pytest.raises(errors.RaiseException, match="attempt mismatch"):
+        accountant.execute(RESERVE, (scope, "v1", attempt, "slurm", "b" * 64, 7, 3))
+    assert accountant.execute(BALANCE, (scope, "slurm")).fetchall() == [(7, 3, 1)]
     # Advance the synthetic record's age without relying on sleeps.
     owner = logins["owner"]
     owner.execute(
@@ -497,3 +506,31 @@ def test_disputed_receipt_order(
     for key in (scope, other):
         with pytest.raises(errors.RaiseException, match="inactive"):
             first.execute(RESERVE, (key, "v1", uuid4(), "slurm", HASH, 1, 0))
+
+
+def test_stale_during_settlement(logins: dict[str, Connection], scope: str) -> None:
+    owner, accountant = logins["owner"], logins["accountant"]
+    attempt = uuid4()
+    owner.execute(
+        "UPDATE authority.route SET max_age_seconds = 1 WHERE scope_id = %s", (scope,)
+    )
+    accountant.execute(RESERVE, (scope, "v1", attempt, "slurm", HASH, 5, 2))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with owner.transaction():
+            owner.execute("LOCK TABLE authority.receipt IN SHARE MODE")
+            observed = owner.execute("SELECT clock_timestamp()").fetchall()[0][0]
+            args = (attempt, "meter", scope, observed, 1, 0, False)
+            future = pool.submit(accountant.execute, SETTLE, args)
+            wait_for_lock(owner, accountant)
+            owner.execute(
+                "SELECT pg_sleep_until(%s + interval '1 second')", (observed,)
+            )
+        with pytest.raises(errors.RaiseException, match="expired during settlement"):
+            future.result()
+    assert accountant.execute(BALANCE, (scope, "slurm")).fetchall() == [(5, 2, 1)]
+    assert (
+        owner.execute(
+            "SELECT * FROM authority.receipt_claim WHERE first_attempt = %s", (attempt,)
+        ).fetchall()
+        == []
+    )

@@ -286,6 +286,10 @@ BEGIN
                          used_units, used_gpu_seconds, cancelled, accountant, received_at)
     VALUES (attempt, source_key, receipt_key, observed, units, gpu_seconds,
             cancellation, session_user, seen);
+    -- A table lock can delay the insert beyond the admissible window.
+    IF clock_timestamp() - observed > make_interval(secs => limits.max_age_seconds) THEN
+        RAISE EXCEPTION 'receipt expired during settlement';
+    END IF;
     -- Preserve real charges even on a broken external bound and stop new work.
     IF units > pending.max_units OR gpu_seconds > pending.max_gpu_seconds THEN
         UPDATE scope SET held = true WHERE scope_id = pending.scope_id;

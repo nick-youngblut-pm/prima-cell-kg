@@ -18,6 +18,10 @@ uv run --locked pytest -m 'not postgres'
 
 ## PostgreSQL checks
 
+The [protected accounting](docs/authority.md) checks create separate logins
+and a database. They run only in GitHub Actions. A local pass skips those
+checks and does not validate the ledger.
+
 Use a disposable local database only. Tests may change schema and roles.
 On an isolated development machine with Docker, start PostgreSQL 16 and
 wait for it to accept connections. This example trusts local connections
@@ -43,7 +47,8 @@ inspect the staged diff and run `uv run --locked python tools/public_check.py`. 
 the Git index for unexpected file types and common sensitive patterns.
 This heuristic cannot identify all private content. Review each change
 before pushing. CI runs without private inputs, scans captured build and
-test output and prints only status. Reproduce failures locally.
+test output and prints only status. Reproduce failures locally where supported.
+Use the disposable CI cluster for protected accounting checks.
 
 The check covers the current index, excluding commit history. Inspect every
 commit before sharing a branch. If a credential is exposed, revoke or rotate
