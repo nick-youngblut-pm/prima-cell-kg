@@ -34,25 +34,29 @@ def _tag(value: UUID) -> str:
 def telemetry_json(
     *,
     run: UUID,
-    release: UUID,
-    snapshot: UUID,
-    policy: UUID,
+    release: UUID | None,
+    snapshot: UUID | None,
+    policy: UUID | None,
     software: UUID,
-    result_count: int,
+    result_count: int | None,
     latency_ms: int,
     error: ErrorClass | None = None,
 ) -> str:
     """Encode opaque revision IDs and measurements without accepting free text."""
     if error is not None and type(error) is not ErrorClass:
         raise ValueError("Unknown error class")
+    if error is None and any(
+        item is None for item in (release, snapshot, policy, result_count)
+    ):
+        raise ValueError("Incomplete success measurements")
     return json.dumps(
         {
             "run": _tag(run),
-            "release": _tag(release),
-            "snapshot": _tag(snapshot),
-            "policy": _tag(policy),
+            "release": None if release is None else _tag(release),
+            "snapshot": None if snapshot is None else _tag(snapshot),
+            "policy": None if policy is None else _tag(policy),
             "software": _tag(software),
-            "result_count": _count(result_count),
+            "result_count": None if result_count is None else _count(result_count),
             "latency_ms": _count(latency_ms),
             "error_class": error.value if error is not None else None,
         },
@@ -158,11 +162,12 @@ class IntegrityChecks:
     permitted_audiences: bool | None = None
     current_rights: bool | None = None
     restore: bool | None = None
+    sdk_results_match: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class ReleaseDrift:
-    previous: UUID
+    previous: UUID | None
     candidate: UUID
     accepted_delta: int
     rejected_delta: int
@@ -177,13 +182,14 @@ class ReleaseDrift:
 
 
 def compare_releases(
-    previous: ReleaseProfile, candidate: ReleaseProfile, checks: IntegrityChecks
+    previous: ReleaseProfile | None, candidate: ReleaseProfile, checks: IntegrityChecks
 ) -> ReleaseDrift:
     """Compare two releases, keeping ordinary changes separate from failures."""
-    previous.validate()
     candidate.validate()
-    if previous.release == candidate.release:
-        raise ValueError("Expected distinct releases")
+    if previous is not None:
+        previous.validate()
+        if previous.release == candidate.release:
+            raise ValueError("Expected distinct releases")
     if (
         type(checks) is not IntegrityChecks
         or _identifier(checks.release) != candidate.release
@@ -191,20 +197,21 @@ def compare_releases(
         raise ValueError("Integrity results belong to a different release")
 
     counts = {}
-    baseline = previous.distributions
+    baseline = previous.distributions if previous else {}
     for name, after in candidate.distributions.items():
-        before = baseline[name]
+        before = baseline.get(name, {})
         counts[name] = {
             key: after.get(key, 0) - before.get(key, 0)
             for key in sorted(before.keys() | after.keys())
             if before.get(key, 0) != after.get(key, 0)
         }
-    old, new = previous.rights_by_source, candidate.rights_by_source
+    old = previous.rights_by_source if previous else {}
+    new = candidate.rights_by_source
     return ReleaseDrift(
-        previous.release,
+        previous.release if previous else None,
         candidate.release,
-        candidate.accepted - previous.accepted,
-        candidate.rejected - previous.rejected,
+        candidate.accepted - (previous.accepted if previous else 0),
+        candidate.rejected - (previous.rejected if previous else 0),
         counts,
         {
             key: (old.get(key), new.get(key))

@@ -10,8 +10,10 @@ Assign opaque random UUIDs to runs, releases, snapshots, policy versions and
 software revisions in a protected registry. Reuse an ID only for the same
 object or revision. The payload contains deterministic SHA-256 tags of the
 UUID bytes, a result count, latency in milliseconds and a fixed error class
-or null. Tags allow correlation and are unsuitable for anonymizing sensitive
-data. Map exceptions to `ErrorClass` at the caller. Never forward prompts,
+or null. On failure, pass an explicit `None` for an unresolved release,
+snapshot, policy or result count. These appear as JSON null. Run and
+software IDs remain required. Tags support correlation but cannot anonymize
+sensitive data. Map exceptions to `ErrorClass` at the caller. Never forward prompts,
 evidence, credentials, tracebacks, request dictionaries or exception messages.
 Validate actual log routing, field access and retention before enabling a sink.
 
@@ -40,15 +42,18 @@ changes whenever the applicable license or obligations change.
 
 `compare_releases(previous, candidate, checks)` reports signed candidate
 minus previous counts, treating absent buckets as zero. Rights changes
-retain both revisions, with null for absence. Reports contain restricted
-labels. Distribution changes require review and do not by themselves prove
+retain both revisions, with null for absence. For the first release only,
+pass `previous=None` to report changes from zero with no prior ID. The
+same integrity checks apply. Reports contain restricted labels.
+Distribution changes require review and do not by themselves prove
 an integrity failure.
 
 A future publisher must independently verify each `IntegrityChecks` result
 against the exact candidate digest and current policy. Pass the results
 for that release to the comparison and call `require_integrity()` on its
 return value before promotion. Hold on any exception or blocker. Only
-explicit passes clear checks, including successful independent restore.
+explicit passes clear checks. Require both a successful independent restore
+into an empty database and a separate match of representative SDK results.
 There is no override for an explained failure.
 
 This module checks aggregate consistency and matching release IDs. It cannot

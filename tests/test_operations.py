@@ -127,6 +127,7 @@ PASSED = IntegrityChecks(
     permitted_audiences=True,
     current_rights=True,
     restore=True,
+    sdk_results_match=True,
 )
 
 
@@ -162,7 +163,7 @@ def test_integrity_blocks_even_without_drift() -> None:
     with pytest.raises(ValueError, match="integrity"):
         report.require_integrity()
     missing = compare_releases(OLD, NEW, IntegrityChecks(release=CANDIDATE))
-    assert len(missing.blockers) == 8
+    assert len(missing.blockers) == 9
     with pytest.raises(ValueError, match="integrity"):
         missing.require_integrity()
 
@@ -176,3 +177,37 @@ def test_reject_inconsistent_inputs() -> None:
         compare_releases(OLD, replace(NEW, rights_by_source={"a": "v1"}), PASSED)
     with pytest.raises(ValueError, match="reconcile"):
         compare_releases(replace(OLD, accepted=4), NEW, PASSED)
+
+
+def test_unresolved_failure_fields_stay_unknown() -> None:
+    def encode(error: ErrorClass | None) -> str:
+        return telemetry_json(
+            run=IDS["run"],
+            software=IDS["software"],
+            release=None,
+            snapshot=None,
+            policy=None,
+            result_count=None,
+            latency_ms=3,
+            error=error,
+        )
+
+    payload = json.loads(encode(ErrorClass.DENIED))
+    assert payload["error_class"] == "denied"
+    for field in ("release", "snapshot", "policy", "result_count"):
+        assert payload[field] is None
+    with pytest.raises(ValueError, match="Incomplete"):
+        encode(None)
+
+
+@pytest.mark.parametrize("match", [False, None])
+def test_first_release_requires_restored_sdk_comparison(match: bool | None) -> None:
+    report = compare_releases(None, NEW, replace(PASSED, sdk_results_match=match))
+    assert report.previous is None
+    assert report.accepted_delta == NEW.accepted
+    assert report.count_deltas == NEW.distributions
+    assert report.rights_changes == {"a": (None, "v2"), "c": (None, "v1")}
+    assert report.blockers == ("sdk_results_match",)
+    with pytest.raises(ValueError, match="integrity"):
+        report.require_integrity()
+    compare_releases(None, NEW, PASSED).require_integrity()
