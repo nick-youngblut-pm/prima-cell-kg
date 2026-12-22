@@ -20,10 +20,13 @@ from prima_cell_kg.evidence import group_reports, load_reports
 from prima_cell_kg.evidence_review import (
     Access,
     Agent,
+    Batch,
     Claim,
     Database,
+    Inspection,
     Readers,
     Review,
+    Sample,
     review_rights,
     simulate_review,
 )
@@ -33,7 +36,7 @@ from tests import test_authority
 from tests.test_adapter_validation import evaluate, implementation
 from tests.test_adapter_validation_postgres import approve_rules, checkpoint
 from tests.test_admission import FIRST, REPORT, SECOND, staged
-from tests.test_evidence_review import BATCH, inspect
+from tests.test_evidence_review import BATCH
 from tests.test_evidence_review_postgres import Sessions
 
 pytestmark = test_authority.pytestmark
@@ -147,12 +150,14 @@ def graph(logins: Sessions) -> Sessions:
 
 
 def reconstruct(source: Artifact, locator: str) -> Claim:
-    assert source == SOURCE and locator.encode() in ORIGINAL
+    assert source in (SOURCE, OTHER) and locator.encode() in ORIGINAL
     sign = 1 if locator.encode() + b":+" in ORIGINAL else -1
     caveats, strength = "activity/rest", "observed/support/assay-v1"
     if locator == "alpha":
         # Reconstruct the corrected interpretation of the original report.
         strength = "observed/inconclusive/assay-v1"
+    if locator == "mention":
+        caveats += "/publication_only/p1"
     if locator == "retired":
         caveats = strength = "withdrawal"
     return Claim(
@@ -167,6 +172,27 @@ def reconstruct(source: Artifact, locator: str) -> Claim:
         None,
         None,
         None,
+    )
+
+
+def inspect(batch: Batch, sample: Sample) -> Inspection:
+    # The panel reports only sign and endpoint identity. Compare these on
+    # every sampled row, then check interpretations through blind review.
+    for row in batch.rows:
+        if row.row_id in sample.selected:
+            expected = reconstruct(batch.source, row.locator)
+            assert (
+                replace(
+                    row.proposal, caveats=expected.caveats, strength=expected.strength
+                )
+                == expected
+            )
+    return Inspection(
+        batch.adapter_sha256,
+        batch.mapping_sha256,
+        batch.release_diff_sha256,
+        sample.selected,
+        (),
     )
 
 
