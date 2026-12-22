@@ -8,12 +8,12 @@ from psycopg import sql
 from psycopg.rows import class_row
 
 from prima_cell_kg.rights import MAX_ARTIFACTS, Artifact
-from prima_cell_kg.schema import Database, upgrade, verify_ledger
+from prima_cell_kg.schema import Database, ensure_working, verify_ledger
 
 
 def install_lineage(connection: Database) -> None:
     """Upgrade an existing working database through lineage and verify it."""
-    upgrade(connection, "working", "w005_lineage")
+    ensure_working(connection, "w005_lineage")
 
 
 def trace_artifacts(
