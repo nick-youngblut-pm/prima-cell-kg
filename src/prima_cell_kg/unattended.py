@@ -6,11 +6,11 @@ and the accountant connection. No scheduler, provider or publisher access.
 
 import json
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, astuple, dataclass
 from hashlib import sha256
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, Literal, Protocol, TypedDict, cast
 from uuid import UUID
 
 import psycopg
@@ -90,6 +90,7 @@ class Publication:
 @dataclass(frozen=True)
 class Controls:
     target: BatchTarget
+    registry: str
     protected_revision: str
     limits: tuple[Limit, ...]
     max_attempts: int
@@ -126,6 +127,7 @@ class Controls:
         _require(plan["environment"] == "development", "development only")
         return cls(
             BatchTarget(plan["project"], plan["region"]),
+            plan["registry"],
             plan["sql"]["revisions"]["protected"],
             tuple(
                 Limit(route, **values)
@@ -144,6 +146,7 @@ class Schedule:
     revision: str
     image: str
     session: UUID
+    acceptance_seconds: int  # Maximum delay between reservation and acceptance.
     main_cap: int
     delegate_caps: tuple[int, ...]
     tasks: tuple[Task, ...]
@@ -175,11 +178,14 @@ class Schedule:
             self.image,
         )
 
-    def grant(self, work: Work) -> Grant:
+    def task(self, work: Work) -> Task:
         for task in self.tasks:
             if task.grant.work == work:
-                return task.grant
+                return task
         raise Hold("work outside approved scope")
+
+    def grant(self, work: Work) -> Grant:
+        return self.task(work).grant
 
     @property
     def session_intent(self) -> Intent:
@@ -193,6 +199,7 @@ class Schedule:
             type(self.session) is UUID and self.session.version == 4,
             "invalid session attempt",
         )
+        _require(_positive(self.acceptance_seconds), "invalid dispatch window")
         names = {t.grant.work.name for t in self.tasks}
         digests = {t.grant.work.request_digest for t in self.tasks}
         _require(len(names) == len(digests) == len(self.tasks), "duplicate work")
@@ -208,6 +215,7 @@ class Schedule:
             self.run_id,
             self.objective,
             self.revision,
+            self.controls.registry,
             self.controls.protected_revision,
             self.controls.target.project,
             self.controls.target.region,
@@ -269,6 +277,18 @@ class Meter:
     enforced_until: int
 
 
+class BatchInspector(Protocol):
+    """Trusted offline adapter over a verified probe and independent observations."""
+
+    def binding(self) -> tuple[BatchTarget, str, str, Amount, int]:
+        """Return target, pinned image, request digest, all-in cost and duration."""
+        ...
+
+    def __call__(self, attempt: Attempt) -> tuple[str, str | None]:
+        """Check parity or verified nonexecution. Raise ValueError on uncertainty."""
+        ...
+
+
 @dataclass(frozen=True)
 class ScheduledAccounting:
     """Checkpoint Accounting adapter for one protected scope and model session."""
@@ -279,7 +299,7 @@ class ScheduledAccounting:
     meters: tuple[Meter, ...]
     # The fixture bridges tools.batch_handoff.inspect to the installed package.
     # Inspect only precollected records inside the accountant transaction.
-    inspect_batch: Callable[[Attempt], tuple[str, str | None]] | None = None
+    inspect_batch: BatchInspector | None = None
 
     @property
     def run(self) -> Run:
@@ -334,20 +354,19 @@ class ScheduledAccounting:
     def start_session(self, now: int) -> None:
         """Reserve the main session and all delegates before synthetic use."""
         with self._locked(self.run, start=True):
-            self._inspect(
-                Manifest(self.run, Notes()), now, self.schedule.session_intent.work
-            )
+            self._inspect(Manifest(self.run, Notes()), now)
 
     def _history(self, run: Run) -> dict[UUID, tuple[object, ...]]:
         rows = self.db.execute(
-            """SELECT attempt_id, route, request_digest, max_units, max_gpu_seconds, cancelled
+            """SELECT attempt_id, route, request_digest, max_units, max_gpu_seconds, cancelled,
+                      floor(extract(epoch FROM reserved_at))::bigint
                FROM authority.reservation LEFT JOIN authority.receipt USING (attempt_id)
                WHERE scope_id = %s""",
             (run.scope_id,),
         )
         history = {}
         for key, *values in rows:
-            if type(key) is not UUID:
+            if type(key) is not UUID or type(values[-1]) is not int:
                 raise Hold("invalid attempt")
             history[key] = tuple(values)
         return history
@@ -371,7 +390,27 @@ class ScheduledAccounting:
             record = self._history(run).get(intent.attempt_id)
             return "absent" if record is None else self._status(intent, record)
 
-    def _check_history(self, manifest: Manifest) -> None:
+    def _probe(self, work: Work) -> BatchInspector:
+        inspector = self.inspect_batch
+        if inspector is None:
+            raise Hold("missing Batch inspector")
+        expected_image = (
+            f"{self.schedule.controls.registry}/probe@sha256:{self.schedule.image}"
+        )
+        _require(
+            inspector.binding()
+            == (
+                work.batch,
+                expected_image,
+                work.request_digest,
+                self.schedule.grant(work).maximum,
+                self.schedule.task(work).max_seconds,
+            ),
+            "Batch probe or bound mismatch",
+        )
+        return inspector
+
+    def _check_history(self, manifest: Manifest) -> dict[UUID, int]:
         _require(
             not manifest.inspecting and manifest.preparing is None,
             "unfinished reconciliation",
@@ -399,14 +438,12 @@ class ScheduledAccounting:
                 "conflicting attempt or receipt",
             )
 
-            if attempt.intent.work.route == "batch" and attempt.state not in (
-                "unknown",
-                "cancelled",
-            ):
-                if self.inspect_batch is None:
-                    raise Hold("missing Batch inspector")
+            if attempt.intent.work.route == "batch":
+                inspector = self._probe(attempt.intent.work)
+                if attempt.state == "unknown":
+                    continue
                 try:
-                    observed = self.inspect_batch(attempt)
+                    observed = inspector(attempt)
                 except ValueError as error:
                     raise Hold("unverified Batch evidence") from error
                 _require(
@@ -414,11 +451,50 @@ class ScheduledAccounting:
                     "conflicting Batch evidence",
                 )
 
+        return {key: cast(int, row[5]) for key, row in history.items()}
+
+    def _coverage(
+        self,
+        manifest: Manifest,
+        reserved: dict[UUID, int],
+        proposed: Work | None,
+        now: int,
+    ) -> int:
+        schedule = self.schedule
+        windows = {m.limit.route: m.enforced_until for m in self.meters}
+        # Round down the protected timestamp. This can only shorten the session.
+        end = (
+            reserved[schedule.session]
+            + schedule.task(schedule.session_intent.work).max_seconds
+        )
+        _require(windows["model"] >= end, "short model enforcement")
+        _require(now < end, "expired model session")
+        if proposed is not None:
+            duration = schedule.acceptance_seconds + schedule.task(proposed).max_seconds
+            _require(
+                now + duration < windows[proposed.route], "short enforcement window"
+            )
+        for attempt in manifest.attempts:
+            if attempt.state not in ("unknown", "pending", "running"):
+                continue
+            intent = attempt.intent
+            # Cap acceptance so that later inspections can use a fixed,
+            # conservative end even when acknowledgement was lost.
+            accept_by = reserved[intent.attempt_id] + schedule.acceptance_seconds
+            if attempt.state == "unknown":
+                end = min(end, accept_by)
+            last_billable = accept_by + schedule.task(intent.work).max_seconds
+            end = min(end, last_billable)
+            _require(
+                windows[intent.work.route] >= last_billable, "short enforcement window"
+            )
+        return end
+
     def _inspect(
         self, manifest: Manifest, now: int, proposed: Work | None = None
     ) -> Exposure:
         _require(_positive(now), "invalid observation time")
-        self._check_history(manifest)
+        reserved = self._check_history(manifest)
         limits = self.schedule.controls.limits
         _require(
             len(self.meters) == len(limits)
@@ -446,15 +522,6 @@ class ScheduledAccounting:
             _require(charged.fits(ceiling), "budget exceeded")
             balances.append(Balance(limit.route, ceiling, charged, pending))
 
-        # Before acceptance the broker records a new, unacknowledged
-        # attempt as unknown. Fence even a delay after reserve() returns.
-        starting = {
-            a.intent.work
-            for a in manifest.attempts
-            if a.state in ("unknown", "pending", "running")
-        }
-        if proposed is not None:
-            starting.add(proposed)
         deadline, server_time = cast(tuple[int, int], rows[-1][9:])
         for meter in self.meters:
             _require(
@@ -464,20 +531,15 @@ class ScheduledAccounting:
                 and meter.observed_at <= min(now, server_time),
                 "invalid enforcement",
             )
-            duration = max(
-                (
-                    t.max_seconds
-                    for t in self.schedule.tasks
-                    if t.grant.work in starting
-                    and t.grant.work.route == meter.limit.route
-                ),
-                default=0,
-            )
             deadline = min(
                 deadline,
-                meter.enforced_until - duration,
+                meter.enforced_until,
                 meter.observed_at + meter.limit.max_age_seconds,
             )
+        deadline = min(
+            deadline,
+            self._coverage(manifest, reserved, proposed, max(now, server_time)),
+        )
         _require(
             max(now, server_time) < deadline,
             "expired authority or enforcement",
@@ -492,10 +554,8 @@ class ScheduledAccounting:
         grant = self.schedule.grant(intent.work)
         with self._locked(manifest.run):
             self._inspect(manifest, now, intent.work)
-            _require(
-                intent.work.route != "batch" or self.inspect_batch is not None,
-                "missing Batch inspector",
-            )
+            if intent.work.route == "batch":
+                self._probe(intent.work)
             active = sum(a.state in ("pending", "running") for a in manifest.attempts)
             prior = [a for a in manifest.attempts if a.intent.work == intent.work]
             _require(

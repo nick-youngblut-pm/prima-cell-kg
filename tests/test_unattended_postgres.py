@@ -1,7 +1,7 @@
 """Rehearse as separate authenticated logins in disposable CI only."""
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -17,6 +17,7 @@ from prima_cell_kg.checkpoint import (
     Amount,
     Attempt,
     Balance,
+    BatchTarget,
     Checkpoint,
     Hold,
     Intent,
@@ -47,6 +48,7 @@ from tests.test_authority import (
 from tests.test_operations import NEW, OLD, PASSED
 from tests.test_unattended import EXPORT, PUBLISH, SECOND
 from tools.batch_handoff import (
+    Job,
     Observation,
     Probe,
     Receipt,
@@ -91,8 +93,24 @@ class BatchEvidence:
     probe: Probe
     matches: tuple[Observation, ...] = ()
     slurm: SlurmResult | None = None
+    nonexecution: Job | None = None
+
+    def binding(self) -> tuple[BatchTarget, str, str, Amount, int]:
+        probe = self.probe
+        return (
+            BatchTarget(probe.project, probe.region),
+            probe.image,
+            probe.request_digest,
+            Amount(probe.maximum_usd_micros),
+            330,  # Independently modeled 300 seconds plus startup.
+        )
 
     def __call__(self, attempt: Attempt) -> tuple[str, str | None]:
+        if attempt.state == "cancelled":
+            expected = recorded(attempt).bind(self.probe)
+            if self.matches or self.nonexecution != expected:
+                raise ValueError("unverified Batch cancellation")
+            return "cancelled", None
         result = inspect(self.probe, recorded(attempt), self.matches, slurm=self.slurm)
         return result.state, result.output_digest
 
@@ -115,7 +133,12 @@ def ledger(
     logins: dict[str, Connection],
     evidence: BatchEvidence,
 ) -> ScheduledAccounting:
-    schedule, _ = example
+    return approved(example[0], logins, evidence)
+
+
+def approved(
+    schedule: Schedule, logins: dict[str, Connection], evidence: BatchEvidence
+) -> ScheduledAccounting:
     key = schedule.scope_id
     approver = logins["approver"]
     approver.execute(APPROVE, (key,))
@@ -142,14 +165,14 @@ def ledger(
     )
 
 
-def begin(ledger: ScheduledAccounting) -> tuple[MemoryStore, MemoryBackend, Checkpoint]:
+def begin(
+    ledger: ScheduledAccounting, clock: Callable[[], int] = lambda: int(time())
+) -> tuple[MemoryStore, MemoryBackend, Checkpoint]:
     ledger.start_session(int(time()))
     backend = MemoryBackend()
     run = ledger.run
     manifest = Manifest(run, Notes(approvals=("forged",), reviews=("producer",)))
-    store = MemoryStore(
-        manifest, frozenset({"timer"}), lambda: int(time()), ledger, backend
-    )
+    store = MemoryStore(manifest, frozenset({"timer"}), clock, ledger, backend)
     return store, backend, store.acquire(run.run_id, "timer", 60)
 
 
@@ -287,6 +310,125 @@ def test_enforcement_must_cover_billable_duration(ledger: ScheduledAccounting) -
     assert ledger.db.execute(
         BALANCE, (ledger.schedule.scope_id, "batch")
     ).fetchone() == (0, 0, 0)
+
+
+@pytest.mark.parametrize("mismatch", ["cost", "duration", "image"])
+def test_probe_cannot_use_a_mismatched_grant(
+    mismatch: str,
+    example: tuple[Schedule, Probe],
+    logins: dict[str, Connection],
+    evidence: BatchEvidence,
+) -> None:
+    schedule, probe = example
+    *others, task = schedule.tasks
+    assert probe.maximum_usd_micros == 690
+    if mismatch == "cost":
+        low = replace(task, grant=replace(task.grant, maximum=Amount(1)))
+        changed = replace(schedule, tasks=(*others, low))
+    elif mismatch == "duration":
+        changed = replace(schedule, tasks=(*others, replace(task, max_seconds=300)))
+    else:
+        changed = replace(schedule, image="0" * 64)
+    ledger = approved(changed, logins, evidence)
+    store, backend, current = begin(ledger)
+    with pytest.raises(Hold, match="bound mismatch"):
+        store.dispatch(current, task.grant.work)
+    assert not backend.jobs
+    assert ledger.db.execute(BALANCE, (changed.scope_id, "batch")).fetchone() == (
+        0,
+        0,
+        0,
+    )
+
+
+def test_batch_cancellation_needs_independent_nonexecution(
+    ledger: ScheduledAccounting, evidence: BatchEvidence
+) -> None:
+    store, backend, current = begin(ledger)
+    current = store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
+    job = recorded(current.manifest.attempts[0]).bind(evidence.probe)
+    backend.jobs.clear()
+    settle(ledger, job.attempt_id, 0, cancelled=True)
+    with pytest.raises(Hold, match="Batch evidence"):
+        store.recover(current)
+    evidence.nonexecution = job
+    evidence.matches = (Observation(job, "running", "example-log"),)
+    with pytest.raises(Hold, match="Batch evidence"):
+        store.recover(store.read(current.lease))
+    with pytest.raises(Hold, match="Batch evidence"):
+        store.dispatch(store.read(current.lease), SECOND)
+    assert not backend.jobs
+    evidence.matches = ()
+    restored = store.recover(store.read(current.lease))
+    assert restored.manifest.attempts[0].state == "cancelled"
+
+
+def test_session_coverage_on_start_and_resume(
+    ledger: ScheduledAccounting, logins: dict[str, Connection]
+) -> None:
+    batch, model, slurm = ledger.meters
+    short = replace(
+        ledger,
+        meters=(batch, replace(model, enforced_until=model.observed_at + 599), slurm),
+    )
+    with pytest.raises(Hold, match="model enforcement"):
+        short.start_session(int(time()))
+    assert ledger.db.execute(
+        BALANCE, (ledger.schedule.scope_id, "model")
+    ).fetchone() == (0, 0, 0)
+    _, backend, current = begin(ledger)
+    resumed = MemoryStore(
+        current.manifest, frozenset({"next"}), lambda: int(time()), short, backend
+    )
+    with pytest.raises(Hold, match="model enforcement"):
+        resumed.dispatch(resumed.acquire(ledger.run.run_id, "next", 60), EXPORT)
+    assert not backend.jobs
+    logins["owner"].execute(
+        "UPDATE authority.reservation SET reserved_at=clock_timestamp()-interval '601 seconds' WHERE attempt_id=%s",
+        (ledger.schedule.session,),
+    )
+    with pytest.raises(Hold, match="expired model session"):
+        ledger.check(current.manifest, int(time()))
+
+
+def test_delay_after_reservation_holds_before_acceptance(
+    ledger: ScheduledAccounting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = int(time())
+    batch, *others = ledger.meters
+    tight = replace(ledger, meters=(replace(batch, enforced_until=now + 350), *others))
+    reserve = ScheduledAccounting.reserve
+
+    def delayed(
+        account: ScheduledAccounting, manifest: Manifest, intent: Intent, stamp: int
+    ) -> bool:
+        nonlocal now
+        result = reserve(account, manifest, intent, stamp)
+        now += 25
+        return result
+
+    monkeypatch.setattr(ScheduledAccounting, "reserve", delayed)
+    store, backend, current = begin(tight, lambda: now)
+    with pytest.raises(Hold, match="expired"):
+        store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
+    assert not backend.jobs
+    assert ledger.db.execute(
+        BALANCE, (ledger.schedule.scope_id, "batch")
+    ).fetchone() == (690, 0, 1)
+
+
+def test_active_probe_keeps_its_original_deadline(
+    ledger: ScheduledAccounting, evidence: BatchEvidence
+) -> None:
+    now = int(time())
+    batch, *others = ledger.meters
+    tight = replace(ledger, meters=(replace(batch, enforced_until=now + 350), *others))
+    store, _, current = begin(tight, lambda: now)
+    current = store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
+    job = recorded(current.manifest.attempts[0]).bind(evidence.probe)
+    evidence.matches = (Observation(job, "pending", "example-log"),)
+    now += 40
+    assert store.recover(current).manifest.attempts[0].state == "pending"
 
 
 def test_cancellation_requires_zero_liability(ledger: ScheduledAccounting) -> None:

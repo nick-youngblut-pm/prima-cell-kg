@@ -13,9 +13,9 @@ revision, Batch target, concurrent job cap and attempts per work item
 (including the first) from a verified [development plan](../development/README.md).
 The independent operator pins the objective, inputs, software and image,
 each operation's data class, destination, exact request digest, maximum
-charge, billable duration and attempts. The optional publication scope identifies the export
-task, release, audience, purpose and expected catalog generation. Omitting
-it disables requests.
+charge, billable duration and attempts. The optional publication scope
+identifies the export task, release, audience, purpose and expected catalog
+generation. Omitting it disables requests.
 
 1. Compute `Schedule.scope_id` from the configuration. Derive the policy
    version using that scope ID if needed. The independent approver records
@@ -35,8 +35,9 @@ it disables requests.
    session and every delegate. The fixture reserves one aggregate model
    allowance with `start_session` before work. The model reservation stays
    open throughout the rehearsal. Recovery assumes the same enforced
-   allowance covers the resumed session. A new allowance needs independent
-   approval and accounting.
+   allowance covers the resumed session. The deadline runs from the
+   protected model reservation time. A refresh cannot restart that clock
+   or reduce coverage. A new allowance needs independent approval and accounting.
 3. Pass `ScheduledAccounting` to the checkpoint broker. Only that broker
    supplies reconciled attempt states. Every budget inspection locks the
    scope by replaying the exact model reservation. The ledger checks the
@@ -44,7 +45,13 @@ it disables requests.
    rolls back. The broker matches the entire attempt history, checks the
    meters and uses `authority.exposure` for charges. Notes and cached balances
    confer no authority. Only a fresh, committed attempt under the current
-   lease can enter the simulated backend.
+   lease can enter the simulated backend. The schedule caps the delay from
+   reservation to acceptance. Preserve enforcement through that entire
+   window plus the task duration. A running job keeps this fixed deadline
+   across recovery. If acceptance is too late, hold the reservation.
+   The Batch inspector checks the project and region, pinned private
+   Artifact Registry image, request digest, price and duration before
+   reservation and again during reconciliation.
 4. After interruption, reload by run ID and reconcile under a new lease.
    Stop on missing history, unknown outcomes or lapsed enforcement. Keep
    each maximum charged until independent settlement or verified cancellation.
@@ -54,7 +61,9 @@ it disables requests.
    The fixture calls `tools.batch_handoff.inspect` on the saved identity,
    matches and Slurm evidence. Recovery and subsequent work hold on
    conflicting identity, missing logs or failed output parity. The probe
-   allows one submission. Only failed or cancelled Slurm
+   allows one submission. Even after a zero-liability receipt, Batch
+   cancellation requires independent evidence of nonexecution for the
+   exact saved job and no conflicting observations. Only failed or cancelled Slurm
    work can retry within its cap.
 5. Refresh the checkpoint. Supply the verified candidate metadata, digest,
    previous and candidate profiles and independent integrity results to

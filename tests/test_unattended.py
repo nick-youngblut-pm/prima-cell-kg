@@ -53,8 +53,9 @@ def example(settings: Path, pin: Path) -> tuple[Schedule, Probe]:
         objective="Rehearse release request",
         inputs=("d" * 64,),
         revision="example",
-        image="e" * 64,
+        image=probe.image.split("@sha256:")[1],
         session=uuid4(),
+        acceptance_seconds=10,
         main_cap=5,
         delegate_caps=(2, 3),
         tasks=(
