@@ -39,6 +39,7 @@ ACCESS = Access(
     "offline",
     "synthetic",
     "3" * 64,
+    "8",
 )
 
 
@@ -69,7 +70,12 @@ def inspect(batch: Batch, sample: Sample) -> Inspection:
         batch.release_diff_sha256,
         sample.selected,
         tuple(
-            Problem(item.row_id, "systematic", "Mapped endpoints differ from source")
+            Problem(
+                item.row_id,
+                "systematic",
+                "Mapped endpoints differ from source",
+                "mapping",
+            )
             for item in batch.rows
             if item.row_id in sample.selected
             and item.proposal != reconstruct(batch.source, item.locator)
@@ -102,7 +108,6 @@ def batch_for(*names: str) -> Batch:
         "m1",
         "6" * 64,
         "7" * 64,
-        "0",
         tuple(row(name) for name in sorted(names)),
         (),
     )
@@ -149,7 +154,7 @@ def test_rare_predicate_and_digest() -> None:
     assert "agree" in changed.sample().selected
     for other in (
         changed,
-        replace(BATCH, seed="1"),
+        replace(BATCH, access=replace(ACCESS, seed="1")),
         replace(BATCH, staged_sha256="a" * 64),
         replace(BATCH, adapter_version="a2"),
         replace(BATCH, mapping_version="m2"),
@@ -162,7 +167,7 @@ def test_rare_predicate_and_digest() -> None:
     with pytest.raises(ValueError):
         replace(BATCH, rows=(first, first))
     with pytest.raises(ValueError):
-        replace(BATCH, seed="")
+        replace(ACCESS, seed="")
 
 
 def test_wrong_or_missing_signed_regulation() -> None:
@@ -313,3 +318,17 @@ def test_model_independence() -> None:
         replace(ACCESS, reviewer=replace(ACCESS.reviewer, prompt_sha256=""))
     with pytest.raises(ValueError):
         replace(ACCESS, data_class="other")
+
+
+def test_other_predicate_has_its_own_sign_rule() -> None:
+    def interaction(source: Artifact, locator: str) -> Claim:
+        return replace(
+            reconstruct(source, locator),
+            predicate="physically_interacts_with",
+            sign=None,
+        )
+
+    record = simulate_review(batch_for("link"), interaction, inspect)
+    assert record.comparisons[0].differences == ("predicate", "sign")
+    with pytest.raises(ValueError, match="component"):
+        Problem("link", "systematic", "Wrong endpoint")

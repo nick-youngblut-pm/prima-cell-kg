@@ -27,12 +27,13 @@ The reviewer gets only the privileges granted by the authority enrollment.
 2. Build an `Access` with that fingerprint, a unique scope, data class
    `synthetic`, exact audience and provider, and enrolled producer and reviewer
    logins, canonical models, versions and prompt digests. The independent
-   approver checks the full request, uses `access.policy_version` as the
-   scope policy and allows the synthetic model route. Changing only a
+   approver fixes the seed on `Access` before staging, checks the full request,
+   uses `access.policy_version` as the scope policy and allows the synthetic
+   model route. The policy binds the sampling rule and seed. Changing only a
    prompt or model version cannot establish independence.
 3. Independently derive a `Batch` from frozen staging. Hash the exact staged
    bytes, adapter, mapping rules and release diff with SHA-256. Include
-   versions, a prespecified seed and prior review digests in retry order.
+   versions and prior review digests in retry order.
    Provide every row once in ascending stable ID order. Use the source
    locator, canonical endpoint and context IDs, predicate and registered
    sign rule, explicit caveats and strength. Use 1 for activation, -1 for
@@ -48,13 +49,16 @@ The reviewer gets only the privileges granted by the authority enrollment.
 
 ## Reproduce the review
 
-`batch.sample()` selects one row from the full population and one from each
+On the first attempt `batch.sample()` selects one row from the full population and one from each
 nonempty risk stratum. These strata cover new mappings, changed mappings,
 missing context and each singleton predicate. Rank by ascending SHA-256
 of the compact JSON array of rule version, seed, stratum and row ID. Break
 ties by row ID. Deduplicate and sort the selected IDs. Independently list
 **all** exception, ambiguous and interpreted IDs, including overlaps with
-the sample. The batch digest includes both lists, the rule and membership.
+the sample. On every retry inspect **all rows** against the pinned source,
+including previously unsampled rows. Preserve the separate list of claims
+requiring blind reconstruction. The batch digest includes both lists, the
+rule and membership.
 
 For a synthetic rehearsal, use this sequence in a trusted harness.
 
@@ -82,8 +86,9 @@ All reconstructions finish before `inspect(batch,
 sample)` sees any proposals. It returns an `Inspection` naming the checked
 adapter, mapping and diff digests and exact selected IDs. Check each sample
 against the source. Link each problem code and reason to a sampled row or,
-for a component defect, supply no row and name the pinned `adapter`,
-`mapping` or `release_diff`.
+for a component defect, name the pinned `adapter`, `mapping` or `release_diff`.
+For a `systematic` issue always name the responsible component, even when
+linking to a sample row. Use a null row ID for a component-only finding.
 Any problem rejects the batch. Differences on any claim field, including
 an omitted required sign on both sides, quarantine that claim. The record
 retains both interpretations, differing fields and source locators.
@@ -102,7 +107,7 @@ the corresponding decoded records in order as `previous=` to both
 `record_review` and `verify_review`. A disputed component needs a new digest.
 A disputed claim needs a new staged digest and correction or removal of the
 claim. The verifier checks the entire scope, including all earlier rejections.
-It detects changes to disputed inputs. The reviewer must still establish
+It checks corrections at each step of the retry history. The reviewer must still establish
 that the changes correct the defects. Never open a new scope to erase a
 rejection. Cross-scope tracking remains a responsibility of admission.
 

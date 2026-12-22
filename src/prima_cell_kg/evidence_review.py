@@ -13,7 +13,7 @@ from prima_cell_kg.rights import Artifact, Assessment, Operation, Use, assess_ri
 from prima_cell_kg.schema import verify_revision
 
 type Database = psycopg.Connection[tuple[object, ...]]
-RULE = "one-per-stratum-sha256-v1"
+RULE = "stratified-then-full-v2"
 
 
 def _encode(value: object) -> bytes:
@@ -58,11 +58,12 @@ class Access:
     provider: str
     data_class: str
     rights_sha256: str
+    seed: str
 
     def __post_init__(self) -> None:
         if type(self.producer) is not Agent or type(self.reviewer) is not Agent:
             raise ValueError("Producer and reviewer required")
-        _text(self.scope_id, self.audience, self.provider)
+        _text(self.scope_id, self.audience, self.provider, self.seed)
         _hashes(self.rights_sha256)
         if self.data_class != "synthetic":
             raise ValueError("Only synthetic review is supported")
@@ -74,7 +75,7 @@ class Access:
 
     @property
     def policy_version(self) -> str:
-        return _digest(["review-access-v1", asdict(self)])
+        return _digest(["review-access-v2", RULE, asdict(self)])
 
 
 @dataclass(frozen=True)
@@ -203,7 +204,6 @@ class Batch:
     mapping_version: str
     mapping_sha256: str
     release_diff_sha256: str
-    seed: str
     rows: tuple[Row, ...]
     previous_records: tuple[str, ...]
 
@@ -219,7 +219,6 @@ class Batch:
             self.source.release_version,
             self.adapter_version,
             self.mapping_version,
-            self.seed,
         )
         _hashes(
             self.source.file_sha256,
@@ -246,12 +245,12 @@ class Batch:
                 groups["rare:" + row.proposal.predicate].append(row.row_id)
         strata = tuple((name, tuple(ids)) for name, ids in sorted(groups.items()))
         chosen = {
-            min(ids, key=lambda rid: _digest([RULE, self.seed, name, rid]))
+            min(ids, key=lambda rid: _digest([RULE, self.access.seed, name, rid]))
             for name, ids in strata
         }
         return Sample(
             strata,
-            tuple(sorted(chosen)),
+            tuple(groups["all"]) if self.previous_records else tuple(sorted(chosen)),
             tuple(r.row_id for r in self.rows if r.individual),
         )
 
@@ -269,11 +268,12 @@ class Problem:
 
     def __post_init__(self) -> None:
         _text(self.code, self.reason)
-        if self.component == "sample":
-            if self.row_id is None:
-                raise ValueError("Missing sample link")
+        if self.row_id is not None:
             _text(self.row_id)
-        elif self.row_id is not None or self.component not in (
+        if self.component == "sample":
+            if self.row_id is None or self.code == "systematic":
+                raise ValueError("Missing sample or systematic component link")
+        elif self.component not in (
             "adapter",
             "mapping",
             "release_diff",
@@ -318,7 +318,9 @@ def _compare(row: Row, claim: Claim | Unavailable) -> Comparison:
         for f in fields(Claim)
         if getattr(row.proposal, f.name) != getattr(claim, f.name)
     ]
-    if not _valid_sign(row.sign_rule, claim):
+    if row.proposal.predicate == claim.predicate and not _valid_sign(
+        row.sign_rule, claim
+    ):
         differences.append("missing_sign" if claim.sign is None else "unexpected_sign")
     return Comparison(row.row_id, claim, tuple(differences))
 
@@ -578,6 +580,8 @@ def _check_ledger(
             history
         ):
             raise ValueError("Incorrect retry history")
+        for prior in previous[:index]:
+            _require_correction(prior, attempt.batch)
         if index == len(previous) and writing:
             break
         digest = attempt.digest
@@ -598,10 +602,6 @@ def _check_ledger(
             )
             for subject, kind, decision in attempt.verdicts()
         )
-    for prior in previous:
-        _require_correction(prior, record.batch)
-        if prior.batch.seed != record.batch.seed:
-            raise ValueError("Changed retry seed")
     actual = connection.execute(
         """
         SELECT subject, kind, decision, record_digest,

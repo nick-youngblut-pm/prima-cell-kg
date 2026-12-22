@@ -89,6 +89,7 @@ def approve(sessions: Sessions, readers: Readers, *, route: bool = True) -> Batc
         "offline",
         "synthetic",
         review_rights(readers.working, SOURCE, "team", "offline")[0],
+        BATCH.access.seed,
     )
     sessions["approver"].execute(
         "SELECT authority.approve_scope(%s, %s, clock_timestamp() + interval '1 day')",
@@ -296,17 +297,17 @@ def test_rejections_stay_on_record(sessions: Sessions, readers: Readers) -> None
             readers,
             simulate_review(original, reconstruct, inspect),
         )
-    for attempted in (
-        replace(batch, previous_records=(failed.digest,)),
-        replace(batch, seed="new", previous_records=(failed.digest,)),
-    ):
-        with pytest.raises(ValueError, match="Uncorrected"):
-            record_review(
-                sessions["reviewer"],
-                readers,
-                simulate_review(attempted, reconstruct, inspect),
-                previous=history,
-            )
+    with pytest.raises(ValueError, match="Uncorrected"):
+        record_review(
+            sessions["reviewer"],
+            readers,
+            simulate_review(
+                replace(batch, previous_records=(failed.digest,)), reconstruct, inspect
+            ),
+            previous=history,
+        )
+    with pytest.raises(PermissionError, match="access unavailable"):
+        check_access(readers, replace(fixed, access=replace(fixed.access, seed="new")))
     with pytest.raises(ValueError, match="history"):
         record_review(
             sessions["reviewer"],
@@ -321,6 +322,14 @@ def test_rejections_stay_on_record(sessions: Sessions, readers: Readers) -> None
     record_review(sessions["reviewer"], readers, retry, previous=history)
     loaded = Review.decode(retry.encode(), retry.digest)
     assert verify_review(readers, fixed, loaded, previous=history) == retry.sample
+    beyond = replace(fixed, previous_records=(failed.digest, retry.digest))
+    with pytest.raises(ValueError, match="Cannot supersede"):
+        record_review(
+            sessions["reviewer"],
+            readers,
+            simulate_review(beyond, reconstruct, inspect),
+            previous=(*history, retry),
+        )
 
 
 def test_component_and_source_rejections(sessions: Sessions, readers: Readers) -> None:
@@ -350,3 +359,96 @@ def test_stale_reader_revision(sessions: Sessions, readers: Readers) -> None:
         )
         with pytest.raises(RuntimeError):
             check_access(readers, batch)
+
+
+def test_partial_patch_cannot_clear_systematic_error(
+    sessions: Sessions, readers: Readers
+) -> None:
+    original = replace(BATCH, access=approve(sessions, readers).access)
+    batch = reversed_mapping(original)
+    failed = simulate_review(batch, reconstruct, inspect)
+    record_review(sessions["reviewer"], readers, failed)
+    assert "agree" not in failed.sample.selected + failed.sample.individual
+    partial = replace(
+        batch,
+        staged_sha256="e" * 64,
+        previous_records=(failed.digest,),
+        rows=(batch.rows[0], *original.rows[1:]),
+    )
+    retry = simulate_review(partial, reconstruct, inspect)
+    assert retry.sample.selected == tuple(row.row_id for row in partial.rows)
+    assert [p.row_id for p in retry.inspection.problems] == ["agree"]
+    with pytest.raises(ValueError, match="Uncorrected review component"):
+        record_review(sessions["reviewer"], readers, retry, previous=(failed,))
+    # Even a new mapping digest does not clear a remaining source discrepancy.
+    updated = replace(partial, mapping_sha256=original.mapping_sha256)
+    still_wrong = simulate_review(updated, reconstruct, inspect)
+    record_review(sessions["reviewer"], readers, still_wrong, previous=(failed,))
+    with pytest.raises(PermissionError, match="Rejected"):
+        verify_review(readers, updated, still_wrong, previous=(failed,))
+
+
+def direct_write(sessions: Sessions, record: Review) -> None:
+    access = record.batch.access
+    for subject, kind, decision in record.verdicts():
+        sessions["reviewer"].execute(
+            "SELECT authority.record_verdict(%s, %s, %s, %s, %s, %s)",
+            (
+                access.scope_id,
+                subject,
+                kind,
+                access.producer.login,
+                decision,
+                record.digest,
+            ),
+        )
+
+
+def test_retroactive_route(sessions: Sessions, readers: Readers) -> None:
+    batch = approve(sessions, readers, route=False)
+    record = simulate_review(batch, reconstruct, inspect)
+    direct_write(sessions, record)
+    sessions["approver"].execute(
+        "SELECT authority.allow_route(%s, 'model', 10, 0, 'meter', 60)",
+        (batch.access.scope_id,),
+    )
+    with pytest.raises(PermissionError, match="conflicting"):
+        verify_review(readers, batch, record)
+
+
+def test_invalid_intermediate_retry(sessions: Sessions, readers: Readers) -> None:
+    fixed = approve(sessions, readers)
+    broken = reversed_mapping(fixed)
+    first = simulate_review(broken, reconstruct, inspect)
+    middle = simulate_review(
+        replace(broken, previous_records=(first.digest,)), reconstruct, inspect
+    )
+    final = simulate_review(
+        replace(fixed, previous_records=(first.digest, middle.digest)),
+        reconstruct,
+        inspect,
+    )
+    for record in (first, middle, final):
+        direct_write(sessions, record)
+    with pytest.raises(ValueError, match="Uncorrected"):
+        verify_review(readers, final.batch, final, previous=(first, middle))
+
+
+def test_adapter_correction(sessions: Sessions, readers: Readers) -> None:
+    initial = approve(sessions, readers)
+    checked = simulate_review(initial, reconstruct, inspect)
+    issue = Problem(None, "systematic", "Adapter drops rows", "adapter")
+    failed = replace(checked, inspection=replace(checked.inspection, problems=(issue,)))
+    record_review(sessions["reviewer"], readers, failed)
+    same = replace(initial, previous_records=(failed.digest,))
+    with pytest.raises(ValueError, match="Uncorrected review component"):
+        record_review(
+            sessions["reviewer"],
+            readers,
+            simulate_review(same, reconstruct, inspect),
+            previous=(failed,),
+        )
+    fixed = replace(same, adapter_sha256="e" * 64)
+    retry = simulate_review(fixed, reconstruct, inspect)
+    record_review(sessions["reviewer"], readers, retry, previous=(failed,))
+    assert verify_review(readers, fixed, retry, previous=(failed,)) == retry.sample
