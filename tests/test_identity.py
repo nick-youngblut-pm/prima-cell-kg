@@ -81,7 +81,7 @@ def test_local_unknowns(graph: Database) -> None:
 
 
 EDGE = """INSERT INTO kg.assertion
-(stable_id,predicate,source_id,source_kind,target_id,target_kind,scope_id,symmetric,sign_rule,sign)
+(stable_id,predicate,source_id,source_kind,target_id,target_kind,scope_id,is_symmetric,sign_rule,sign)
 VALUES (%s,%s,%s,%s,%s,%s,'rest',%s,%s,%s)"""
 
 
@@ -144,7 +144,7 @@ def test_modification_is_separate_from_regulation(graph: Database) -> None:
             (5,1,'protein','catalyst',1,'native','region'),
             (5,3,'protein','regulator',1,'native','region');
         INSERT INTO kg.assertion(stable_id,predicate,source_id,source_kind,target_id,target_kind,
-            scope_id,symmetric,sign_rule,mechanism,target_state,sequence_ref,residue,site,after_state)
+            scope_id,is_symmetric,sign_rule,mechanism,target_state,sequence_ref,residue,site,after_state)
         VALUES ('site','modifies',1,'protein',2,'protein','rest',false,'none',
             'phosphorylation','before','isoform-1','S',52,'after')
     """)
@@ -196,7 +196,7 @@ def test_fixture_exact_scope(graph: Database) -> None:
         graph.execute(
             """INSERT INTO kg.assertion
             (stable_id,predicate,source_id,source_kind,target_id,target_kind,scope_id,
-             symmetric,sign_rule,sign)
+             is_symmetric,sign_rule,sign)
             SELECT %s,'regulates',a.id,a.kind,b.id,b.kind,%s,false,'required',%s
             FROM kg.entity a CROSS JOIN kg.entity b
             WHERE a.stable_id = %s AND b.stable_id = %s""",

@@ -68,10 +68,10 @@ CREATE TABLE kg.mapping_candidate (
 CREATE TABLE kg.predicate (
     name kg.label PRIMARY KEY,
     inverse kg.label UNIQUE NOT NULL,
-    symmetric boolean NOT NULL,
+    is_symmetric boolean NOT NULL,
     sign_rule text NOT NULL CHECK (sign_rule IN ('none','optional','required')),
-    CHECK (symmetric = (name = inverse)),
-    UNIQUE (name, symmetric, sign_rule)
+    CHECK (is_symmetric = (name = inverse)),
+    UNIQUE (name, is_symmetric, sign_rule)
 );
 INSERT INTO kg.predicate VALUES
     ('co_expressed_with','co_expressed_with',true,'none'),
@@ -112,7 +112,7 @@ CREATE TABLE kg.assertion (
     target_id bigint NOT NULL,
     target_kind kg.kind NOT NULL,
     scope_id kg.label NOT NULL,
-    symmetric boolean NOT NULL,
+    is_symmetric boolean NOT NULL,
     sign_rule text NOT NULL,
     sign smallint CHECK (sign IN (-1, 1)),
     mechanism kg.label,
@@ -122,12 +122,12 @@ CREATE TABLE kg.assertion (
     residue text CHECK (residue ~ '^[A-Z]$'),
     site integer CHECK (site > 0),
     after_state kg.label,
-    FOREIGN KEY (predicate, symmetric, sign_rule)
-        REFERENCES kg.predicate (name, symmetric, sign_rule),
+    FOREIGN KEY (predicate, is_symmetric, sign_rule)
+        REFERENCES kg.predicate (name, is_symmetric, sign_rule),
     FOREIGN KEY (predicate, source_kind, target_kind) REFERENCES kg.endpoint_rule,
     FOREIGN KEY (source_id, source_kind) REFERENCES kg.entity (id, kind),
     FOREIGN KEY (target_id, target_kind) REFERENCES kg.entity (id, kind),
-    CHECK (NOT symmetric OR source_id < target_id),
+    CHECK (NOT is_symmetric OR source_id < target_id),
     CHECK (sign_rule <> 'required' OR sign IS NOT NULL),
     CHECK (sign_rule <> 'none' OR sign IS NULL),
     CHECK (CASE WHEN predicate = 'modifies'
