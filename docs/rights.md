@@ -1,7 +1,7 @@
 # Check an artifact before use
 
-Apply `src/prima_cell_kg/migrations/002_rights.sql` once in a transaction
-with a trusted search path. Pass the ledger schema to `assess_rights`
+Apply the working Alembic history with `upgrade(connection, "working", "w002_rights")`
+from `prima_cell_kg.schema` on an empty target. Pass the ledger schema to `assess_rights`
 as the `schema` keyword if it differs from `public`. Use separate
 trusted writers and a reader with full visibility of these three tables.
 Active row security on any of them denies the check with

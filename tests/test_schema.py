@@ -1,0 +1,94 @@
+"""Fresh databases, forward upgrades and verification on PostgreSQL 16."""
+
+import os
+from collections.abc import Iterator
+from uuid import uuid4
+
+import psycopg
+import pytest
+from psycopg import sql
+
+from prima_cell_kg.schema import (
+    Database,
+    Target,
+    head_revision,
+    upgrade,
+    verify_revision,
+)
+from tests.test_rights_postgres import source
+
+
+@pytest.fixture
+def empty_db() -> Iterator[Database]:
+    """Only the disposable test cluster's setup role needs CREATEDB."""
+    name = "empty_" + uuid4().hex
+    dsn = os.environ["TEST_DATABASE_URL"]
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            with psycopg.connect(dsn, dbname=name) as connection:
+                yield connection
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+
+
+def test_histories_packaged() -> None:
+    assert head_revision("working").startswith("w")
+    assert head_revision("protected").startswith("p")
+    assert head_revision("serving").startswith("s")
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("target", ["working", "protected", "serving"])
+def test_empty_target(empty_db: Database, target: Target) -> None:
+    db = empty_db
+    with pytest.raises(RuntimeError):
+        verify_revision(db, target)
+    admin = db.info.user if target == "protected" else None
+    if admin:
+        with pytest.raises(PermissionError):
+            upgrade(db, target, protected_admin="wrong-role")
+    actual = upgrade(db, target, protected_admin=admin)
+    db.commit()
+    assert verify_revision(db, target) == head_revision(target) == actual
+    assert upgrade(db, target, protected_admin=admin) == actual
+    assert db.execute("""SELECT relname FROM pg_class WHERE relname IN
+        ('alembic_working','alembic_protected','alembic_serving')""").fetchall() == [
+        (f"alembic_{target}",)
+    ]
+    with pytest.raises(RuntimeError, match="separate"):
+        upgrade(db, "working" if target == "serving" else "serving")
+    with pytest.raises(RuntimeError):
+        verify_revision(db, target, "unknown")
+
+
+@pytest.mark.postgres
+def test_seeded_upgrade(empty_db: Database) -> None:
+    db = empty_db
+    upgrade(db, "working", "w001_base")
+    source(db, "root")
+    db.commit()
+    assert verify_revision(db, "working", "w001_base") == "w001_base"
+    with pytest.raises(RuntimeError):
+        verify_revision(db, "working")
+    assert db.execute("SELECT to_regclass('source_release_upstream')").fetchone() == (
+        None,
+    )
+    upgrade(db, "working")
+    db.commit()
+    verify_revision(db, "working")
+    assert db.execute("SELECT artifact_id FROM source_release").fetchall() == [
+        ("root",)
+    ]
+    assert db.execute(
+        "SELECT to_regclass('source_release_upstream') IS NOT NULL"
+    ).fetchone() == (True,)
+    with pytest.raises(psycopg.errors.UniqueViolation), db.transaction():
+        source(db, "root")
+    with pytest.raises(RuntimeError):
+        upgrade(db, "working", "w001_base")
+    db.execute("UPDATE public.alembic_working SET version_num='future'")
+    with pytest.raises(RuntimeError):
+        upgrade(db, "working")
+    with pytest.raises(RuntimeError):
+        verify_revision(db, "working")

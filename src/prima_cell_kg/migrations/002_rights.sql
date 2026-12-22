@@ -28,7 +28,7 @@ CREATE TABLE source_release (
     lineage_complete boolean NOT NULL DEFAULT false,
     UNIQUE (resource, release_version, file_sha256)
 );
-CREATE INDEX source_release_upstream ON source_release USING gin (upstream_ids);
+
 
 -- Immutable parent sets, inserted parents first. No concurrent insert can
 -- reference a parent it cannot see, and no existing edge can be reversed.

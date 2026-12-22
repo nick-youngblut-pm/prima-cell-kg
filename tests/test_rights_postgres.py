@@ -1,13 +1,12 @@
 from dataclasses import replace
 from datetime import UTC
-from importlib.resources import files
 
 import psycopg
 import pytest
-from psycopg import sql
 
 from prima_cell_kg import rights
 from prima_cell_kg.rights import Artifact, Operation, Use, assess_rights
+from prima_cell_kg.schema import upgrade
 
 pytestmark = pytest.mark.postgres
 type Database = psycopg.Connection[tuple[object, ...]]
@@ -17,8 +16,7 @@ USE = Use("team", frozenset({Operation.STORAGE}), notices=frozenset({"credit"}))
 
 @pytest.fixture
 def ledger(db: Database) -> Database:
-    migration = files("prima_cell_kg").joinpath("migrations/002_rights.sql")
-    db.execute(sql.SQL(migration.read_text()))
+    upgrade(db, "working", "w002_rights")
     return db
 
 
@@ -283,8 +281,7 @@ def test_custom_ledger_is_independent_of_public(ledger: Database) -> None:
 
     ledger.execute('CREATE SCHEMA "Ledger"')
     ledger.execute('SET LOCAL search_path TO "Ledger"')
-    migration = files("prima_cell_kg").joinpath("migrations/002_rights.sql")
-    ledger.execute(sql.SQL(migration.read_text()))
+    upgrade(ledger, "working", "w002_rights", namespace="Ledger")
     with pytest.raises(psycopg.errors.ForeignKeyViolation), ledger.transaction():
         source(ledger, "root", "base")
     source(ledger, "root")
