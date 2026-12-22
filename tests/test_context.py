@@ -146,6 +146,24 @@ def test_exact_scope(scopes: Database) -> None:
     store_context(db, "broad", terms={"taxon": "toy"})
     store_context(db, "independent", state="independent")
     store_context(db, "missing", missing={"cell_line": "unknown"})
+    store_context(db, "design", design="observational")
+    store_context(db, "time", sample_s=Decimal(10))
+    store_context(
+        db, "partial", terms={"taxon": "toy"}, missing={"cell_line": "unknown"}
+    )
+    store_context(
+        db, "hidden", design="observational", missing={"cell_line": "withheld"}
+    )
+    store_context(
+        db,
+        "dose",
+        design="interventional",
+        components=(replace(PULSE, dose="unknown", unit=None),),
+    )
+    assert db.execute("""SELECT stable_id FROM kg.context
+        WHERE kg.match_context(stable_id, stable_id) = 'exact'""").fetchall() == [
+        ("broad",)
+    ]
     for seconds in (10, 20):
         store_context(
             db,
@@ -165,6 +183,53 @@ def test_exact_scope(scopes: Database) -> None:
                                 kg.match_context('broad','sample-10',true)""").fetchone()
         == ("broader", "unsupported", "unsupported", "unsupported", "unsupported")
     )
+
+
+def test_component_digest_and_missing_actions(scopes: Database) -> None:
+    db = scopes
+    states: tuple[Missing, ...] = ("unknown", "unreported", "inapplicable", "withheld")
+    for state in states:
+        components = (EDIT, replace(PULSE, dose=Decimal("0.00100"), action_state=state))
+        for name in (state, "alias"):
+            assert (
+                store_context(
+                    db,
+                    name,
+                    design="interventional",
+                    sample_s=Decimal("200.0"),
+                    components=components,
+                )
+                == state
+            )
+    assert db.execute("SELECT count(DISTINCT digest) FROM kg.context").fetchone() == (
+        4,
+    )
+    assert (
+        db.execute("""SELECT stable_id FROM kg.context
+        WHERE kg.match_context(stable_id, stable_id) = 'exact' ORDER BY stable_id""").fetchall()
+        == [("inapplicable",), ("unreported",)]
+    )
+    encoded = (
+        b'["scope-v1", "specified", "interventional", "reported", 200, null, '
+        b'[["chemical", "compound", "withheld", null, "reported", 0.001, "mol/L", '
+        b'"reported", 60, "reported", 120, "reported", 2], '
+        b'["genetic", "gene", "unreported", null, "inapplicable", null, null, '
+        b'"unreported", null, "unreported", null, "reported", 1]]]'
+    )
+    assert db.execute(
+        "SELECT digest FROM kg.context WHERE stable_id = 'withheld'"
+    ).fetchone() == (hashlib.sha256(encoded).digest(),)
+    for unit in ("U/mL", "mg/kg"):
+        assert (
+            store_context(
+                db,
+                unit,
+                design="interventional",
+                components=(Component("cytokine", "signal", Decimal(100), unit),),
+            )
+            == unit
+        )
+    db.execute("SET CONSTRAINTS ALL IMMEDIATE")
 
 
 def test_combination_replay(scopes: Database) -> None:
@@ -207,7 +272,7 @@ def test_combination_replay(scopes: Database) -> None:
     for index, variant in enumerate(
         (
             replace(PULSE, step=3),
-            replace(PULSE, action="inhibition"),
+            replace(PULSE, action="inhibition", action_state="reported"),
             replace(PULSE, onset_s=Decimal(0)),
             replace(PULSE, duration_s="unknown"),
             replace(PULSE, dose=Decimal("0.003")),
@@ -250,6 +315,7 @@ def test_source_and_technical_variants(scopes: Database) -> None:
         components=(PULSE,),
         design="interventional",
     )
+    digest = db.execute("SELECT digest FROM kg.context").fetchone()
     for report, original, assay, flag in (
         ("a", "One", "panel", True),
         ("b", "I", "screen", False),
@@ -257,8 +323,8 @@ def test_source_and_technical_variants(scopes: Database) -> None:
         db.execute(
             """INSERT INTO kg.technical_context
             (stable_id,context_id,biological_state,biological_replicates,
-             technical_state,technical_replicates,confounded)
-            SELECT %s,id,'reported',3,'reported',2,%s FROM kg.context""",
+             technical_state,technical_replicates,confounded,detail_count)
+            SELECT %s,id,'reported',3,'reported',2,%s,8 FROM kg.context""",
             (report, flag),
         )
         db.execute(
@@ -297,8 +363,50 @@ def test_source_and_technical_variants(scopes: Database) -> None:
         ("one", "One", True, "panel", "mM", "mol/L", 120),
         ("one", "I", False, "screen", "mM", "mol/L", 120),
     ]
+    assert (
+        db.execute("SELECT kg.context_digest(c) FROM kg.context c").fetchone() == digest
+    )
+    assert (
+        store_context(
+            db,
+            "alias",
+            terms={"cell_line": "one"},
+            components=(PULSE,),
+            design="interventional",
+        )
+        == "pulse"
+    )
     with pytest.raises(psycopg.errors.InvalidTextRepresentation):
         store_context(db, "technical", terms={"assay": "panel"})
+    with pytest.raises(psycopg.errors.InvalidTextRepresentation):
+        store_context(
+            db, "typo", terms={"taxon": "toy"}, missing={"cel_line": "unreported"}
+        )
+    db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    for statement in (
+        "UPDATE kg.technical_context SET confounded = false",
+        "DELETE FROM kg.reported_term",
+        "UPDATE kg.reported_component SET original_unit = 'unit'",
+        "DELETE FROM kg.technical_term",
+        """INSERT INTO kg.technical_term SELECT id,'lane','reported','one','one'
+           FROM kg.technical_context""",
+    ):
+        with pytest.raises(psycopg.errors.CheckViolation), db.transaction():
+            db.execute(statement)
+
+
+def test_confounding_requires_flag(scopes: Database) -> None:
+    db = scopes
+    store_context(db, "test", state="unknown")
+    with (
+        pytest.raises(psycopg.errors.CheckViolation, match="inconsistent report"),
+        db.transaction(),
+    ):
+        db.execute("""INSERT INTO kg.technical_context(stable_id,context_id,confounded,detail_count)
+            SELECT 'test',id,false,1 FROM kg.context""")
+        db.execute("""INSERT INTO kg.technical_term
+            SELECT id,'confounding','reported','platform','platform' FROM kg.technical_context""")
+        db.execute("SET CONSTRAINTS ALL IMMEDIATE")
 
 
 def test_invalid_exposures(scopes: Database) -> None:
@@ -315,6 +423,10 @@ def test_invalid_exposures(scopes: Database) -> None:
         replace(PULSE, duration_s=Decimal("NaN")),
         replace(PULSE, step=0),
         replace(PULSE, entity="unresolved"),
+        replace(PULSE, entity="gene"),
+        replace(EDIT, entity="compound"),
+        replace(PULSE, action="inhibition"),
+        replace(PULSE, action_state="reported"),
     ):
         with pytest.raises(
             (psycopg.IntegrityError, psycopg.errors.InvalidTextRepresentation)

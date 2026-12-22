@@ -29,6 +29,7 @@ class Component:
     duration_s: Decimal | Missing = "unreported"
     step: int | Missing = "unreported"
     action: str | None = None
+    action_state: Literal["reported"] | Missing = "unreported"
 
 
 def _measurement(value: Decimal | int | Missing) -> tuple[str, Decimal | int | None]:
@@ -39,7 +40,6 @@ def store_context(
     connection: Database,
     stable_id: str,
     *,
-    revision: str = "w004_context",
     terms: Mapping[str, str] | None = None,
     missing: Mapping[str, Missing] | None = None,
     components: Sequence[Component] = (),
@@ -49,7 +49,9 @@ def store_context(
 ) -> str:
     """Return the existing scope ID on replay, or name a new scope.
 
-    Pin the expected working revision when using a later compatible schema.
+    Interventions require resolved components. Keep unresolved interventions
+    and reported doses without a supported conversion in staging. Never
+    substitute a missing value or a placeholder for a known exposure.
     Use normalized terms only. Omitted dimensions mean unreported. Store source
     spellings against the returned scope via technical_context, reported_term
     and reported_component. Reusing an ID for different content is an error.
@@ -59,7 +61,7 @@ def store_context(
     if terms.keys() & missing.keys():
         raise ValueError("a dimension cannot be both reported and missing")
     with connection.transaction():
-        verify_revision(connection, "working", revision)
+        verify_revision(connection, "working", "w004_context")
         try:
             with connection.transaction():
                 row = connection.execute(
@@ -75,7 +77,9 @@ def store_context(
                         (context_id, field, term),
                     )
                 for field, reason in missing.items():
-                    if reason != "unreported":
+                    if reason == "unreported":
+                        connection.execute("SELECT %s::kg.dimension", (field,))
+                    else:
                         connection.execute(
                             "INSERT INTO kg.context_term VALUES (%s, %s, %s, NULL)",
                             (context_id, field, reason),
@@ -83,13 +87,14 @@ def store_context(
                 for item in components:
                     connection.execute(
                         """INSERT INTO kg.context_component
-                           (context_id, modality, entity, action, dose_state, dose, unit,
+                           (context_id, modality, entity, action_state, action, dose_state, dose, unit,
                             onset_state, onset_s, duration_state, duration_s, order_state, step)
-                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                         (
                             context_id,
                             item.modality,
                             item.entity,
+                            item.action_state,
                             item.action,
                             *_measurement(item.dose),
                             item.unit,

@@ -9,7 +9,7 @@ BEGIN
         RAISE EXCEPTION 'unbound assertion scopes prevent context upgrade'
             USING ERRCODE = '23503',
             HINT = 'Stay at the identity revision. Reconcile each distinct scope_id '
-                   'with source records in a separately reviewed migration.';
+                   'on a fresh target in a separately reviewed migration.';
     END IF;
 END;
 $$;
@@ -54,14 +54,16 @@ CREATE TABLE kg.context_term (
 CREATE INDEX term_lookup ON kg.context_term (dimension, normalized, context_id);
 
 -- Components form a set. Simultaneous components can share a step. Canonical
--- units are mol/L, g/L, fraction, degrees Celsius, gray, or a count, and seconds.
+-- times use seconds. Keep unresolved interventions and unsupported dose
+-- conversions in staging. Never encode a reported dose as missing.
 CREATE TYPE kg.modality AS ENUM ('genetic','chemical','environmental','cytokine');
-CREATE TYPE kg.dose_unit AS ENUM ('mol/L','g/L','fraction','Cel','Gy','count');
+CREATE TYPE kg.dose_unit AS ENUM ('mol/L','g/L','U/mL','mg/kg','fraction','Cel','Gy','count');
 CREATE TABLE kg.context_component (
     context_id bigint REFERENCES kg.context NOT NULL,
     id bigint GENERATED ALWAYS AS IDENTITY,
     modality kg.modality NOT NULL,
     entity kg.label NOT NULL REFERENCES kg.entity (stable_id),
+    action_state kg.value_state NOT NULL DEFAULT 'unreported',
     action kg.label, -- e.g. activation vs inhibition of the same target
     dose_state kg.value_state NOT NULL DEFAULT 'unreported',
     dose numeric,
@@ -74,6 +76,7 @@ CREATE TABLE kg.context_component (
     step integer CHECK (step > 0),
     PRIMARY KEY (context_id, id),
     CHECK (unit NOT IN ('Cel','Gy') OR modality = 'environmental'),
+    CHECK ((action_state = 'reported') = (action IS NOT NULL)),
     CHECK ((dose_state = 'reported') = (dose IS NOT NULL)),
     CHECK ((dose IS NULL) = (unit IS NULL)),
     CHECK (dose > '-Infinity' AND dose < 'Infinity' AND
@@ -84,7 +87,7 @@ CREATE TABLE kg.context_component (
     CHECK ((onset_state = 'reported') = (onset_s IS NOT NULL)),
     CHECK ((duration_state = 'reported') = (duration_s IS NOT NULL)),
     CHECK ((order_state = 'reported') = (step IS NOT NULL)),
-    UNIQUE NULLS NOT DISTINCT (context_id, modality, entity, action, dose_state, dose, unit,
+    UNIQUE NULLS NOT DISTINCT (context_id, modality, entity, action_state, action, dose_state, dose, unit,
         onset_state, onset_s, duration_state, duration_s, order_state, step)
 );
 CREATE INDEX component_lookup ON kg.context_component (entity, context_id);
@@ -100,7 +103,7 @@ LANGUAGE sql STABLE AS $$
          FROM kg.context_term WHERE context_id = (c).id),
         (SELECT jsonb_agg(item ORDER BY item::text COLLATE "C")
          FROM (
-            SELECT jsonb_build_array(modality, entity, action, dose_state, trim_scale(dose), unit,
+            SELECT jsonb_build_array(modality, entity, action_state, action, dose_state, trim_scale(dose), unit,
                 onset_state, trim_scale(onset_s), duration_state, trim_scale(duration_s),
                 order_state, step) AS item
             FROM kg.context_component WHERE context_id = (c).id
@@ -161,6 +164,25 @@ END;
 $$;
 CREATE TRIGGER add_term BEFORE INSERT ON kg.context_term
     FOR EACH ROW EXECUTE FUNCTION kg.require_open_context();
+-- A condition can represent a defined intervention in any modality.
+CREATE FUNCTION kg.check_component_kind() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM kg.entity e WHERE e.stable_id = NEW.entity AND
+        (e.kind = 'condition' OR CASE NEW.modality
+            WHEN 'genetic' THEN e.kind IN ('gene','transcript')
+            WHEN 'chemical' THEN e.kind = 'small_molecule'
+            WHEN 'environmental' THEN e.kind = 'small_molecule'
+            WHEN 'cytokine' THEN e.kind IN ('protein','complex')
+        END)
+    ) THEN
+        RAISE EXCEPTION 'incompatible component entity' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER component_kind BEFORE INSERT ON kg.context_component
+    FOR EACH ROW EXECUTE FUNCTION kg.check_component_kind();
 CREATE TRIGGER add_component BEFORE INSERT ON kg.context_component
     FOR EACH ROW EXECUTE FUNCTION kg.require_open_context();
 
@@ -176,7 +198,8 @@ CREATE TABLE kg.technical_context (
     biological_replicates integer CHECK (biological_replicates > 0),
     technical_state kg.value_state NOT NULL DEFAULT 'unreported',
     technical_replicates integer CHECK (technical_replicates > 0),
-    confounded boolean, -- NULL means unassessed
+    confounded boolean, -- authoritative flag, NULL means unassessed
+    detail_count integer NOT NULL CHECK (detail_count >= 0),
     CHECK ((biological_state = 'reported') = (biological_replicates IS NOT NULL)),
     CHECK ((technical_state = 'reported') = (technical_replicates IS NOT NULL)),
     UNIQUE (id, context_id)
@@ -231,12 +254,45 @@ CREATE TABLE kg.technical_term (
 );
 CREATE INDEX technical_lookup ON kg.technical_term (dimension, normalized, report_id);
 
+-- Declare the total across all three detail tables. Committed reports
+-- cannot be extended because every insertion must preserve that count.
+CREATE FUNCTION kg.check_report() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    report bigint;
+BEGIN
+    IF TG_TABLE_NAME = 'technical_context' THEN
+        report := NEW.id;
+    ELSE
+        report := NEW.report_id;
+    END IF;
+    IF NOT EXISTS (
+        SELECT FROM kg.technical_context r WHERE r.id = report
+          AND r.detail_count = (SELECT count(*) FROM kg.reported_term WHERE report_id = report)
+                             + (SELECT count(*) FROM kg.reported_component WHERE report_id = report)
+                             + (SELECT count(*) FROM kg.technical_term WHERE report_id = report)
+          AND (r.confounded IS TRUE OR NOT EXISTS (
+              SELECT FROM kg.technical_term WHERE report_id = report
+              AND dimension = 'confounding' AND state = 'reported'))
+    ) THEN
+        RAISE EXCEPTION 'incomplete, extended or inconsistent report' USING ERRCODE = '23514';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
 CREATE TRIGGER immutable_context BEFORE DELETE OR TRUNCATE ON kg.context
     FOR EACH STATEMENT EXECUTE FUNCTION kg.reject_identity_change();
 DO $$
 DECLARE
     relation text;
 BEGIN
+    FOREACH relation IN ARRAY ARRAY[
+        'technical_context','reported_term','reported_component','technical_term'
+    ] LOOP
+        EXECUTE format('CREATE CONSTRAINT TRIGGER complete_report AFTER INSERT
+            ON kg.%I DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+            EXECUTE FUNCTION kg.check_report()', relation);
+    END LOOP;
     FOREACH relation IN ARRAY ARRAY[
         'context_term','context_component','reported_term','reported_component',
         'technical_context','technical_term'
@@ -247,8 +303,9 @@ BEGIN
 END;
 $$;
 
--- An exact scope requires the same normalized content and at least one
--- reported fact. Missing states and independent claims never match exactly.
+-- Exact scopes require reported biology or an intervention. Explicitly
+-- unknown or withheld details preclude exactness. Omitted dimensions are
+-- unreported and cannot satisfy a request that specifies those dimensions.
 CREATE FUNCTION kg.match_context(scope kg.label, wanted kg.label,
                                  allow_independent boolean DEFAULT false)
 RETURNS text LANGUAGE sql STABLE AS $$
@@ -259,9 +316,17 @@ RETURNS text LANGUAGE sql STABLE AS $$
         END
         FROM kg.context c, kg.context w
         WHERE c.stable_id = scope AND w.stable_id = wanted AND w.state = 'specified'
-          AND (w.design IN ('observational','interventional') OR w.sample_s IS NOT NULL
-               OR EXISTS (SELECT FROM kg.context_term t
-                          WHERE t.context_id = w.id AND t.state = 'reported'))
+          AND (w.design = 'interventional' OR EXISTS (
+              SELECT FROM kg.context_term t WHERE t.context_id = w.id
+              AND t.state = 'reported' AND t.dimension NOT IN ('control','culture')))
+          AND w.design NOT IN ('unknown','withheld')
+          AND w.sample_state NOT IN ('unknown','withheld')
+          AND NOT EXISTS (SELECT FROM kg.context_term t WHERE t.context_id = w.id
+                          AND t.state IN ('unknown','withheld'))
+          AND NOT EXISTS (
+              SELECT FROM kg.context_component p WHERE p.context_id = w.id
+              AND ARRAY[p.action_state,p.dose_state,p.onset_state,p.duration_state,p.order_state]
+                  && ARRAY['unknown','withheld']::kg.value_state[])
     ), 'unsupported')
 $$;
 
