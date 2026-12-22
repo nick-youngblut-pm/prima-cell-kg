@@ -296,7 +296,7 @@ def test_unresolved_event_participant(graph: Database) -> None:
                                 participant_count,revision)
         VALUES (10,'one','r1','event','conversion',false,2,2);
         INSERT INTO kg.participant VALUES (10,8,'small_molecule','input',1,NULL,NULL,1,'v2','resolved'),
-            (10,11,'family','catalyst',1,NULL,NULL);
+            (10,11,'family','catalyst',1,NULL,NULL,NULL,NULL,NULL);
         INSERT INTO kg.identifier(namespace, accession, source_release, kind, obsolete,revision)
         VALUES ('local','compound','r1','small_molecule',true,2);
         SET CONSTRAINTS ALL IMMEDIATE
