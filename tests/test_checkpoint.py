@@ -395,7 +395,7 @@ def test_interrupted_reservation_survives_takeover(
         with pytest.raises(Hold, match="unverified"):
             store.recover(current)
         env.ledger.settled[key] = Amount(0)
-    reconciled = store.recover(current)
+    reconciled = store.recover(store.read(current.lease))
     assert reconciled.manifest.preparing is None
     assert (
         Balance("slurm", CAPS["slurm"], Amount(0), 0) in reconciled.manifest.last_budget
@@ -420,7 +420,7 @@ def test_discovered_job_id_must_also_be_unique(env: Fixture) -> None:
     with pytest.raises(Hold, match="ambiguous"):
         store.recover(current)
     with pytest.raises(Hold, match="ambiguous"):
-        store.dispatch(current, SLURM)
+        store.dispatch(store.read(current.lease), SLURM)
     assert len(env.ledger.reserved) == 1
 
 
@@ -490,7 +490,7 @@ def test_scheduler_success_remains_pinned_until_output_verifies(
     with pytest.raises(Hold, match="terminal"):
         store.dispatch(takeover, SLURM)
     env.backend.jobs[0] = replace(success, staged=b"done")
-    recovered = store.recover(takeover)
+    recovered = store.recover(store.read(takeover.lease))
     assert recovered.manifest.attempts[0].output_digest == digest
     assert len(env.ledger.reserved) == len(env.backend.jobs) == 1
 
@@ -513,7 +513,7 @@ def test_queued_cancellation_needs_independent_zero_charge(
     with pytest.raises(Hold, match="unverified"):
         store.recover(fresh)
     env.ledger.settled[key] = Amount(0)
-    retry = store.dispatch(fresh, SLURM)
+    retry = store.dispatch(store.read(fresh.lease), SLURM)
     assert retry.manifest.attempts[0].state == "cancelled"
     assert retry.manifest.attempts[1].state == "pending"
     assert (
@@ -598,3 +598,48 @@ def test_provisional_bytes_cannot_pin_expected_digest(env: Fixture) -> None:
     result = verified.manifest.attempts[0]
     assert result.expected_digest == result.output_digest == digest
     assert len(env.backend.jobs) == len(env.ledger.reserved) == 1
+
+
+@pytest.mark.parametrize("prior_failure", [True, False])
+def test_expiry_during_lookup_blocks_retry_across_takeover(
+    env: Fixture, prior_failure: bool
+) -> None:
+    class DelayedBackend(MemoryBackend):
+        expire = False
+
+        def lookup(self, intent: Intent, job_id: str | None) -> tuple[Observation, ...]:
+            matches = super().lookup(intent, job_id)
+            if self.expire:
+                env.now = 10
+            return matches
+
+    backend = DelayedBackend()
+    env.backend = backend
+    store = env.store()
+    current = store.dispatch(acquire(store), SLURM)
+    job = backend.jobs[0]
+    failure = replace(job, state="failed")
+    if prior_failure:
+        backend.jobs[0] = failure
+        current = store.recover(current)
+    backend.jobs[0] = replace(
+        job,
+        state="succeeded",
+        expected_digest=sha256(b"done").hexdigest(),
+        staged=b"done",
+    )
+    backend.expire = True
+    with pytest.raises(Hold, match="stale"):
+        store.recover(current)
+    backend.expire = False
+    backend.jobs[0] = failure
+    takeover = acquire(store, "scheduled")
+    assert takeover.manifest.attempts == current.manifest.attempts
+    with pytest.raises(Hold, match="stale"):
+        store.save(current, NOTES)
+    with pytest.raises(Hold, match="interrupted inspection"):
+        store.dispatch(takeover, SLURM)
+    restarted = env.store(takeover.manifest)
+    with pytest.raises(Hold, match="interrupted inspection"):
+        restarted.dispatch(acquire(restarted), SLURM)
+    assert len(backend.jobs) == len(env.ledger.reserved) == 1

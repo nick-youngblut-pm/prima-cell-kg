@@ -237,6 +237,7 @@ class Manifest:
     attempts: tuple[Attempt, ...] = ()
     last_budget: tuple[Balance, ...] = ()
     preparing: Intent | None = None
+    inspecting: bool = False
 
 
 @dataclass(frozen=True)
@@ -261,6 +262,8 @@ class RestrictedStore(Protocol):
     Enforce a server-side maximum lease duration. Create only if absent.
     Persist the lease, manifest and submission intents across sessions, using
     server time and conditional writes against the object generation.
+    Record inspection intent before lookup. If the writer disappears before
+    saving its observations, require independent resolution before proceeding.
     Serialize acceptance with takeover and reject stale leases at acceptance.
     A client-side check followed by a network call cannot provide that fence.
     """
@@ -616,6 +619,12 @@ class MemoryStore:
 
     def _inspect(self, current: Checkpoint) -> Checkpoint:
         self._guard(current)
+        # A stale holder cannot save what it saw. Leave an explicit hold if
+        # takeover happens before the observations can be committed together.
+        _require(not current.manifest.inspecting, "interrupted inspection")
+        if current.manifest.attempts or current.manifest.preparing is not None:
+            current = self._write(current, replace(current.manifest, inspecting=True))
+
         # Keep verified observations even if another job or accounting is held.
         observed = []
         problems = []
@@ -624,6 +633,7 @@ class MemoryStore:
         except Hold as exc:
             problems.append(exc)
         for attempt in current.manifest.attempts:
+            self._guard(current)
             record = attempt
             try:
                 matches = self._backend.lookup(attempt.intent, attempt.job_id)
@@ -635,9 +645,10 @@ class MemoryStore:
             except Hold as exc:
                 problems.append(exc)
             observed.append(record)
-        if tuple(observed) != current.manifest.attempts:
+        if current.manifest.inspecting:
             current = self._write(
-                current, replace(current.manifest, attempts=tuple(observed))
+                current,
+                replace(current.manifest, attempts=tuple(observed), inspecting=False),
             )
         if problems:
             raise problems[0]
