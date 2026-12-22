@@ -1,0 +1,104 @@
+# Rehearse a scheduled release request
+
+The synthetic schedule can reserve a budget in a disposable PostgreSQL
+ledger, recover a simulated job and ask for manual review of one candidate.
+It cannot submit a job, issue a verdict, approve a candidate or change a
+release pointer. Every automatic request stops, including one backed by a
+passing [synthetic calibration](calibration.md).
+
+## What the rehearsal checks
+
+[The fixture](../tests/test_unattended.py) takes route limits, the protected
+revision, Batch target, concurrent job cap and attempts per work item
+(including the first) from a verified [development plan](../development/README.md).
+The independent operator pins the objective, inputs, software and image,
+each operation's data class, destination, exact request digest, maximum
+charge, billable duration and attempts. The optional publication scope
+identifies the export task, release, audience, purpose and expected catalog
+generation. Omitting it disables requests.
+
+1. Compute `Schedule.scope_id` from the configuration. Derive the policy
+   version using that scope ID if needed. The independent approver records
+   **both** in the [protected ledger](authority.md), with an expiry and
+   explicit limits for each route. For a contributing admission use that
+   same scope and policy. A different configuration requires a fresh
+   decision. Carry forward outstanding liabilities across scopes. Never
+   duplicate a budget by issuing another schedule.
+2. Use a dedicated, idle autocommit accountant connection. Supply fresh
+   synthetic `Meter` observations covering the exact scope, units, limits,
+   sources and enforcement window. Compute bounds independently using
+   `slurm_bound`, `batch_bound` and `model_bound`. Include wall time and
+   startup, queue delay, grace, billing increments and all charges through
+   final billing. A fresh observation alone is insufficient. Verify the
+   enforcement window covers the entire approved duration at reservation
+   and again at acceptance. Use disjoint caps for the main
+   session and every delegate. The fixture reserves one aggregate model
+   allowance with `start_session` before work. The model reservation stays
+   open throughout the rehearsal. Recovery assumes the same enforced
+   allowance covers the resumed session. The deadline runs from the
+   protected model reservation time. A refresh cannot restart that clock
+   or reduce coverage. A new allowance needs independent approval and accounting.
+3. Pass `ScheduledAccounting` to the checkpoint broker. Only that broker
+   supplies reconciled attempt states. Every budget inspection locks the
+   scope by replaying the exact model reservation. The ledger checks the
+   current approver, policy, expiry and holds. An unexpected new reservation
+   rolls back. The broker matches the entire attempt history, checks the
+   meters and uses `authority.exposure` for charges. Notes and cached balances
+   confer no authority. Only a fresh, committed attempt under the current
+   lease can enter the simulated backend. The schedule caps the delay from
+   reservation to acceptance. Preserve enforcement through that entire
+   window plus the task duration. A running job keeps this fixed deadline
+   across recovery. Refuse work that could outlast the model session or
+   scope. If acceptance is too late, hold the reservation. At expiry,
+   reconcile and settle outstanding charges independently outside this helper.
+   The Batch inspector checks the project and region, pinned private
+   Artifact Registry image, request digest, price and duration before
+   reservation and again during reconciliation.
+4. After interruption, reload by run ID and reconcile under a new lease.
+   Stop on missing history, unknown outcomes or lapsed enforcement. Keep
+   each maximum charged until independent settlement or verified cancellation.
+   A late receipt replaces the reservation exactly once. Never add a
+   [Batch inspection](../.agents/skills/batch-handoff/SKILL.md) as another
+   charge. Supply a trusted local inspector with precollected records.
+   The fixture calls `tools.batch_handoff.inspect` on the saved identity,
+   matches and Slurm evidence. Recovery and subsequent work hold on
+   conflicting identity or execution evidence, missing logs or failed
+   output parity. The probe allows one submission. Even after a
+   zero-liability receipt, Batch
+   cancellation requires independent evidence of nonexecution for the
+   exact saved job and no conflicting observations. Only failed or cancelled Slurm
+   work can retry within its cap.
+5. Refresh the checkpoint. Supply the verified candidate metadata, digest,
+   previous and candidate profiles and independent integrity results to
+   `request_publication`. Use `previous=None` only at generation zero.
+   Tasks are permitted options. The export task must succeed and every
+   recorded attempt must be terminal. Review skipped, failed or cancelled
+   tasks and retain the [release comparison](operations.md) for review of
+   drift and rights changes. The helper checks integrity, budget and recovered
+   export bytes before returning keyword arguments for the restricted
+   publisher's `Request(**handoff)`. Refresh again after a hold. The publisher
+   must independently validate the manifest, current catalog generation,
+   all contributing scopes, rights, evidence, reviewer identities, restoration,
+   current exposure and digest-specific approval. No manual approval can
+   override a failed check.
+
+## Verification and limits
+
+Run `uv run --offline --locked pytest tests/test_unattended.py` for the
+configuration checks. [Disposable PostgreSQL CI](../tests/test_unattended_postgres.py)
+uses separate logins. Its lost-acknowledgement case checks that a Batch
+reservation of 690 USD millionths (330 seconds including startup, at two
+millionths per second plus 30 fixed) survives interruption. A new
+accountant connection verifies the reservation and records a single
+charge of 315 after reconciliation, while all 10 model tokens remain
+reserved. Other cases exercise competing requests, retries, expired and
+revoked authority, denied writes, changed scope and overrun holds.
+
+The fixture operator supplies trusted synthetic observations. The in-memory
+broker models one serialized writer. Neither authenticates real backend
+events. Live use remains blocked pending independent administration and
+role checks, actual route pricing and hard limits, fresh provider and
+scheduler evidence, durable fenced recovery and a separately verified
+publisher. Automatic promotion also requires independent held-out calibration
+for every included source type, predicate and evidence class under the exact
+models, prompts and policy, plus approved recovery and spending evidence.
