@@ -73,17 +73,21 @@ one CPU, 512 MiB and five minutes. It requests no GPU. Reassess resources
 for other work and require a justified, explicit GPU count if needed.
 Disable automatic retries and confirm site policy enforces the bounds.
 
-- Before even a smoke test, verify independent authority, current lease,
-  scope, expiry, budget, concurrency and receipt freshness policy. Reserve
-  each requested count times maximum wall hours against every applicable
-  limit. The example needs at least 1/12 CPU-hour and zero GPU-hours per
+- During offline setup, define each route's unit, ceiling, independent
+  receipt source and maximum receipt age. Before even a smoke test, verify
+  those approved limits in the independently administered spending store.
+  Check authority, lease, scope, expiry, remaining budget and concurrency.
+- In that store, reserve each requested count times maximum wall hours
+  against every applicable limit. Require confirmation before dispatch.
+  The example needs at least 1/12 CPU-hour and zero GPU-hours per
   attempt. Round up for allocation granularity, enforced overruns and billing
   rules. Hold if exposure is unbounded or any control is unverified.
 - Include separate model and other charges. Count settled usage and open
   commitments once. Local fixtures cannot grant authority or settle charges.
-- Persist the run ID, unique attempt ID, request, reservation, code, image
-  pair, effective mount plan and next action before dispatch. Recheck the
-  lease and authority at dispatch. Only a separately authorized holder may
+- Keep only the reservation reference in the agent's run record. Before
+  dispatch, persist the run ID, unique attempt ID, request, code, image pair,
+  effective mount plan and next action. Recheck the lease, authority and
+  confirmed reservation at dispatch. Only a separately authorized holder may
   submit. Put the attempt ID in the comment and save the job ID immediately.
 
 ## Recover without duplicate work

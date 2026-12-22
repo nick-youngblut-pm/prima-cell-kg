@@ -1,7 +1,11 @@
 import hashlib
 import json
 import re
+import shutil
+import subprocess
+import sys
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -59,7 +63,26 @@ def test_checkpoint_and_resume(tmp_path: Path) -> None:
     assert probe(tmp_path) == "checkpoint written"
     checkpoint = tmp_path / "checkpoint"
     assert checkpoint.read_bytes() == b"v1 10\n"
-    assert probe(tmp_path) == "sum=55"
+    fresh = tmp_path / "next-attempt"
+    fresh.mkdir()
+    staged = shutil.copyfile(checkpoint, fresh / "checkpoint")
+    assert sha(staged.read_bytes()) == sha(checkpoint.read_bytes())
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from pathlib import Path; import sys; from containers.probe import probe; "
+                "print(probe(Path(sys.argv[1])))"
+            ),
+            str(fresh),
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert result.stdout.strip() == "sum=55"
     checkpoint.write_bytes(b"v1 1")
     with pytest.raises(ValueError, match="Invalid checkpoint"):
         probe(tmp_path)
@@ -85,6 +108,14 @@ def test_conversion_requires_exact_artifacts(tmp_path: Path) -> None:
         )
 
     verify(sha(b"platform"))
+    unrelated = replace(record, oci_manifest=sha(b"unrelated"))
+    with pytest.raises(ValueError, match="OCI manifest mismatch"):
+        unrelated.verify(
+            approved_oci=sha(b"platform"),
+            manifest=manifest,
+            recipe=recipe,
+            squashfs=squashfs,
+        )
     for wrong in ("latest", sha(b"index")):
         with pytest.raises(ValueError):
             verify(wrong)
