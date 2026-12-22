@@ -459,6 +459,7 @@ class ScheduledAccounting:
         reserved: dict[UUID, int],
         proposed: Work | None,
         now: int,
+        scope_expiry: int,
     ) -> int:
         schedule = self.schedule
         windows = {m.limit.route: m.enforced_until for m in self.meters}
@@ -469,10 +470,12 @@ class ScheduledAccounting:
         )
         _require(windows["model"] >= end, "short model enforcement")
         _require(now < end, "expired model session")
+        horizon = min(end, scope_expiry)
         if proposed is not None:
             duration = schedule.acceptance_seconds + schedule.task(proposed).max_seconds
             _require(
-                now + duration < windows[proposed.route], "short enforcement window"
+                now + duration < min(windows[proposed.route], horizon),
+                "short enforcement window",
             )
         for attempt in manifest.attempts:
             if attempt.state not in ("unknown", "pending", "running"):
@@ -486,7 +489,8 @@ class ScheduledAccounting:
             last_billable = accept_by + schedule.task(intent.work).max_seconds
             end = min(end, last_billable)
             _require(
-                windows[intent.work.route] >= last_billable, "short enforcement window"
+                windows[intent.work.route] >= last_billable and last_billable < horizon,
+                "short enforcement window",
             )
         return end
 
@@ -522,7 +526,8 @@ class ScheduledAccounting:
             _require(charged.fits(ceiling), "budget exceeded")
             balances.append(Balance(limit.route, ceiling, charged, pending))
 
-        deadline, server_time = cast(tuple[int, int], rows[-1][9:])
+        scope_expiry, server_time = cast(tuple[int, int], rows[-1][9:])
+        deadline = scope_expiry
         for meter in self.meters:
             _require(
                 meter.scope_id == manifest.run.scope_id
@@ -538,7 +543,9 @@ class ScheduledAccounting:
             )
         deadline = min(
             deadline,
-            self._coverage(manifest, reserved, proposed, max(now, server_time)),
+            self._coverage(
+                manifest, reserved, proposed, max(now, server_time), scope_expiry
+            ),
         )
         _require(
             max(now, server_time) < deadline,

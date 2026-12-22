@@ -111,6 +111,8 @@ class BatchEvidence:
             if self.matches or self.nonexecution != expected:
                 raise ValueError("unverified Batch cancellation")
             return "cancelled", None
+        if self.nonexecution is not None:
+            raise ValueError("execution conflicts with nonexecution evidence")
         result = inspect(self.probe, recorded(attempt), self.matches, slurm=self.slurm)
         return result.state, result.output_digest
 
@@ -270,7 +272,9 @@ def test_lost_ack_and_delayed_billing(
     assert len(backend.jobs) == 1
 
 
-@pytest.mark.parametrize("problem", ["parity", "bytes", "identity", "log"])
+@pytest.mark.parametrize(
+    "problem", ["parity", "bytes", "identity", "log", "nonexecution"]
+)
 def test_probe_blocks_recovery_and_new_work(
     ledger: ScheduledAccounting, evidence: BatchEvidence, problem: str
 ) -> None:
@@ -278,6 +282,8 @@ def test_probe_blocks_recovery_and_new_work(
     current = store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
     probe = evidence.probe
     bound = recorded(current.manifest.attempts[0]).bind(probe)
+    if problem == "nonexecution":
+        evidence.nonexecution = bound
     if problem == "identity":
         bound = replace(bound, attempt_id=uuid4())
     if problem != "parity":
@@ -418,7 +424,7 @@ def test_delay_after_reservation_holds_before_acceptance(
 
 
 def test_active_probe_keeps_its_original_deadline(
-    ledger: ScheduledAccounting, evidence: BatchEvidence
+    ledger: ScheduledAccounting, evidence: BatchEvidence, logins: dict[str, Connection]
 ) -> None:
     now = int(time())
     batch, *others = ledger.meters
@@ -428,7 +434,43 @@ def test_active_probe_keeps_its_original_deadline(
     job = recorded(current.manifest.attempts[0]).bind(evidence.probe)
     evidence.matches = (Observation(job, "pending", "example-log"),)
     now += 40
-    assert store.recover(current).manifest.attempts[0].state == "pending"
+    active = store.recover(current).manifest
+    assert active.attempts[0].state == "pending"
+    short = replace(ledger, meters=(replace(batch, enforced_until=now + 200), *others))
+    with pytest.raises(Hold, match="short enforcement"):
+        short.check(active, now)
+    logins["owner"].execute(
+        "UPDATE authority.reservation SET reserved_at=clock_timestamp()-interval '341 seconds' WHERE attempt_id=%s",
+        (job.attempt_id,),
+    )
+    with pytest.raises(Hold, match="expired"):
+        tight.check(active, now)
+    assert ledger.db.execute(
+        BALANCE, (ledger.schedule.scope_id, "batch")
+    ).fetchone() == (690, 0, 1)
+
+
+@pytest.mark.parametrize("cutoff", ["session", "scope"])
+def test_new_work_must_fit_the_remaining_time(
+    ledger: ScheduledAccounting, logins: dict[str, Connection], cutoff: str
+) -> None:
+    store, backend, current = begin(ledger)
+    if cutoff == "session":
+        logins["owner"].execute(
+            "UPDATE authority.reservation SET reserved_at=clock_timestamp()-interval '300 seconds' WHERE attempt_id=%s",
+            (ledger.schedule.session,),
+        )
+    else:
+        logins["owner"].execute(
+            "UPDATE authority.scope SET expires_at=clock_timestamp()+interval '300 seconds' WHERE scope_id=%s",
+            (ledger.schedule.scope_id,),
+        )
+    with pytest.raises(Hold, match="short enforcement"):
+        store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
+    assert not backend.jobs
+    assert ledger.db.execute(
+        BALANCE, (ledger.schedule.scope_id, "batch")
+    ).fetchone() == (0, 0, 0)
 
 
 def test_cancellation_requires_zero_liability(ledger: ScheduledAccounting) -> None:
@@ -630,7 +672,7 @@ def test_manual_request_only(ledger: ScheduledAccounting, plan: Plan) -> None:
         )
 
 
-@pytest.mark.parametrize("reason", ["revoked", "expired", "overrun"])
+@pytest.mark.parametrize("reason", ["revoked", "expired", "overrun", "within_ceiling"])
 def test_authority_cannot_be_forged(
     ledger: ScheduledAccounting, logins: dict[str, Connection], reason: str
 ) -> None:
@@ -655,9 +697,14 @@ def test_authority_cannot_be_forged(
                 expires_at=clock_timestamp()-interval '1 hour' WHERE scope_id=%s""",
                 (scope,),
             )
-        else:
+        elif reason == "overrun":
             settle(ledger, ledger.schedule.session, 11, expected="overrun")
-        with pytest.raises(Hold):
+        else:
+            settle(ledger, backend.jobs[0].intent.attempt_id, 7, 3, expected="overrun")
+            assert ledger.db.execute(BALANCE, (scope, "slurm")).fetchone() == (7, 3, 0)
+            assert ledger.db.execute(BALANCE, (scope, "model")).fetchone() == (10, 0, 1)
+            assert ledger.schedule.grant(SECOND).maximum == Amount(3, 3)
+        with pytest.raises(Hold, match="protected accounting") as denied:
             request_publication(
                 store,
                 current,
@@ -669,8 +716,10 @@ def test_authority_cannot_be_forged(
                 previous=OLD,
                 checks=PASSED,
             )
-        with pytest.raises(Hold):
+        assert "inactive scope" in str(denied.value.__cause__)
+        with pytest.raises(Hold, match="protected accounting") as denied:
             store.dispatch(store.read(current.lease), SECOND)
+        assert "inactive scope" in str(denied.value.__cause__)
     finally:
         if reason == "revoked":
             owner.execute(

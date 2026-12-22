@@ -48,7 +48,9 @@ generation. Omitting it disables requests.
    lease can enter the simulated backend. The schedule caps the delay from
    reservation to acceptance. Preserve enforcement through that entire
    window plus the task duration. A running job keeps this fixed deadline
-   across recovery. If acceptance is too late, hold the reservation.
+   across recovery. Refuse work that could outlast the model session or
+   scope. If acceptance is too late, hold the reservation. At expiry,
+   reconcile and settle outstanding charges independently outside this helper.
    The Batch inspector checks the project and region, pinned private
    Artifact Registry image, request digest, price and duration before
    reservation and again during reconciliation.
@@ -60,8 +62,9 @@ generation. Omitting it disables requests.
    charge. Supply a trusted local inspector with precollected records.
    The fixture calls `tools.batch_handoff.inspect` on the saved identity,
    matches and Slurm evidence. Recovery and subsequent work hold on
-   conflicting identity, missing logs or failed output parity. The probe
-   allows one submission. Even after a zero-liability receipt, Batch
+   conflicting identity or execution evidence, missing logs or failed
+   output parity. The probe allows one submission. Even after a
+   zero-liability receipt, Batch
    cancellation requires independent evidence of nonexecution for the
    exact saved job and no conflicting observations. Only failed or cancelled Slurm
    work can retry within its cap.
