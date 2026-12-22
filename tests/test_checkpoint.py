@@ -552,3 +552,49 @@ def test_exact_replay_is_idempotent_but_conflicting_reuse_holds(env: Fixture) ->
     with pytest.raises(Hold, match="conflicting replay"):
         env.ledger.reserve(manifest, replace(intent, work=BATCH), 1)
     assert env.ledger.reserved == {intent.attempt_id: (intent, Amount(300, 30))}
+
+
+def test_conflicting_completion_blocks_retry_after_takeover(env: Fixture) -> None:
+    store = env.store()
+    current = store.dispatch(acquire(store), SLURM)
+    job = env.backend.jobs[0]
+    failure = replace(job, state="failed")
+    env.backend.jobs[0] = failure
+    failed = store.recover(current)
+    assert failed.manifest.attempts[0].state == "failed"
+    env.backend.jobs[0] = replace(
+        job,
+        state="succeeded",
+        expected_digest=sha256(b"done").hexdigest(),
+        staged=b"done",
+    )
+    with pytest.raises(Hold, match="terminal"):
+        store.recover(failed)
+    env.now = 10
+    env.backend.jobs[0] = failure
+    takeover = acquire(store, "scheduled")
+    with pytest.raises(Hold, match="terminal"):
+        store.dispatch(takeover, SLURM)
+    assert len(env.backend.jobs) == len(env.ledger.reserved) == 1
+
+
+def test_provisional_bytes_cannot_pin_expected_digest(env: Fixture) -> None:
+    store = env.store()
+    current = store.dispatch(acquire(store), SLURM)
+    job = env.backend.jobs[0]
+    env.backend.jobs[0] = replace(job, state="succeeded", staged=b"wrong")
+    with pytest.raises(Hold, match="output"):
+        store.recover(current)
+    env.now = 10
+    takeover = acquire(store, "scheduled")
+    attempt = takeover.manifest.attempts[0]
+    assert attempt.output_digest is None
+    assert attempt.expected_digest is None
+    digest = sha256(b"correct").hexdigest()
+    env.backend.jobs[0] = replace(
+        job, state="succeeded", expected_digest=digest, staged=b"correct"
+    )
+    verified = store.recover(takeover)
+    result = verified.manifest.attempts[0]
+    assert result.expected_digest == result.output_digest == digest
+    assert len(env.backend.jobs) == len(env.ledger.reserved) == 1

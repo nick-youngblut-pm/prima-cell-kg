@@ -84,13 +84,20 @@ class Intent:
 
 @dataclass(frozen=True)
 class Attempt:
-    """State is scheduler evidence. Only output_digest denotes verified bytes."""
+    """State is scheduler evidence. Only output_digest denotes verified bytes.
+
+    Keep provisional staging observations distinct from independent expectations.
+    Conflicting terminal evidence blocks retry pending independent resolution.
+    The broker cannot clear that conflict.
+    """
 
     intent: Intent
     job_id: str | None
     state: State = "unknown"
     output_digest: str | None = None
     expected_digest: str | None = None
+    staged_digest: str | None = None
+    terminal_conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,25 +146,36 @@ def _record(
             backend.lookup(attempt.intent, job.job_id) == matches,
             "ambiguous discovered ID",
         )
-    if attempt.state in ("succeeded", "failed", "cancelled"):
+    if attempt.terminal_conflict:
+        return attempt
+    if attempt.state in ("failed", "cancelled") and job.state != attempt.state:
+        # A reversion to the first outcome cannot erase contrary evidence.
+        _require(job.state != "unknown", "unknown outcome")
+        return replace(attempt, terminal_conflict=True)
+    if attempt.state == "succeeded":
         _require(job.state == attempt.state, "terminal state changed")
     if attempt.state == "running":
         _require(
             job.state in ("running", "succeeded", "failed"), "execution already started"
         )
-    expected = attempt.expected_digest or job.expected_digest
-    if expected is None and job.staged is not None:
-        expected = sha256(job.staged).hexdigest()
+    staged = attempt.staged_digest
+    if job.staged is not None:
+        staged = sha256(job.staged).hexdigest()
     return replace(
-        attempt, job_id=job.job_id, state=job.state, expected_digest=expected
+        attempt,
+        job_id=job.job_id,
+        state=job.state,
+        expected_digest=attempt.expected_digest or job.expected_digest,
+        staged_digest=staged,
     )
 
 
 def _verify(record: Attempt, job: Observation) -> Attempt:
+    _require(not record.terminal_conflict, "conflicting terminal states")
     if record.state == "succeeded":
-        if job.staged is None:
+        if job.staged is None or record.staged_digest is None:
             raise Hold("missing output")
-        digest = sha256(job.staged).hexdigest()
+        digest = record.staged_digest
         _require(
             job.expected_digest == record.expected_digest == digest
             and record.output_digest in (None, digest),
@@ -171,6 +189,7 @@ def _verify(record: Attempt, job: Observation) -> Attempt:
         job.staged is None
         and job.expected_digest is None
         and record.expected_digest is None
+        and record.staged_digest is None
         and record.output_digest is None,
         "conflicting output",
     )
@@ -451,7 +470,10 @@ class MemoryAccounting:
         prior = [a for a in manifest.attempts if a.intent.work == intent.work]
         _require(
             len(prior) < grant.max_attempts
-            and all(a.state in ("failed", "cancelled") for a in prior),
+            and all(
+                a.state in ("failed", "cancelled") and not a.terminal_conflict
+                for a in prior
+            ),
             "duplicate work or attempt limit",
         )
         for balance in balances:
@@ -585,6 +607,8 @@ class MemoryStore:
             attempt.state in ("unknown", "pending", "cancelled")
             and attempt.output_digest is None
             and attempt.expected_digest is None
+            and attempt.staged_digest is None
+            and not attempt.terminal_conflict
             and self._accounting.reservation(run, attempt.intent) == "cancelled",
             "missing submission or cancellation evidence",
         )
