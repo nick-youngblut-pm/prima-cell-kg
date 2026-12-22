@@ -18,8 +18,10 @@ or database just because its identifier differs.
    The stable ID identifies a report version. A reviewed correction can
    retain the same locator. Select only admitted versions at the requested
    cutoff before grouping. Pin the exact experiment IDs in each traceable
-   report as a sorted, unique array. The insert trigger checks membership
-   in the observation ancestry and can fill an empty array only when that
+   report in `experiment_ids`, sorted
+   in byte order (`COLLATE "C"`) without duplicates. The insert trigger checks membership
+   in the observation ancestry. Complete all experiment and sample links
+   first, even when constraints are deferred. The trigger can fill an empty array only when that
    ancestry has one experiment. A pool names every contributing experiment.
    Register each physical sample once under the original study and model
    subsequent deposits as derived artifacts. Mark unresolved cross-study
@@ -28,7 +30,7 @@ or database just because its identifier differs.
    an exact comparison, even under a different assay or analysis. A paper
    can contain several independent samples. Unavoidable ambiguity goes in
    `unknown` or `publication_only` and contributes coverage alone.
-   Leave both experiment arrays empty. A citation with no attributable
+   Leave `experiment_ids` empty for both statuses. A citation with no attributable
    observations can use a reference artifact with zero experiments and
    the publication ID. Retain all known sources needed for rights checks
    independently of the absence of a vote.
@@ -37,7 +39,14 @@ or database just because its identifier differs.
    and readout. A positive observation of inhibition supports inhibition.
    An opposite sign opposes a claim only under a reviewed rule declaring
    the two effects exclusive. Missing comparison details preclude sign
-   comparison. Supply `classify(null_interval=...)` only for a reported
+   comparison. Resolve the context state and all required terms and
+   components before constructing a scope. An arbitrary scope ID cannot
+   establish completeness. Skip sign comparison for missing dimensions,
+   mechanisms or molecular states. Keep the stored stance for the same
+   assertion, including inconclusive hypotheses. Only a supporting
+   observation can become opposition to a different, exclusive opposite
+   claim. Do not reverse stored opposition or nulls.
+   Supply `classify(null_interval=...)` only for a reported
    null test. Keep confidence intervals for directional results in the
    evidence row without passing them to that argument. An interval qualifies as a null only when fully inside
    predefined equivalence bounds. Hypotheses carry no observed support.

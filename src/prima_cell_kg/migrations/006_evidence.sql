@@ -55,6 +55,7 @@ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp SET row_security = off AS
 DECLARE
     choices text[];
     ancestor_count integer;
+    incomplete boolean;
 BEGIN
     IF NEW.independence <> 'traceable' THEN
         RETURN NEW;
@@ -66,16 +67,29 @@ BEGIN
     ), bounded AS MATERIALIZED (
         SELECT id FROM reach LIMIT 1001
     ), experiments AS (
-        SELECT DISTINCT e.stable_id::text AS label FROM bounded b
+        SELECT DISTINCT e.id, e.stable_id::text AS label, e.sample_count FROM bounded b
         JOIN kg.artifact_experiment ae ON ae.artifact_id = b.id
         JOIN kg.experiment e ON e.id = ae.experiment_id
         LIMIT 1001
     )
     SELECT (SELECT count(*) FROM bounded),
-           ARRAY(SELECT label FROM experiments ORDER BY label COLLATE "C")
-    INTO ancestor_count, choices;
+           ARRAY(SELECT label FROM experiments ORDER BY label COLLATE "C"),
+           EXISTS (
+               SELECT FROM bounded b LEFT JOIN kg.artifact a ON a.id = b.id
+               WHERE a.experiment_count IS DISTINCT FROM (
+                   SELECT count(*) FROM kg.artifact_experiment ae WHERE ae.artifact_id = b.id
+               )
+           ) OR EXISTS (
+               SELECT FROM experiments x WHERE x.sample_count <> (
+                   SELECT count(*) FROM kg.experiment_sample es WHERE es.experiment_id = x.id
+               )
+           )
+    INTO ancestor_count, choices, incomplete;
     IF ancestor_count > 1000 OR cardinality(choices) > 1000 THEN
         RAISE EXCEPTION 'report ancestry exceeds limit' USING ERRCODE = '23514';
+    END IF;
+    IF incomplete THEN
+        RAISE EXCEPTION 'incomplete experiment or sample links' USING ERRCODE = '23514';
     END IF;
     IF cardinality(NEW.experiment_ids) = 0 AND cardinality(choices) = 1 THEN
         NEW.experiment_ids := choices;
@@ -85,7 +99,7 @@ BEGIN
        OR NEW.experiment_ids <> ARRAY(
            SELECT DISTINCT x COLLATE "C" FROM unnest(NEW.experiment_ids) AS t(x) ORDER BY 1
        ) THEN
-        RAISE EXCEPTION 'select the exact experiments in this report' USING ERRCODE = '23514';
+        RAISE EXCEPTION 'select the exact experiments in byte order without duplicates' USING ERRCODE = '23514';
     END IF;
     RETURN NEW;
 END

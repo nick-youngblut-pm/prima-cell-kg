@@ -2,11 +2,15 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import StrEnum
 from math import isfinite
 
 from prima_cell_kg.schema import Database, ensure_working, verify_ledger
 
+type Bound = int | float | Decimal
+
+_MAX_SAMPLE_ROWS = 100_000
 RULE = "exact-observations-v1"
 _MISSING = {"unknown", "unreported", "inapplicable", "withheld"}
 
@@ -52,16 +56,26 @@ class Claim:
             raise ValueError("signed claim required")
 
 
+def _finite(value: Bound) -> bool:
+    if isinstance(value, Decimal):
+        return value.is_finite()
+    return type(value) is int or (type(value) is float and isfinite(value))
+
+
 def classify(
     query: Claim,
     observation: Claim,
     *,
     exclusive: bool,
-    null_interval: tuple[float, float] | None = None,
-    equivalence: tuple[float, float] | None = None,
+    null_interval: tuple[Bound, Bound] | None = None,
+    equivalence: tuple[Bound, Bound] | None = None,
 ) -> Stance | None:
     """Compare signed effects. None means a separate proposition, outside coverage.
 
+    Resolve context state, required terms and molecular details first. Skip
+    sign comparison when any is missing. For stored evidence, retain its
+    own stance on the same assertion. Only compare stored support against
+    a different, mutually exclusive opposite claim.
     Supply null_interval only for a reported null test. Directional estimates
     retain their confidence intervals separately from this comparison.
     """
@@ -80,23 +94,11 @@ def classify(
     if null_interval is None:
         return Stance.SUPPORT
     low, high = null_interval
-    if not (
-        type(low) in (int, float)
-        and type(high) in (int, float)
-        and isfinite(low)
-        and isfinite(high)
-        and low <= high
-    ):
+    if not (_finite(low) and _finite(high) and low <= high):
         raise ValueError("invalid interval")
     if equivalence is not None:
         left, right = equivalence
-        if not (
-            type(left) in (int, float)
-            and type(right) in (int, float)
-            and isfinite(left)
-            and isfinite(right)
-            and left < 0 < right
-        ):
+        if not (_finite(left) and _finite(right) and left < 0 < right):
             raise ValueError("invalid equivalence bounds")
         if left <= low <= high <= right:
             return Stance.NULL
@@ -209,8 +211,9 @@ def load_reports(
 
     Require a statement timeout and one canonical registration per physical
     sample. Record unresolved aliasing as unknown before selecting reports.
-    Stances here refer to each report's own assertion. Apply the predicate's
-    comparison rule before passing reports for one proposition to group_reports.
+    Keep each report's own stance for its assertion. For other assertions
+    compare only supporting observations with resolved, exclusive scope.
+    Never infer a directional observation from a hypothesis or null.
     """
     if len(ids) > 10_000:
         raise ValueError("report selection exceeds limit")
@@ -234,14 +237,14 @@ def load_reports(
           AND NOT row_security_active('kg.experiment')
           AND NOT row_security_active('kg.experiment_sample')
           AND NOT row_security_active('kg.sample')
-        LIMIT 100001
+        LIMIT %s
         """,
-        (sorted(ids), revision),
+        (sorted(ids), revision, _MAX_SAMPLE_ROWS + 1),
     )
     samples: dict[str, set[str]] = defaultdict(set)
     own: dict[str, Stance] = {}
     for index, (stable_id, stance, independence, sample) in enumerate(rows):
-        if index >= 100_000:
+        if index >= _MAX_SAMPLE_ROWS:
             raise ValueError("resolved sample rows exceed limit")
         key = str(stable_id)
         own[key] = Stance(str(stance))
