@@ -21,6 +21,10 @@ uv run --locked pytest -m 'not postgres'
 
 ## PostgreSQL checks
 
+The [protected accounting](docs/authority.md) role tests create separate logins
+and a database. They run only in GitHub Actions. A local pass skips those
+checks and does not validate the ledger.
+
 Use a disposable local database only. Tests may change schema and roles.
 On an isolated development machine with Docker, start PostgreSQL 16 and
 wait for it to accept connections. This example trusts local connections
@@ -46,7 +50,8 @@ inspect the staged diff and run `uv run --locked python tools/public_check.py`. 
 the Git index for unexpected file types and common sensitive patterns.
 This heuristic cannot identify all private content. Review each change
 before pushing. CI runs without private inputs, scans captured build and
-test output and prints only status. Reproduce failures locally.
+test output and prints only status. Reproduce failures locally where supported.
+Use the disposable CI cluster for protected accounting checks.
 
 The check covers the current index, excluding commit history. Inspect every
 commit before sharing a branch. If a credential is exposed, revoke or rotate
@@ -73,8 +78,9 @@ verify_revision(connection, "working", revision)
 
 - Select `working`, `protected` or `serving` explicitly. Each has a separate
   revision table in `public` by default. A custom rights ledger tracks its own
-  working revision in its selected namespace. Working and protected schemas may share a
-  database. Use an empty, separate database for serving. Its reader only
+  working revision in its selected namespace. For live accounting, use a
+  [separate protected database](docs/authority.md) under independent control.
+  Use an empty, separate database for serving. Its reader only
   checks compatibility. Never run migrations from a reader.
 - Only a designated administrator runs the protected history. Supply
   `protected_admin` from independent configuration. The helper requires
