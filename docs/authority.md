@@ -18,7 +18,8 @@ only synthetic records in a disposable PostgreSQL 16 cluster.
    or accept a value supplied by a producer. The authenticated and effective
    roles must both match. The owner needs migration privileges on the
    target database. Applications need no database creation privileges.
-   Commit the upgrade before verifying from a fresh owner connection.
+   Use READ COMMITTED for the upgrade. Commit it before verifying from a
+   fresh owner connection.
 
    ```python
    from prima_cell_kg.authority import AUTHORITY_REVISION, install_authority
