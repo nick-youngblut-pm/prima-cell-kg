@@ -65,7 +65,7 @@ def store_context(
     if terms.keys() & missing.keys():
         raise ValueError("a dimension cannot be both reported and missing")
     with connection.transaction():
-        if verify_ledger(connection) not in {"w004_context", "w005_lineage"}:
+        if verify_ledger(connection) in {"w002_rights", "w003_identity"}:
             raise RuntimeError("Unsupported context revision")
         try:
             with connection.transaction():
