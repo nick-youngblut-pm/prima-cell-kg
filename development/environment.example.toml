@@ -34,7 +34,6 @@ publisher = ""
 builder = ""
 reader = ""
 sibling_reader = ""
-provisioner = ""
 
 # Proposed bounds only. Approval belongs in the independent store.
 [slurm]

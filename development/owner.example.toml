@@ -1,2 +1,15 @@
-# The infrastructure owner supplies this independently, outside the checkout.
+# The infrastructure owner supplies these independently, outside the checkout.
 development_project = ""
+
+# Service account IDs. Only the provisioner has database creation rights.
+[administrators]
+provisioner = ""
+working = ""
+protected = ""
+serving = ""
+
+# Exact approved Alembic revisions. No symbolic references.
+[revisions]
+working = ""
+protected = ""
+serving = ""

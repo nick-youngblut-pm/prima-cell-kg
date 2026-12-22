@@ -1,7 +1,8 @@
 # Development access and verification
 
 **Hold all live work.** This directory produces an offline configuration for
-owner review. No service is contacted, configured or authorized. Synthetic
+owner review. The separate restricted script changes databases only when
+called with administrator sessions. No deployment is authorized. Synthetic
 success says nothing about cloud access, spend authority or production.
 Production needs independent configuration and approval.
 
@@ -85,9 +86,8 @@ contents, service keys or static database passwords in configuration or logs.
 - Install reviewed object definitions while closed. The bootstrap SQL
   assumes a staging table, a guarded publication function and vetted SDK
   views with the names below. These are integration contracts. The test
-  substitutes synthetic objects. Never deploy the test function. Apply each
-  bootstrap only on its named fresh database, as owner in one transaction
-  with rollback on error. It cannot repair existing privileges. Keep network
+  substitutes synthetic objects. Never deploy the test function or execute
+  the plan SQL directly. The script cannot repair existing privileges. Keep network
   and login gates closed until all database and object checks pass.
 - In the separate authority database, an independent administrator installs
   only approved protected Alembic revisions using the dedicated migration
@@ -99,6 +99,58 @@ contents, service keys or static database passwords in configuration or logs.
   approver and accountant. Record authenticated logins, role IDs, distinct
   producer and reviewer model identities and versions, the accountable
   approver and policy version. Never use run state as the authority store.
+
+### Restricted database script
+
+Use owner-approved GCP infrastructure tooling for the Cloud SQL instance.
+[The script](../src/prima_cell_kg/provision.py) accepts existing psycopg
+sessions only. It has no client factory or credential provider. Keep it
+behind an independent administrator launcher with workload access denied.
+Never expose these operations to the SDK, main agent or a job manifest.
+
+The owner pins distinct provisioner and migration account IDs and approved
+Alembic revision IDs in the independent pin. Select the working history for
+the working database, protected for authority, and serving only for both
+snapshot databases. Use explicit packaged revision IDs. Verify they include
+the required objects before approval. Baselines alone are test inputs.
+Review the exact plan including grants, compute `plan_digest(plan)`, and
+record that SHA-256 separately under change control. Never derive the
+approved digest at execution. Approval must also bind code, expiry, tier,
+instance and identities. Require an authenticated instance binding from the
+connector and independently check the session belongs to that instance.
+PostgreSQL database names alone cannot prove this.
+
+For each authorized step, the launcher constructs a fresh
+`prima_cell_kg.provision.Target` with settings and owner pin paths, the
+independently approved digest, current effective and resource projects,
+verified instance connection name and approved tier. Use fresh sessions
+without role switching or ambient transactions. Stop on any error or drift.
+Serialize changes per database and keep external login gates closed.
+
+1. As the restricted provisioner with CREATEDB on the instance, call
+   `create_empty(admin)` on an idle autocommit connection to `postgres`.
+   It creates a database closed to connections, removes PUBLIC access and
+   grants the selected migration administrator CREATE inside that database
+   and CONNECT with grant option before enabling connections. Creation
+   cannot roll back. After interruption inspect state independently and hold
+   for reconciliation. Never retry by dropping or adopting an existing target.
+2. Connect to the new database as provisioner and call `prepare(db)` to
+   restrict the public schema and allow the selected migration administrator
+   to manage objects. Remove provisioner access outside approved windows.
+3. As the pinned migration administrator without CREATEDB, call
+   `migrate(db)` on the existing database. It applies the selected Alembic
+   history through SQLAlchemy 2.x and verifies the exact revision. Record
+   the committed result against the database, and for serving include it in
+   the restricted generation catalog. Upgrade only under change approval
+   with traffic drained. Never install raw SQL separately.
+4. Keep consumers blocked during enrollment, loading and validation. Load
+   eligible rows from verified Parquet through PostgreSQL `COPY FROM STDIN`
+   for both initial serving builds and restores. Check keys, indexes and
+   parity. Under separate approval call `grant(db)` as the same migration
+   administrator. It rechecks the revision before issuing initial grants.
+   Require a committed transaction, verify the revision again before use,
+   and run the actual identity checks below before opening traffic. Reject
+   unsupported or mismatched revisions. Withhold access on any failure.
 
 ### Expected application permissions
 
@@ -159,7 +211,8 @@ isolate the target, revoke bindings and drain sessions before investigating.
 1. **Accounting before dispatch.** Isolate destructive drills in separately
    approved disposable verification scopes with unique synthetic receipt
    namespaces and attempts. Never reuse operational receipts. Have the
-   approver bind a finite scope, policy, expiry and each reviewed route to the independent ledger. Compare
+   approver bind a finite scope, policy, expiry and each reviewed route to
+   the independent ledger. Compare
    stored units, ceilings, receipt sources and maximum ages with the plan.
    Exercise denial of direct writes to scope, caps, approvals, verdicts,
    reservations and receipts, and cross-duty calls under real logins.
@@ -231,5 +284,5 @@ isolate the target, revoke bindings and drain sessions before investigating.
 Run `uv run --locked pytest tests/test_development.py -m 'not postgres'` for
 offline checks. Follow the [disposable PostgreSQL instructions](../README.md#postgresql-checks)
 for grant tests. Each case creates and drops a unique test database and
-rolls back the grants and synthetic roles inside it. Real logins, network paths, token renewal,
+removes its synthetic roles. Real cloud logins, network paths, token renewal,
 provider policies, accounting administration and deployment remain pending.

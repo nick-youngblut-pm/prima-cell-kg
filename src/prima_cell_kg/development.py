@@ -3,7 +3,7 @@
 import re
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from psycopg import sql
 
@@ -19,7 +19,12 @@ _ACCOUNTS = {duty for duties in _CONNECTIONS.values() for duty in duties} | {
     "producer",
     "worker",
     "builder",
-    "provisioner",
+}
+HISTORIES: dict[str, Literal["working", "protected", "serving"]] = {
+    "working": "working",
+    "authority": "protected",
+    "snapshot": "serving",
+    "sibling": "serving",
 }
 _ROUTES = {"slurm": "cpu_seconds", "batch": "usd_micros", "model": "tokens"}
 _NAME = r"[a-z][a-z0-9-]{0,61}[a-z0-9]"
@@ -72,13 +77,10 @@ def _routes(settings: dict[str, Any]) -> dict[str, dict[str, str | int]]:
 def _grants(tier: str, database: str, logins: dict[str, str]) -> str:
     """Bootstrap as owner in one transaction on a fresh, closed database."""
     db = sql.Identifier(database)
-    statements = [
+    statements: list[sql.Composable] = [
         sql.SQL(
             "DO $$ BEGIN IF current_database() <> {} THEN RAISE EXCEPTION 'wrong database'; END IF; END $$"
         ).format(sql.Literal(database)),
-        sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(db),
-        sql.SQL("REVOKE ALL ON SCHEMA public FROM PUBLIC"),
-        sql.SQL("ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC"),
     ]
     for duty in _CONNECTIONS[tier]:
         login = sql.Identifier(logins[duty])
@@ -125,7 +127,10 @@ def development_plan(
     if owner_pin.samefile(settings):
         raise ValueError("Independent owner pin required")
     try:
-        pin = _fields(tomllib.loads(owner_pin.read_text()), {"development_project"})
+        pin = _fields(
+            tomllib.loads(owner_pin.read_text()),
+            {"development_project", "administrators", "revisions"},
+        )
         config = tomllib.loads(settings.read_text())
     except ValueError:
         raise ValueError("Invalid private development configuration") from None
@@ -174,6 +179,14 @@ def development_plan(
     ):
         raise ValueError("Application databases required")
     accounts = _distinct(config["accounts"], _ACCOUNTS, _PROJECT)
+    histories: set[str] = set(HISTORIES.values())
+    admins = _distinct(pin["administrators"], histories | {"provisioner"}, _PROJECT)
+    if set(accounts.values()) & set(admins.values()):
+        raise ValueError("Administrator cannot be a workload")
+    revisions = _fields(pin["revisions"], histories)
+    for history, revision in revisions.items():
+        _name(revision, history[0] + r"[0-9]{3}_[a-z][a-z0-9_]{0,26}")
+    accounts.update(admins)
     logins = {duty: f"{account}@{project}.iam" for duty, account in accounts.items()}
     if any(len(login) > 63 for login in logins.values()):
         raise ValueError("Database login too long")
@@ -203,6 +216,8 @@ def development_plan(
             "ssl_mode": "ENCRYPTED_ONLY",
             "connector": {"ip_type": "PRIVATE", "enable_iam_auth": True},
             "databases": databases,
+            "revisions": revisions,
+            "administrators": {duty: logins[duty] for duty in admins},
             "bootstrap": {
                 tier: _grants(tier, db, logins) for tier, db in databases.items()
             },

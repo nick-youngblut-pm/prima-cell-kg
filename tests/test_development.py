@@ -2,7 +2,8 @@
 
 import os
 import tomllib
-from collections.abc import Iterator
+from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -38,7 +39,18 @@ def settings(tmp_path: Path) -> Path:
 def pin(tmp_path: Path) -> Path:
     path = tmp_path / "owner.toml"
     text = (TEMPLATES / "owner.example.toml").read_text()
-    path.write_text(text.replace('""', f'"{PROJECT}"'))
+    for value in (
+        PROJECT,
+        "test-provisioner",
+        "test-working",
+        "test-protected",
+        "test-serving",
+        "w001_base",
+        "p000_base",
+        "s000_base",
+    ):
+        text = text.replace('""', f'"{value}"', 1)
+    path.write_text(text)
     return path
 
 
@@ -48,8 +60,8 @@ def plan(settings: Path, pin: Path) -> dict[str, Any]:
     )
 
 
-def expected_logins(settings: Path) -> dict[str, str]:
-    accounts = tomllib.loads(settings.read_text())["accounts"]
+def expected_logins(settings: Path, field: str = "accounts") -> dict[str, str]:
+    accounts = tomllib.loads(settings.read_text())[field]
     return {duty: f"{account}@{PROJECT}.iam" for duty, account in accounts.items()}
 
 
@@ -59,7 +71,9 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert result == plan(settings, pin)
     assert result["service_accounts"] == {
         duty: f"{login}.gserviceaccount.com"
-        for duty, login in expected_logins(settings).items()
+        for duty, login in (
+            expected_logins(settings) | expected_logins(pin, "administrators")
+        ).items()
     }
     assert result["project"] == PROJECT
     assert result["project_flag"] == f"--project={PROJECT}"
@@ -184,6 +198,22 @@ def test_invalid_config(settings: Path, pin: Path, old: str, new: str) -> None:
         plan(settings, pin)
 
 
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("test-provisioner", "test-publisher"),
+        ("test-working", "test-protected"),
+        ("p000_base", "s000_base"),
+        ("w001_base", "head"),
+        ("s000_base", ""),
+    ],
+)
+def test_invalid_owner_settings(settings: Path, pin: Path, old: str, new: str) -> None:
+    pin.write_text(pin.read_text().replace(old, new))
+    with pytest.raises(ValueError):
+        plan(settings, pin)
+
+
 def test_independent_inputs(settings: Path, pin: Path) -> None:
     with pytest.raises(ValueError):
         plan(settings, settings)
@@ -194,63 +224,116 @@ def test_independent_inputs(settings: Path, pin: Path) -> None:
         plan(settings, pin)
 
 
-@pytest.fixture
-def application_db() -> Iterator[psycopg.Connection[tuple[object, ...]]]:
-    """Exercise database ACLs away from the test server's maintenance database."""
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("tier", "history", "revision", "allowed"),
+    [
+        ("working", "working", "w001_base", {"ingestion", "publisher"}),
+        ("authority", "protected", "p000_base", {"approver", "reviewer", "accountant"}),
+        ("snapshot", "serving", "s000_base", {"reader"}),
+        ("sibling", "serving", "s000_base", {"sibling_reader"}),
+    ],
+)
+def test_database_grants(
+    settings: Path, pin: Path, tier: str, history: str, revision: str, allowed: set[str]
+) -> None:
+    from prima_cell_kg.provision import Target, plan_digest
+
     dsn = os.environ.get("TEST_DATABASE_URL")
     if not dsn:
         pytest.fail("Set TEST_DATABASE_URL or select -m 'not postgres'")
     name = "test_" + uuid4().hex
-    with psycopg.connect(dsn, autocommit=True) as admin:
-        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
-        try:
-            with (
-                psycopg.connect(dsn, dbname=name) as connection,
-                connection.transaction(force_rollback=True),
+    settings.write_text(settings.read_text().replace(f'"{tier}"', f'"{name}"'))
+    result = plan(settings, pin)
+    target = Target(
+        settings,
+        pin,
+        plan_digest(result),
+        PROJECT,
+        PROJECT,
+        result["sql"]["connection_name"],
+        tier,
+    )
+    logins = expected_logins(settings)
+    admins = expected_logins(pin, "administrators")
+    creator = admins["provisioner"]
+    owner = admins[history]
+    with psycopg.connect(dsn, autocommit=True) as root, ExitStack() as cleanup:
+        for login in [*logins.values(), creator, owner]:
+            privileges = (
+                sql.SQL("CREATEDB") if login == creator else sql.SQL("NOCREATEDB")
+            )
+            root.execute(
+                sql.SQL("CREATE ROLE {} LOGIN {}").format(
+                    sql.Identifier(login), privileges
+                )
+            )
+            cleanup.callback(
+                root.execute, sql.SQL("DROP ROLE {}").format(sql.Identifier(login))
+            )
+
+        with pytest.raises(PermissionError):
+            target.create_empty(root)
+        with psycopg.connect(
+            dsn, dbname="postgres", user=creator, autocommit=True
+        ) as admin:
+            for bad in (
+                replace(target, effective_project="other-project"),
+                replace(target, resource_project=""),
+                replace(target, connection_name="wrong"),
+                replace(target, approved_digest="wrong"),
             ):
-                yield connection
-        finally:
-            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+                with pytest.raises(ValueError):
+                    bad.create_empty(admin)
+            target.create_empty(admin)
+            cleanup.callback(
+                root.execute, sql.SQL("DROP DATABASE {}").format(sql.Identifier(name))
+            )
+        with psycopg.connect(dsn, dbname=name, user=creator) as db:
+            target.prepare(db)
+            with pytest.raises(PermissionError):
+                target.migrate(db)
+        with psycopg.connect(dsn, dbname=name, user=owner) as db:
+            with pytest.raises(RuntimeError):
+                target.grant(db)
+            assert target.migrate(db) == revision
+            assert target.migrate(db) == revision
+            # Stand-ins for application objects supplied by separate revisions.
+            db.execute("""
+                CREATE SCHEMA staging;
+                CREATE TABLE staging.candidate (id integer);
+                CREATE SCHEMA publication;
+                CREATE FUNCTION publication.promote(text) RETURNS int LANGUAGE sql AS 'SELECT 1';
+                GRANT EXECUTE ON FUNCTION publication.promote(text) TO PUBLIC;
+                CREATE SCHEMA sdk;
+                CREATE TABLE sdk.base (id integer);
+                CREATE VIEW sdk.projection AS SELECT id FROM sdk.base;
+            """)
+            for login in logins.values():
+                assert db.execute(
+                    "SELECT has_database_privilege(%s::name, current_database(), 'CONNECT')",
+                    (login,),
+                ).fetchone() == (False,)
+            assert target.grant(db) == revision
+        with psycopg.connect(dsn, dbname=name) as db:
+            check_access(db, tier, logins, allowed)
+        for duty, login in logins.items():
+            if duty in allowed:
+                with psycopg.connect(dsn, dbname=name, user=login) as db:
+                    assert db.execute("SELECT session_user").fetchone() == (login,)
+            else:
+                with pytest.raises(
+                    psycopg.OperationalError, match="permission denied for database"
+                ):
+                    psycopg.connect(dsn, dbname=name, user=login).close()
 
 
-@pytest.mark.postgres
-@pytest.mark.parametrize(
-    ("tier", "allowed"),
-    [
-        ("working", {"ingestion", "publisher"}),
-        ("authority", {"approver", "reviewer", "accountant"}),
-        ("snapshot", {"reader"}),
-        ("sibling", {"sibling_reader"}),
-    ],
-)
-def test_database_grants(
-    application_db: psycopg.Connection[tuple[object, ...]],
-    settings: Path,
-    pin: Path,
+def check_access(
+    db: psycopg.Connection[tuple[object, ...]],
     tier: str,
+    logins: dict[str, str],
     allowed: set[str],
 ) -> None:
-    db = application_db
-    settings.write_text(
-        settings.read_text().replace(f'"{tier}"', f'"{db.info.dbname}"')
-    )
-    result = plan(settings, pin)
-    logins = expected_logins(settings)
-    for login in logins.values():
-        db.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(login)))
-    db.execute("""
-        CREATE SCHEMA staging;
-        CREATE TABLE staging.candidate (id integer);
-        CREATE SCHEMA publication;
-        CREATE FUNCTION publication.promote(text) RETURNS int LANGUAGE sql AS 'SELECT 1';
-        CREATE SCHEMA sdk;
-        CREATE TABLE sdk.base (id integer);
-        CREATE VIEW sdk.projection AS SELECT id FROM sdk.base;
-    """)
-    scripts = result["sql"]["bootstrap"]
-    with pytest.raises(psycopg.errors.RaiseException), db.transaction():
-        db.execute(scripts["working" if tier != "working" else "snapshot"])
-    db.execute(scripts[tier])
     if tier == "working":
         for duty, login in logins.items():
             assert db.execute(
