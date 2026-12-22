@@ -44,6 +44,9 @@ CREATE TABLE kg.entity_mapping (
     method kg.label NOT NULL,
     origin kg.label NOT NULL,
     status text NOT NULL CHECK (status IN ('resolved','ambiguous','unmapped','unknown')),
+    candidate_count integer NOT NULL DEFAULT 0,
+    CHECK (CASE WHEN status = 'ambiguous' THEN candidate_count >= 2 ELSE candidate_count = 0 END),
+    UNIQUE (identifier_id, mapping_release, kind),
     CHECK ((status = 'resolved') = (entity_id IS NOT NULL)),
     FOREIGN KEY (identifier_id, kind, taxon_key) REFERENCES kg.identifier (id, kind, taxon_key),
     FOREIGN KEY (entity_id, kind, taxon_key) REFERENCES kg.entity (id, kind, taxon_key),
@@ -73,6 +76,22 @@ CREATE TABLE kg.predicate (
     CHECK (is_symmetric = (name = inverse)),
     UNIQUE (name, is_symmetric, sign_rule)
 );
+-- Both directions share a namespace, including under concurrent inserts.
+CREATE TABLE kg.predicate_label (
+    label kg.label PRIMARY KEY,
+    predicate kg.label NOT NULL REFERENCES kg.predicate
+);
+CREATE FUNCTION kg.register_labels() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO kg.predicate_label VALUES (NEW.name, NEW.name);
+    IF NOT NEW.is_symmetric THEN
+        INSERT INTO kg.predicate_label VALUES (NEW.inverse, NEW.name);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER predicate_labels AFTER INSERT ON kg.predicate
+    FOR EACH ROW EXECUTE FUNCTION kg.register_labels();
 INSERT INTO kg.predicate VALUES
     ('co_expressed_with','co_expressed_with',true,'none'),
     ('co_regulated_with','co_regulated_with',true,'none'),
@@ -101,8 +120,11 @@ INSERT INTO kg.endpoint_rule VALUES
     ('regulates','protein','gene'),
     ('regulates','small_molecule','protein'),
     ('inferred_to_regulate','gene','gene'),
+    ('inferred_to_regulate','protein','gene'),
+    ('inferred_to_regulate','small_molecule','protein'),
     ('inferred_to_regulate','protein','protein');
 
+-- Incomplete site records stay in source staging until exact qualifiers are available.
 CREATE TABLE kg.assertion (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     stable_id kg.label UNIQUE NOT NULL,
@@ -127,7 +149,9 @@ CREATE TABLE kg.assertion (
     FOREIGN KEY (predicate, source_kind, target_kind) REFERENCES kg.endpoint_rule,
     FOREIGN KEY (source_id, source_kind) REFERENCES kg.entity (id, kind),
     FOREIGN KEY (target_id, target_kind) REFERENCES kg.entity (id, kind),
-    CHECK (NOT is_symmetric OR source_id < target_id),
+    CHECK (NOT is_symmetric OR source_id < target_id OR
+        (predicate = 'physically_interacts_with' AND source_id = target_id AND
+         coalesce(source_state::text, '') COLLATE "C" <= coalesce(target_state::text, '') COLLATE "C")),
     CHECK (sign_rule <> 'required' OR sign IS NOT NULL),
     CHECK (sign_rule <> 'none' OR sign IS NULL),
     CHECK (CASE WHEN predicate = 'modifies'
@@ -146,21 +170,30 @@ CREATE TABLE kg.reaction (
     original_id kg.label NOT NULL,
     event_type kg.label NOT NULL,
     inferred boolean NOT NULL,
-    UNIQUE (source_release, original_id)
+    namespace kg.label NOT NULL,
+    participant_count integer NOT NULL CHECK (participant_count > 0),
+    UNIQUE (namespace, source_release, original_id)
 );
 
 CREATE TABLE kg.participant (
     reaction_id bigint REFERENCES kg.reaction NOT NULL,
-    entity_id bigint NOT NULL,
+    entity_id bigint,
     kind kg.kind NOT NULL,
     FOREIGN KEY (entity_id, kind) REFERENCES kg.entity (id, kind),
     role text NOT NULL CHECK (role IN ('input','output','catalyst','regulator')),
     stoichiometry numeric CHECK (stoichiometry > 0 AND stoichiometry < 'Infinity'),
-    molecular_state kg.label NOT NULL,
-    compartment kg.label NOT NULL,
+    molecular_state kg.label,
+    compartment kg.label,
+    identifier_id bigint,
+    mapping_release kg.label,
+    CHECK ((entity_id IS NOT NULL AND identifier_id IS NULL AND mapping_release IS NULL)
+        OR (entity_id IS NULL AND identifier_id IS NOT NULL AND mapping_release IS NOT NULL)),
+    FOREIGN KEY (identifier_id, mapping_release, kind)
+        REFERENCES kg.entity_mapping (identifier_id, mapping_release, kind),
     CHECK (kind IN ('protein','complex','small_molecule','transcript','family')),
     CHECK (role <> 'catalyst' OR kind IN ('protein','complex','transcript')),
-    PRIMARY KEY (reaction_id, entity_id, role, molecular_state, compartment)
+    UNIQUE NULLS NOT DISTINCT (reaction_id, entity_id, identifier_id, mapping_release,
+                               role, molecular_state, compartment)
 );
 CREATE INDEX participant_reverse ON kg.participant (entity_id, reaction_id);
 
@@ -172,5 +205,56 @@ END;
 $$;
 CREATE TRIGGER immutable_entity BEFORE UPDATE OF id, stable_id, kind, taxon OR DELETE
     ON kg.entity FOR EACH ROW EXECUTE FUNCTION kg.reject_identity_change();
-CREATE TRIGGER immutable_assertion BEFORE UPDATE OR DELETE
-    ON kg.assertion FOR EACH ROW EXECUTE FUNCTION kg.reject_identity_change();
+DO $$
+DECLARE
+    relation text;
+BEGIN
+    FOREACH relation IN ARRAY ARRAY[
+        'assertion', 'identifier', 'entity_mapping', 'mapping_candidate',
+        'reaction', 'participant', 'predicate', 'predicate_label', 'endpoint_rule'
+    ] LOOP
+        EXECUTE format('CREATE TRIGGER immutable_identity BEFORE UPDATE OR DELETE OR TRUNCATE
+            ON kg.%I FOR EACH STATEMENT EXECUTE FUNCTION kg.reject_identity_change()', relation);
+    END LOOP;
+END;
+$$;
+
+-- A committed parent already has its complete set. No member can be
+-- removed and any later addition would exceed the declared cardinality.
+CREATE FUNCTION kg.check_identity_set() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    event_id bigint;
+BEGIN
+    IF TG_TABLE_NAME IN ('reaction','participant') THEN
+        IF TG_TABLE_NAME = 'reaction' THEN
+            event_id := NEW.entity_id;
+        ELSE
+            event_id := NEW.reaction_id;
+        END IF;
+        IF NOT EXISTS (
+            SELECT FROM kg.reaction r WHERE r.entity_id = event_id AND
+            r.participant_count = (SELECT count(*) FROM kg.participant WHERE reaction_id = event_id)
+        ) THEN
+            RAISE EXCEPTION 'incomplete or extended participant set' USING ERRCODE = '23514';
+        END IF;
+    ELSIF NOT EXISTS (
+        SELECT FROM kg.entity_mapping m
+        WHERE m.identifier_id = NEW.identifier_id AND m.mapping_release = NEW.mapping_release AND
+            m.candidate_count = (SELECT count(*) FROM kg.mapping_candidate c
+                WHERE c.identifier_id = m.identifier_id AND c.mapping_release = m.mapping_release)
+    ) THEN
+        RAISE EXCEPTION 'incomplete or extended candidate set' USING ERRCODE = '23514';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+DO $$
+DECLARE
+    relation text;
+BEGIN
+    FOREACH relation IN ARRAY ARRAY['reaction','participant','entity_mapping','mapping_candidate'] LOOP
+        EXECUTE format('CREATE CONSTRAINT TRIGGER complete_set AFTER INSERT ON kg.%I
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION kg.check_identity_set()', relation);
+    END LOOP;
+END;
+$$;

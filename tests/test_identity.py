@@ -41,7 +41,7 @@ def test_alias_history(graph: Database) -> None:
         INSERT INTO kg.identifier(namespace, accession, source_release, kind, taxon, obsolete)
         VALUES ('alias','shared','r1','protein',1,true);
         INSERT INTO kg.entity_mapping VALUES
-        (1,'protein',NULL,1,'v1','crosswalk','r1','ambiguous');
+        (1,'protein',NULL,1,'v1','crosswalk','r1','ambiguous',2);
         INSERT INTO kg.mapping_candidate(identifier_id,mapping_release,kind,taxon_key,entity_id)
         VALUES (1,'v1','protein',1,1), (1,'v1','protein',1,3);
         INSERT INTO kg.entity_mapping VALUES
@@ -53,6 +53,18 @@ def test_alias_history(graph: Database) -> None:
         ORDER BY stable_id
     """).fetchall() == [("alpha",), ("gamma",)]
     rejects(graph, "UPDATE kg.entity SET stable_id='different' WHERE id = 1")
+    graph.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    rejects(graph, "UPDATE kg.identifier SET obsolete=false")
+    rejects(
+        graph, "UPDATE kg.entity_mapping SET entity_id=3 WHERE mapping_release='v2'"
+    )
+    rejects(graph, "DELETE FROM kg.entity_mapping WHERE mapping_release='v2'")
+    rejects(graph, "DELETE FROM kg.mapping_candidate")
+    rejects(
+        graph,
+        """INSERT INTO kg.mapping_candidate
+        (identifier_id,mapping_release,kind,taxon_key,entity_id) VALUES (1,'v1','protein',1,2)""",
+    )
     for entity, taxon, version in [(6, 1, "v3"), (1, 2, "v3"), (3, 1, "v1")]:
         rejects(
             graph,
@@ -92,7 +104,19 @@ def test_canonical_edges_and_membership(graph: Database) -> None:
     rejects(
         graph, EDGE, "reverse", pair[0], 2, "protein", 1, "protein", True, "none", None
     )
-    rejects(graph, EDGE, "false-direction", *pair[:5], False, "none", None)
+    rejects(
+        graph,
+        EDGE,
+        "false-direction",
+        pair[0],
+        2,
+        "protein",
+        3,
+        "protein",
+        False,
+        "none",
+        None,
+    )
     rejects(
         graph, EDGE, "missing", pair[0], 1, "protein", 99, "protein", True, "none", None
     )
@@ -136,8 +160,8 @@ def test_canonical_edges_and_membership(graph: Database) -> None:
 
 def test_modification_is_separate_from_regulation(graph: Database) -> None:
     graph.execute("""
-        INSERT INTO kg.reaction(entity_id,source_release,original_id,event_type,inferred)
-            VALUES (5,'r1','event','modification',true);
+        INSERT INTO kg.reaction(entity_id,source_release,original_id,event_type,inferred,namespace,participant_count)
+            VALUES (5,'r1','event','modification',true,'example',4);
         INSERT INTO kg.participant VALUES
             (5,2,'protein','input',1,'before','region'),
             (5,2,'protein','output',1,'after','region'),
@@ -168,9 +192,26 @@ def test_modification_is_separate_from_regulation(graph: Database) -> None:
         "none",
         None,
     )
+    graph.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    rejects(graph, "UPDATE kg.participant SET stoichiometry=2")
+    rejects(graph, "UPDATE kg.reaction SET original_id='changed'")
+    rejects(
+        graph, "INSERT INTO kg.participant VALUES (5,1,'protein','input',1,NULL,NULL)"
+    )
+    for sign in (-1, 1):
+        with pytest.raises(psycopg.errors.CheckViolation), graph.transaction():
+            graph.execute(
+                """
+                INSERT INTO kg.assertion(stable_id,predicate,source_id,source_kind,target_id,target_kind,
+                    scope_id,is_symmetric,sign_rule,mechanism,target_state,sequence_ref,residue,site,after_state,sign)
+                VALUES ('bad-site','modifies',1,'protein',2,'protein','pulse',false,'none',
+                    'phosphorylation','before','isoform-1','S',52,'after',%s)
+            """,
+                (sign,),
+            )
     effect = ("regulates", 1, "protein", 2, "protein", False, "required")
-    for sign in (None, 0, 2):
-        rejects(graph, EDGE, "invalid", *effect, sign)
+    for invalid_sign in (None, 0, 2):
+        rejects(graph, EDGE, "invalid", *effect, invalid_sign)
     for sign in (-1, 1):
         graph.execute(EDGE, (f"signed-{sign}", *effect, sign))
     graph.execute(
@@ -211,3 +252,58 @@ def test_fixture_exact_scope(graph: Database) -> None:
     assert graph.execute("""
         SELECT scope_id,sign FROM kg.assertion ORDER BY scope_id,sign
     """).fetchall() == [("pulse", -1), ("pulse", 1), ("rest", -1), ("rest", 1)]
+
+
+def test_unresolved_event_participant(graph: Database) -> None:
+    graph.execute("""
+        INSERT INTO kg.identifier(namespace, accession, source_release, kind)
+        VALUES ('local','compound','r1','small_molecule');
+        INSERT INTO kg.entity_mapping VALUES
+        (1,'small_molecule',NULL,0,'v1','lookup','r1','unmapped');
+        INSERT INTO kg.entity(stable_id,kind,display_name) VALUES
+        ('compound','small_molecule','compound'), ('conversion-2','reaction','other');
+        INSERT INTO kg.reaction(entity_id,namespace,source_release,original_id,event_type,inferred,participant_count)
+        VALUES (5,'one','r1','event','conversion',false,1),
+               (9,'two','r1','event','conversion',false,1);
+    """)
+    for entity, kind, role in [(6, "gene", "input"), (8, "small_molecule", "catalyst")]:
+        with pytest.raises(psycopg.errors.CheckViolation), graph.transaction():
+            graph.execute(
+                "INSERT INTO kg.participant VALUES (5,%s,%s,%s,1,NULL,NULL)",
+                (entity, kind, role),
+            )
+    graph.execute("""
+        INSERT INTO kg.participant VALUES (5,NULL,'small_molecule','input',1,NULL,NULL,1,'v1');
+        INSERT INTO kg.entity_mapping VALUES
+        (1,'small_molecule',8,0,'v2','lookup','r2','resolved');
+        INSERT INTO kg.participant VALUES (9,8,'small_molecule','input',1,NULL,NULL);
+        SET CONSTRAINTS ALL IMMEDIATE
+    """)
+    assert graph.execute("""
+        SELECT entity_id,mapping_release FROM kg.participant ORDER BY reaction_id
+    """).fetchall() == [(None, "v1"), (8, None)]
+
+
+def test_registry(graph: Database) -> None:
+    with pytest.raises(psycopg.errors.UniqueViolation), graph.transaction():
+        graph.execute(
+            "INSERT INTO kg.predicate VALUES ('has_member','member_of',false,'none')"
+        )
+    assert not graph.execute("""
+        SELECT source_kind,target_kind FROM kg.endpoint_rule WHERE predicate='regulates'
+        EXCEPT SELECT source_kind,target_kind FROM kg.endpoint_rule WHERE predicate='inferred_to_regulate'
+    """).fetchall()
+    graph.execute(
+        EDGE,
+        (
+            "self",
+            "physically_interacts_with",
+            1,
+            "protein",
+            1,
+            "protein",
+            True,
+            "none",
+            None,
+        ),
+    )
