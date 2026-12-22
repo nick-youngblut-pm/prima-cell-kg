@@ -2,6 +2,9 @@
 
 A standalone Python package for context-specific associations and evidence.
 
+See [offline operational reports](docs/operations.md) for telemetry, cost
+and release comparison inputs and their limits.
+
 ## Clean setup
 
 Install Git and uv 0.13.15. From a fresh checkout, run the commands below.
