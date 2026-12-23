@@ -595,6 +595,25 @@ def test_admin_drift_and_unverifiable_reset(settings: Path, pin: Path) -> None:
         finally:
             root.execute(sql.SQL("DROP DATABASE {}").format(other))
 
+        for peer in (db.info.user, root.info.user):
+            with (
+                psycopg.connect(dsn, dbname=db.info.dbname, user=peer),
+                pytest.raises(PermissionError, match="closed"),
+            ):
+                target.migrate(db)
+            assert_reset(db)
+        workload = sql.Identifier(expected_logins(settings)["reader"])
+        root.execute(
+            sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(database, workload)
+        )
+        with pytest.raises(PermissionError, match="closed"):
+            target.migrate(db)
+        root.execute(
+            sql.SQL("REVOKE CREATE ON DATABASE {} FROM {}").format(database, workload)
+        )
+        assert target.migrate(db) == "w001_base"
+        assert_reset(db)
+
         for fail in (True, False):
             with psycopg.connect(
                 dsn, dbname=db.info.dbname, user=db.info.user

@@ -291,7 +291,11 @@ step, target, time and result in restricted audit evidence.
 grant step or any failure. Close administrator sessions and the proxy.
 Have the authorized operator withdraw temporary impersonation, instance
 connection and IAM database login permissions. Verify that new connections
-and impersonation fail. Preserve the target CONNECT and four PostgreSQL
+and impersonation fail. Have the authorized operator check
+`pg_stat_activity` across the entire instance for the administrative
+login, drain or terminate remaining sessions under the approved procedure
+and record a verified zero count. Hold if visibility or termination
+authority is insufficient. Preserve the target CONNECT and four PostgreSQL
 memberships required by later steps. Maintenance CONNECT must already be
 revoked. For another approved window, independently verify unchanged grants
 and restore only the temporary external permissions for that window.
