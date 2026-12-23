@@ -1,0 +1,145 @@
+# Restricted publication rehearsal
+
+Only the dedicated publisher can move the synthetic pointer. A producer can
+request a change and cannot approve it. A human approval never clears a
+failed integrity check. This exercise creates no live clearance, serving
+binding, SDK access, spending authorization or production pointer.
+
+## Install on a disposable database
+
+The independent administrator applies the protected history using the
+administrator login pinned in private configuration.
+
+```python
+from prima_cell_kg.schema import upgrade, verify_revision
+
+upgrade(owner, "protected", "p002_promotion", protected_admin=configured_login)
+owner.commit()
+with fresh_owner.transaction():
+    verify_revision(fresh_owner, "protected", "p002_promotion")
+```
+
+The migration preserves the [authority ledger](authority.md) and installs an
+empty `rehearsal` schema. The working history can be absent at installation.
+To run the job, use working and protected histories together in one trusted
+disposable database and a separate empty, closed restore database. Keep
+administrative access, staging files, protected reports and all login
+configuration private.
+
+The [development plan](../development/README.md) puts protected records
+in a separate database. This rehearsal relies on a single transaction
+across the working and protected schemas. Hold cross-database deployment
+until an independent review verifies a transaction boundary and access
+path that preserve these checks. Never grant ownership to a publisher or
+reader to bridge this gap.
+
+Follow the role setup in [the disposable test](../tests/test_promotion_postgres.py).
+The administrator registers a separate login by name and role OID in
+`rehearsal.publisher`. Audit direct and inherited grants, default privileges
+and role assumption. Only the publisher process holds this login. Give it
+read access to the working inputs, both revision tables, snapshot manifest,
+review and scope records, validation, requirements and history. Grant only
+the locking and recording functions shown in the fixture. The approver gets
+`rehearsal.authorize` and the accountant gets `rehearsal.confirm`.
+Never share these credentials, pool across identities or expose a general
+SQL interface. The publisher code is trusted to verify external files,
+the restore, the working graph and the retained reviews. The protected
+SQL function cannot perform those external checks itself.
+
+## Prepare a request
+
+Only a typed request crosses the producer boundary. Convert the
+[scheduled handoff](unattended.md) with `Request(**handoff)`. Use the SHA-256 of the
+sealed default snapshot manifest and the last observed generation. Start
+at zero. For rollback set `rollback=True` and select an exact previously
+published release. A change to either mode or generation changes the digest.
+
+```python
+from prima_cell_kg.promotion import Request
+
+request = Request(manifest_sha256, expected_generation, automatic=False)
+```
+
+An independent validator registers the immutable manifest reference,
+manifest digest and logical digest against the private snapshot in
+`snapshot_catalog.manifest`. Create a `Validation` for this request using
+the [operational profiles and checks](operations.md). Use one accepted
+record per frozen member and the protected release UUID registry. Require
+the previous profile except on first publication. Bind both profiles,
+all checks and the request to `Validation.digest`. Require independent
+verification of the exact inputs, including the representative SDK
+comparison. The fixture simulates this SDK attestation. The publisher
+also compares restored and working SQL results directly.
+
+The independent administrator imports only successful, verified reports.
+Record the request digest, release and snapshot IDs, manifest digest,
+generation, modes, validation digest, previous and candidate profile
+digests and expiry in `rehearsal.validation`. The previous profile must
+match the active generation. A rollback must also match the original
+candidate profile for the selected release.
+For every contributing batch, retain the exact run manifest, code review
+and evidence review with its prior attempts as `Reviews`. Include all
+other scopes’ negative evidence verdicts and matching adapters as
+`other_denials`. The publisher rechecks these against the ledger, the
+admitted mapping and the observation rights versions that were reviewed.
+Compute `requirements` on the registered snapshot and store every returned
+scope and coverage pair for this request in `rehearsal.requirement`.
+A missing or extra pair blocks publication.
+
+## Authorize and reconcile
+
+Each contributing scope must have its own current permission.
+
+- For manual publication, the designated human approver calls
+  `authority.approve_candidate(scope_id, request.digest)`.
+- For an automatic simulation, the scope approver calls
+  `rehearsal.authorize` with the request digest, retry and concurrency caps,
+  independent evidence of recovery with outstanding costs and rejection
+  outside scope, and an expiry within the scope. Require both compute and
+  model limits. The administrator separately records current passing
+  challenge evidence in `rehearsal.calibration` for every required pair.
+  Coverage binds source form, predicate, evidence class, both models and
+  versions, both prompts, adapter rules and both review and snapshot
+  policies. Any gap requires a separate manually approved request. A local
+  [synthetic report](calibration.md) cannot grant authorization.
+- After approval, an independent accountant reconciles the complete
+  provider and scheduler records, including the main model session,
+  delegates, retries and every outstanding attempt. Check all enabled
+  routes, enforced limits and receipt sources. Hold the scope on missing
+  coverage, conflicting evidence or an uncertain bound. On success call
+  `rehearsal.confirm(scope_id, request.digest, revision, observed_at, report_digest)`
+  with the inspected scope revision and actual observation time. A new
+  reservation, settlement or verdict invalidates the confirmation. Its age
+  must fit every route. A delayed final receipt leaves the full reservation
+  charged and requires fresh confirmation that its bound is still enforced.
+
+## Publish and recover
+
+Call `promote` in the restricted job with idle connections, a trusted
+immutable directory and independently resolved records. Never take a path,
+database handle, Python object or asserted balance from a producer.
+Restoration commits privately before the short catalog transaction. The
+job serializes changes, locks the protected records and mutable eligibility
+inputs, verifies the projection and rechecks every included admission
+against reviewer-written verdicts. The observation and reporting releases
+have separate dependency trees. Both must still match their frozen pins,
+rights and exclusions. Admission changes stay locked during verification.
+An included record with a correction or withdrawal blocks the request.
+The earliest expiry across both histories limits publication, including
+rollback. Authorized coverage can include reports with unknown independence.
+Count them in the profile and require their own calibration coverage. Only
+the consensus rules determine which reports can vote. The final insert
+and authority checks commit together. Use this coarse locking only on
+small synthetic graphs.
+
+A failure leaves the prior generation unchanged. Keep failed copies
+inaccessible. Retry an interrupted change with the identical request and
+a fresh restore database. A completed retry returns the original generation
+even after a later publication. A stale request cannot replace a newer
+generation. A rollback must pass the same checks again.
+
+`rehearsal.active` records the latest committed selection. It conveys no
+right to read historical or active data. A separate restricted resolver
+must check current rights, purpose, audience and serving generation on
+every access. Live calibration, deployed metering, enforcement of scheduler
+limits, immutable storage and consumer access remain outside this rehearsal.
