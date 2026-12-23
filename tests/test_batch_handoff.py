@@ -327,7 +327,8 @@ def test_valid_conversion_in_another_repository_is_rejected() -> None:
         )
 
 
-def test_conversion_to_job_and_resume(tmp_path: Path) -> None:
+def verified_probe(tmp_path: Path) -> tuple[Probe, Recorded, Observation, SlurmResult]:
+    """Compare synthetic conversion, Slurm and Batch records before reusing a pin."""
     manifest, recipe, squashfs = (
         tmp_path / name for name in ("manifest", "recipe", "image")
     )
@@ -352,9 +353,17 @@ def test_conversion_to_job_and_resume(tmp_path: Path) -> None:
         inspect(probe, checkpoint, (success,), slurm=slurm).output_digest
         == sha256(b"sum=55").hexdigest()
     )
+    return probe, checkpoint, success, slurm
+
+
+def test_conversion_to_job_and_resume(tmp_path: Path) -> None:
+    probe, checkpoint, success, slurm = verified_probe(tmp_path)
+    checked = probe.container
+    reference = checked.reference
+    job = success.job
     for wrong in [
         reference.replace("probe@", "other@"),
-        reference.replace(digest(manifest), OCI),
+        reference.replace(checked.oci_manifest, OCI),
     ]:
         with pytest.raises(ValueError, match="checkpoint mismatch"):
             replace(checkpoint, container=replace(checked, reference=wrong)).bind(probe)
