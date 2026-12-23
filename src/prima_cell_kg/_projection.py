@@ -22,6 +22,9 @@ members AS (
     SELECT artifact_id, terms_version, decision_version FROM origins
     UNION
     SELECT artifact_id, terms_version, decision_version FROM reporting
+), dependencies AS (
+    SELECT DISTINCT s.artifact_id AS child_id, unnest(s.upstream_ids) AS parent_id
+    FROM pins JOIN public.source_release s USING (artifact_id)
 ), sources AS (
     SELECT a.* FROM kg.artifact a WHERE a.stable_id IN (SELECT artifact_id FROM origins)
 ), papers AS (
@@ -105,7 +108,8 @@ TABLES = (
                o.terms_version, o.decision_version, t.terms_sha256, d.notices::text[],
                v.stable_id, v.accession, v.version, v.manifest_sha256, r.stable_id,
                r.workflow_run, r.method_version, r.code_revision, r.config_sha256,
-               r.container_sha256, r.seed, cardinality(s.upstream_ids),
+               r.container_sha256, r.seed,
+               (SELECT count(*) FROM dependencies WHERE child_id = s.artifact_id),
                coalesce(a.experiment_count, 0), coalesce(a.origin_kind, 'reporting')
            FROM pins o JOIN public.source_release s USING (artifact_id)
            JOIN public.terms_observation t USING (artifact_id, terms_version)
@@ -117,8 +121,7 @@ TABLES = (
     Table(
         "dependency",
         "child_id parent_id",
-        """SELECT s.artifact_id, unnest(s.upstream_ids)
-           FROM pins JOIN public.source_release s USING (artifact_id)""",
+        "SELECT child_id, parent_id FROM dependencies",
     ),
     Table(
         "experiment",

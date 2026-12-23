@@ -21,6 +21,7 @@ from prima_cell_kg.export import export_release, restore_release, verify_project
 from prima_cell_kg.schema import Database, upgrade, verify_revision
 from prima_cell_kg.snapshot import freeze_default
 from tests import test_schema, test_snapshot
+from tests.test_lineage import release
 from tests.test_snapshot import POLICY, version
 
 empty_db = test_schema.empty_db
@@ -261,7 +262,8 @@ def test_refuse_damaged_or_incompatible_release(
 
 
 @pytest.mark.parametrize(
-    ("table", "reason"), [("dependency", "closure"), ("term", "context digest")]
+    ("table", "reason"),
+    [("dependency", "closure"), ("term", "context digest"), ("experiment", "closure")],
 )
 def test_no_manifest_before_verified_load(
     graph: Database,
@@ -277,12 +279,20 @@ def test_no_manifest_before_verified_load(
         build_consensus(graph, "example")
         original = export._working
 
-        def missing_detail(working: Database, snapshot_id: str) -> export.Rows:
+        def incorrect_detail(working: Database, snapshot_id: str) -> export.Rows:
             rows = original(working, snapshot_id)
-            rows[table].pop()
+            if table == "experiment":
+                # Preserve link count and one genuine match for the citation.
+                # Its second experiment must still belong to its own lineage.
+                swap = {"c": ["p5"], "f": ["p2"]}
+                rows[table] = [
+                    (*row[:-1], swap.get(str(row[1]), row[-1])) for row in rows[table]
+                ]
+            else:
+                rows[table].pop()
             return rows
 
-        monkeypatch.setattr(export, "_working", missing_detail)
+        monkeypatch.setattr(export, "_working", incorrect_detail)
         with pytest.raises(ValueError, match=reason):
             export_release(graph, db, tmp_path, "example")
         _still_empty(db)
@@ -397,6 +407,31 @@ def test_empty_snapshot_requires_private_database(
         release = export_release(empty_db, db, tmp_path, "example")
         assert release.membership_sha256 == sha256(b"").hexdigest()
         assert db.execute("SELECT * FROM serving.relationship").fetchall() == []
+
+
+def test_repeated_reporting_parent_is_one_dependency(
+    graph: Database, tmp_path: Path
+) -> None:
+    with graph.transaction():
+        release(graph, "summary", "atlas", "atlas")
+        graph.execute("""
+            INSERT INTO terms_observation
+              (artifact_id,terms_version,terms_sha256,terms_url,terms_retrieved_at)
+            VALUES ('summary',1,repeat('e',64),'https://example.org/terms',now());
+            INSERT INTO license_decision
+              (artifact_id,terms_version,decision_version,evaluator,status,audience,effective_at,
+               cost,permissions,providers,notices,required_controls)
+            SELECT 'summary',1,1,evaluator,status,audience,now(),cost,permissions,
+                   providers,notices,required_controls
+            FROM license_decision WHERE artifact_id='atlas'
+        """)
+        test_snapshot.seed_report(graph, "summary", "f", "reverse", reporter="summary")
+    _freeze(graph)
+    build_consensus(graph, "example")
+    with _closed_database() as db:
+        export_release(graph, db, tmp_path, "example")
+        assert db.execute("""SELECT parent_id FROM serving.dependency
+                              WHERE child_id='summary'""").fetchall() == [("atlas",)]
 
 
 def test_denied_reporter_cannot_reuse_allowed_observation(

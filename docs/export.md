@@ -24,12 +24,14 @@ release namespace. Store it outside the checkout.
    record. After a fresh rights and authority check, reconstruct a separate
    private copy with `restore_release(new_target, directory, manifest_sha256)`.
    Never obtain the expected digest from the copy being restored.
-5. The publisher can call `verify_projection(working, target, release)` to
-   compare the pinned files, working selection and restored tables again.
+5. Before promotion the publisher must call
+   `verify_projection(working, target, release)` to compare the pinned files,
+   working selection and restored tables again. Hold the publication locks
+   through verification, the authority and rights decision and any pointer change.
    Use trusted connections with full visibility, row security disabled, a
    trusted search path and consistent transactions. The publisher separately
    owns authorization, review, accounting and catalog checks.
-6. A separate grant job can recheck the files and serving copy with
+6. Before granting access a separate job must recheck the files and serving copy with
    `verify_restore(target, directory, manifest_sha256)` without working
    access. Hold the grant lock, disable row security in the transaction and
    independently verify the expected objects and intended reader privileges.
@@ -65,7 +67,7 @@ ordered by their encoded bytes. The membership digest follows the builder's
 ordered fixed-width identifiers. The consensus digest covers headers and
 all inputs. Comparison-only inputs preserve the independence calculation
 without contributing votes or coverage. A separate digest covers sorted
-relationship and evidence reads.
+relationship, evidence and publication reads.
 
 Only entities referenced by eligible assertions and interventions are
 included. The relationship view pairs each endpoint ID and kind with

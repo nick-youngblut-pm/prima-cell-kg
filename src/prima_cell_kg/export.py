@@ -298,7 +298,19 @@ def _answers(db: Database, snapshot_id: str, *, working: bool) -> str:
            ORDER BY claim_id COLLATE "C", evidence_id COLLATE "C" """,
         (snapshot_id,),
     ).fetchall()
-    return _digest(_canonical([relationships, evidence]))
+    publications = db.execute(
+        """SELECT e.stable_id, p.identifier FROM kg.snapshot_publication s
+           JOIN kg.experiment e ON e.id = s.experiment_id
+           JOIN kg.publication p ON p.id = s.publication_id
+           WHERE s.snapshot_id = %s"""
+        if working
+        else """SELECT DISTINCT experiment_id, unnest(publications)
+                FROM serving.lineage""",
+        (snapshot_id,) if working else (),
+    ).fetchall()
+    return _digest(
+        _canonical([relationships, evidence, sorted(publications, key=_canonical)])
+    )
 
 
 def _check_target(db: Database) -> None:
@@ -312,7 +324,8 @@ def _check_target(db: Database) -> None:
             AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname = current_user AND oid = acl.grantee)
         UNION ALL
         SELECT FROM pg_stat_activity WHERE datname = current_database()
-            AND pid <> pg_backend_pid() AND (backend_type IS NULL OR backend_type = 'client backend')
+            AND pid <> pg_backend_pid()
+            AND (backend_type = 'client backend' OR (backend_type IS NULL AND usesysid IS NOT NULL))
         UNION ALL
         SELECT FROM pg_namespace n WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'
             AND (nspname <> 'public' OR EXISTS (SELECT FROM pg_class WHERE relnamespace = n.oid)
@@ -378,9 +391,13 @@ def _check_closure(db: Database) -> None:
         WHERE e.evidence_id IS NULL OR o.evidence_id IS NULL
         UNION ALL
         SELECT FROM projection.evidence e
-        WHERE e.independence = 'publication_only' AND NOT EXISTS (
-            SELECT FROM serving.lineage x WHERE x.evidence_id = e.evidence_id
-                AND e.publication = ANY(x.publications)
+        WHERE e.independence = 'publication_only' AND (
+            NOT EXISTS (SELECT FROM projection.experiment x WHERE e.publication = ANY(x.publications))
+            OR EXISTS (
+                SELECT FROM projection.experiment x WHERE e.publication = ANY(x.publications)
+                AND NOT EXISTS (SELECT FROM serving.lineage l
+                    WHERE l.evidence_id = e.evidence_id AND l.experiment_id = x.experiment_id)
+            )
         )
         UNION ALL
         SELECT FROM projection.evidence e
