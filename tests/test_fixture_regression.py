@@ -193,7 +193,29 @@ def _read(reader: Database, pins: dict[str, str]) -> Answers:
     assert observed == set(default["authorized"])
     by_claim = {record.assertion_id: (record, items) for record, items in records}
     assert len(records) == len(by_claim)
-    assert set(by_claim) == {"up", "down", "reverse", "other", "next"}
+    rest = {"original", "repeat", "second", "contrary", "weak", "precise"}
+    pulse = {"shift", "agree", "disagree"}
+    assert {
+        claim: {item.locator for item in items}
+        for claim, (_, items) in by_claim.items()
+    } == {
+        "up": rest | {"mention"},
+        "down": rest,
+        "reverse": pulse,
+        "other": pulse,
+        "next": {"link", "citation"},
+    }
+    for claim, agree, disagree in (
+        ("reverse", "support", "opposition"),
+        ("other", "opposition", "support"),
+    ):
+        conflict = [item for item in by_claim[claim][1] if item.outcome == "unresolved"]
+        assert [(item.locator, item.relative_stance) for item in conflict] == [
+            ("agree", agree),
+            ("disagree", disagree),
+        ]
+        assert {item.experiment_id for item in conflict} == {"g"}
+        assert conflict[0].group_id == conflict[1].group_id is not None
     # Check the two opposite signed queries as well as the hand-counted
     # fixture answers. Inconclusive-only observations add no unresolved vote.
     assert lineage(reader, replace(by_claim["up"][0], target_taxon=2)) == ()
@@ -253,7 +275,8 @@ def _read(reader: Database, pins: dict[str, str]) -> Answers:
             assert {item.reporting_id for item in paths} == {"report-" + locator}
             source = DATA["reports"][locator]["source"]
             assert {item.resource for item in paths} == {source}
-            assert {item.release_version for item in paths} == {
+            assert {item.observation_version for item in paths} == {"v1"}
+            assert {item.reporting_version for item in paths} == {
                 DATA["sources"][source]["release"]
             }
             expected_path = EXPECTED["lineage"][locator]
@@ -268,10 +291,11 @@ def _read(reader: Database, pins: dict[str, str]) -> Answers:
                     item.margin_high,
                 ) == _expected_interval(locator)
                 if item.experiment_id is not None:
-                    assert (
-                        item.study_id
-                        == DATA["experiments"][item.experiment_id]["study"]
-                    )
+                    experiment = DATA["experiments"][item.experiment_id]
+                    assert item.study_id == experiment["study"]
+                    assert item.experiment_publications == [experiment["paper"]]
+                else:
+                    assert item.experiment_publications is None
             if paths[0].publication is not None:
                 paper = paths[0].publication
                 assert {item.experiment_id for item in paths if item.experiment_id} == {

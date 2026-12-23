@@ -63,6 +63,9 @@ Queries use the named test snapshot and return sorted, signed results.
 The fixture maps its toy proteins to synthetic taxon 1. Both restored
 endpoints retain their type and taxon. A changed taxon cannot match the
 original lineage.
+Lineage distinguishes the version of the observation from the version
+of the reporting file. The papers linked to an experiment are separate
+from the citation on a report. A paper alone cannot identify a vote.
 The default snapshot contains twelve reports and five propositions.
 
 | Source | Target | Context | Sign | Support | Opposition | Qualified null | Unresolved |
@@ -77,7 +80,8 @@ Counts describe this snapshot. Source coverage for opposition and qualified
 nulls is unknown. A single informative experiment leaves replication
 unassessed. The mirror and its original contribute one group. The weak interval and
 publication-only reports contribute coverage. Conflicting pulse signs
-from the same experiment yield one unresolved group. For the negative
+from the same experiment yield one unresolved group. Both reports appear
+on each pulse query, with their relative stances reversed. For the negative
 rest query the two interval estimates inform grouping only. Neither has a
 relative stance or voting group on that query.
 

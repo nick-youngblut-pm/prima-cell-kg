@@ -61,7 +61,9 @@ class Origin:
     group_id: str | None
     relative_stance: str | None
     artifact_id: str
+    observation_version: str
     publication: str | None
+    experiment_publications: list[str] | None
     experiment_id: str | None
     selected_experiment: bool
     ci_low: Decimal | None
@@ -74,7 +76,7 @@ class Origin:
     file_sha256: str
     reporting_id: str
     resource: str
-    release_version: str
+    reporting_version: str
     reporting_sha256: str
 
 
@@ -127,13 +129,15 @@ def lineage(db: Database, claim: Result) -> tuple[Origin, ...]:
         cursor.execute(
             """
             SELECT e.locator, e.outcome, e.group_id, e.relative_stance,
-                   l.artifact_id, e.publication,
+                   l.artifact_id, l.release_version AS observation_version, e.publication,
+                   l.publications AS experiment_publications,
                    l.experiment_id, l.selected_experiment,
                    e.ci_low::numeric, e.ci_high::numeric,
                    e.margin_low::numeric, e.margin_high::numeric,
                    e.quality_assessment, e.sample_size,
                    l.study_id, l.file_sha256, e.reporting_id,
-                   f.resource, f.release_version, f.file_sha256 AS reporting_sha256
+                   f.resource, f.release_version AS reporting_version,
+                   f.file_sha256 AS reporting_sha256
             FROM serving.relationship r
             JOIN serving.evidence e ON (r.snapshot_id,r.assertion_id) = (e.snapshot_id,e.claim_id)
             JOIN serving.lineage l ON l.evidence_id = e.evidence_id
