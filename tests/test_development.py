@@ -13,6 +13,7 @@ import psycopg
 import pytest
 from psycopg import sql
 
+from prima_cell_kg import export
 from prima_cell_kg.consensus import build_consensus
 from prima_cell_kg.development import development_plan
 from prima_cell_kg.export import export_release
@@ -21,6 +22,7 @@ from prima_cell_kg.provision import Target, plan_digest
 from prima_cell_kg.schema import Database, verify_revision
 from prima_cell_kg.schema import Target as History
 from tests import test_export
+from tools.batch_handoff import plan_probe
 
 empty_db = test_export.empty_db
 graph = test_export.graph
@@ -113,6 +115,17 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         result["gar"]["image"], "sha256:" + "c" * 64, "sha256:" + "b" * 64
     )
     assert image.matches_target(PROJECT, result["region"])
+    # The recovery planner requires a separate worker. No live pull path yet.
+    with pytest.raises(ValueError, match="dedicated worker"):
+        plan_probe(
+            result,
+            owner_project=PROJECT,
+            worker=result["service_accounts"]["batch_pull"],
+            approved_reference=image.reference,
+            conversion=image,
+            slurm_job_id="123",
+            maximum_usd_micros=1,
+        )
     database = result["sql"]
     assert database["restores"] == {}
     assert database["principals"] == {
@@ -554,7 +567,13 @@ def check_access(
     ("tier", "reader"), [("snapshot", "reader"), ("sibling", "sibling_reader")]
 )
 def test_restore_grants(
-    settings: Path, pin: Path, graph: Database, tmp_path: Path, tier: str, reader: str
+    settings: Path,
+    pin: Path,
+    graph: Database,
+    tmp_path: Path,
+    tier: str,
+    reader: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     test_export._freeze(graph)
     build_consensus(graph, "example")
@@ -619,3 +638,18 @@ def test_restore_grants(
         assert_closed(db, logins)
         with pytest.raises(RuntimeError, match="empty"):
             target.restore_and_grant(db, release.directory)
+
+    restore = export.restore_release
+
+    def corrupt(db: Database, path: Path, digest: str) -> export.VerifiedRelease:
+        loaded = restore(db, path, digest)
+        with db.transaction():
+            db.execute("UPDATE projection.evidence SET locator='changed'")
+        return loaded
+
+    monkeypatch.setattr(export, "restore_release", corrupt)
+    with _database(settings, pin, tier, "serving") as (target, db):
+        with pytest.raises(ValueError, match="differs"):
+            target.restore_and_grant(db, release.directory)
+        assert_closed(db, logins)
+        check_access(db, logins, "serving", "s001_projection", set())

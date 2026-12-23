@@ -163,7 +163,10 @@ For each authorized step, the launcher constructs a fresh
 independently approved digest, current effective and resource projects,
 verified instance connection name and approved tier. Use fresh sessions
 without role switching or ambient transactions. Stop on any error or drift.
-Serialize changes per database and keep external login gates closed.
+The launcher must serialize changes to shared roles, memberships and
+database grants across the entire instance through the final grant commit.
+The migration lock covers only its own database. Keep external login gates
+closed throughout.
 
 1. As the restricted provisioner with CREATEDB on the instance, call
    `create_empty(admin)` on an idle autocommit connection to `postgres`.
@@ -251,10 +254,13 @@ promotion rehearsal also requires separate job identities and grants.
 Neither route exposes a workload SQL entry point here. Never substitute
 owner credentials or grant private table access to bridge these gaps.
 
-Batch limits are proposals only. The recovery workload needs a separately
-approved submitter, runtime identity, job and account-use grants, logging,
-registry pull and staging paths. Keep Batch closed until those bindings,
-paths, denials and accounting have been verified under its recovery plan.
+Batch limits are proposals only. The [handoff tool](../tools/batch_handoff.py)
+requires a runtime worker outside the plan's accounts. It rejects the
+proposed `batch_pull` reader as a worker. No image access is established
+for that separate runtime identity. Keep Batch closed pending a separately
+approved and tested identity arrangement for pulling the pinned image.
+Also verify submitter, job and account-use grants, logging, staging paths,
+denials and accounting before use.
 
 Release export and restoration checks also require separate approval.
 Keep publication closed until an isolated exporter has verified access to
