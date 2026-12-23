@@ -10,7 +10,8 @@ sections as decisions arise. You may draft and test new code on synthetic
 inputs within your authorization. Before accessing restricted data,
 submitting jobs, writing research records or requesting a release, require
 current authorization and a tested repository tool for the action.
-If either is missing, stop at a proposal.
+If either is missing, stop at a proposal. The synthetic rehearsals below
+grant no authority for live work.
 
 ## Qualification
 
@@ -20,7 +21,8 @@ commercial use, including retention, adaptation, attribution and transfer
 to model providers. Record a machine-readable decision per operation with
 terms locators, retrieval time, digest and open conditions. Only free,
 explicitly eligible resources qualify. Hold unresolved uses and reassess
-descendants when terms change.
+descendants when terms change. Use the [rights ledger](../../../docs/rights.md)
+to check each proposed use.
 
 ## Compute and recovery
 
@@ -29,13 +31,18 @@ cost. Pin dependencies and retain the [verified image record](../../../container
 for container jobs. Keep the full private Google Artifact Registry reference,
 platform digest, conversion recipe digest and SquashFS digest together. Verify
 Batch uses the same pinned reference on submission and recovery.
-Before dispatch, verify independent
-limits against settled usage and outstanding reservations. Reserve the
-maximum for each attempt, including retries and model sessions with
-delegates. Bound resources and wall time.
+Rehearse the [Batch handoff](../batch-handoff/SKILL.md) offline with
+synthetic records. The tool cannot submit jobs or settle charges.
 
-- Acquire an expiring single-writer lease. Condition checkpoint writes on
-  storage generation and reject stale holders at dispatch.
+Before dispatch, have the independent accountant use
+[protected accounting](../../../docs/authority.md) to check limits against
+settled usage and outstanding reservations and reserve the maximum for
+each attempt, including retries and model sessions with delegates.
+Bound resources and wall time.
+
+- Acquire an expiring single-writer lease through the trusted broker.
+  The broker must condition [checkpoint writes](../../../docs/checkpoint-storage.md)
+  on storage generation and reject stale holders at dispatch.
 - Persist a unique attempt token first. Include it in Slurm job metadata and
   save the assigned ID on receipt. For a separate Google Cloud Batch recovery
   test, save the intended job ID before submission.
@@ -63,6 +70,8 @@ and classify evidence. Validate every row for schema, identity, context,
 lineage and eligibility. Require code to verify these checks and independent
 review approvals for the exact staged digests before a transactional merge
 into standard PostgreSQL. Mark changed propositions for the next snapshot.
+See the [synthetic admission checks](../../../src/prima_cell_kg/admission.py)
+and the [two-context regression](../../../docs/fixture-regression.md).
 
 ## Independent review
 
@@ -78,6 +87,8 @@ independently or quarantine. Hold if independent review is unavailable.
 Require a reviewer-issued verdict bound to scope and digest, with model and
 prompt versions and source-linked reasons for rejection. Distinguish batch
 coverage from individual verification.
+See how to [reproduce a synthetic review](../../../docs/evidence_review.md)
+and [validate a new adapter](../../../docs/adapter-validation.md).
 
 ## Release requests
 
@@ -87,6 +98,11 @@ descendants, recomputed consensus, a deterministic validation report and a
 checksummed manifest. Require restoration and query checks from immutable
 artifacts without upstream access. Readers use only authorized named
 snapshots through the SDK. Keep working tables private.
+
+For a synthetic request, [freeze a snapshot](../../../docs/snapshots.md)
+and [compute consensus](../../../docs/consensus.md) before rehearsing
+[offline export and restore](../../../docs/export.md) and
+[restricted publication](../../../docs/promotion.md).
 
 Only the restricted publisher may promote after rechecking current rights,
 budget, reviews, integrity and independent authorization for that digest
