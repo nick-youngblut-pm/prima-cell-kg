@@ -77,6 +77,10 @@ capability. Stop at a proposal for any live action.
   `inspect_batch` adapter. Supply new evidence on every refresh. The adapter
   cannot authenticate the records or settle billing. A cancellation requires
   a separate independent nonexecution record and accountant reconciliation.
+  Set `verified_empty` only for an independently confirmed empty search
+  bound to the exact job. It permits cleanup of unreserved preparation
+  only. Missing evidence is never an empty search. An incomplete observation
+  preserves the matched scheduler state while blocking acceptance.
 - Reconnect to active work, reuse verified success and record failures.
   Hold on any exception, uncertainty, missing or conflicting evidence.
   Preserve partial output. Never resubmit. Save the verified state and

@@ -935,15 +935,29 @@ def test_journal_batch(ledger: ScheduledAccounting, evidence: BatchEvidence) -> 
     assert journal.read().manifest.inspecting
 
 
-@pytest.mark.parametrize("staged", [None, b"wrong"])
-def test_failed_after_incomplete_success(
-    ledger: ScheduledAccounting, evidence: BatchEvidence, staged: bytes | None
+@pytest.mark.parametrize(
+    ("state", "staged"),
+    [
+        ("succeeded", None),
+        ("succeeded", b"wrong"),
+        ("failed", None),
+        ("failed", b"partial"),
+        ("running", None),
+    ],
+)
+def test_incomplete_scheduler_history(
+    ledger: ScheduledAccounting,
+    evidence: BatchEvidence,
+    state: str,
+    staged: bytes | None,
 ) -> None:
     store, _, current = begin(ledger)
     current = store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
     attempt = current.manifest.attempts[0]
     job = recorded(attempt, evidence.saved_container).bind(evidence.probe)
-    evidence.matches = (Observation(job, "succeeded", "example-log", staged),)
+    evidence.matches = (
+        Observation(job, state, "example-log" if state == "succeeded" else "", staged),
+    )
     evidence.slurm = SlurmResult(
         evidence.probe.slurm_job_id, evidence.saved_container, b"v1 10\n", b"sum=55"
     )
@@ -960,11 +974,19 @@ def test_failed_after_incomplete_success(
     with pytest.raises(Hold):
         recovered.recover(recovered.read(next_lease))
     previous = recovered.read(next_lease).manifest.attempts[0]
-    assert previous.state == "succeeded" and previous.output_digest is None
-    evidence.matches = (Observation(job, "failed", "example-log"),)
-    with pytest.raises(Hold, match="terminal state"):
+    assert previous.state == state and previous.output_digest is None
+    if state == "running":
+        evidence.matches = ()
+        evidence.nonexecution = job
+        settle(ledger, job.attempt_id, 0, cancelled=True)
+    elif state == "failed":
+        evidence.matches = (Observation(job, "succeeded", "example-log", b"sum=55"),)
+    else:
+        evidence.matches = (Observation(job, "failed", "example-log"),)
+    with pytest.raises(Hold):
         recovered.dispatch(recovered.read(next_lease), SECOND)
-    assert recovered.read(next_lease).manifest.attempts == (previous,)
+    retained = recovered.read(next_lease).manifest.attempts[0]
+    assert retained.state == state and retained.terminal_conflict == (state == "failed")
     assert not backend.jobs
 
 
@@ -990,3 +1012,37 @@ def test_invalid_snapshot_before_dispatch(
     assert ledger.db.execute(
         BALANCE, (ledger.schedule.scope_id, "batch")
     ).fetchone() == (0, 0, 0)
+
+
+def test_confirm_empty_search_for_unreserved_preparation(
+    ledger: ScheduledAccounting, evidence: BatchEvidence
+) -> None:
+    ledger.start_session(int(time()))
+    intent = Intent(ledger.schedule.tasks[-1].grant.work, uuid4())
+    attempt = Attempt(intent, intent.intended_id)
+    expected = recorded(attempt, evidence.saved_container).bind(evidence.probe)
+    empty = replace(evidence.snapshot(), verified_empty=expected)
+    with pytest.raises(Hold):
+        evidence.snapshot().lookup(intent, intent.intended_id)
+    with pytest.raises(Hold):
+        replace(empty, verified_empty=replace(expected, attempt_id=uuid4())).lookup(
+            intent, intent.intended_id
+        )
+
+    class Backend(MemoryBackend):
+        def lookup(self, intent: Intent, job_id: str | None) -> tuple[JobRecord, ...]:
+            return empty.lookup(intent, job_id)
+
+    account = replace(ledger, inspect_batch=empty)
+    prepared = Manifest(ledger.run, Notes(), preparing=intent)
+    store = MemoryStore(
+        prepared, frozenset({"next"}), lambda: int(time()), account, Backend()
+    )
+    current = store.recover(store.acquire(ledger.run.run_id, "next", 60))
+    assert current.manifest.preparing is None and not current.manifest.attempts
+    assert ledger.reserve(current.manifest, intent, int(time()))
+    reserved = MemoryStore(
+        prepared, frozenset({"next"}), lambda: int(time()), account, Backend()
+    )
+    with pytest.raises(Hold, match="missing submission"):
+        reserved.recover(reserved.acquire(ledger.run.run_id, "next", 60))
