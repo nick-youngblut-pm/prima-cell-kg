@@ -20,7 +20,14 @@ Production needs independent configuration and approval.
    and project IDs use 6–30 characters. Keep each database login within
    63 bytes. Each object prefix is a single 2–63 character segment. Choose
    one approved cloud region for SQL, buckets, registry and Batch. Record
-   the external worker region separately.
+   the external worker region separately. Supply the private Docker
+   repository ID, a single image name and the approved SHA-256 digest
+   of the Linux amd64 platform manifest from the [build record](../containers/README.md).
+   Compare `gar.image` to the independently approved full image reference
+   for conversion and Batch. The `registry` field is only the repository
+   path. Hold on any mismatch. This plan assumes a pinned image.
+   Initial repository creation and the first upload need a separate
+   infrastructure change.
 3. In the trusted controller, pass the explicit effective target of the
    provisioner, command or client and the independently verified project of
    the resource (its parent for creation). Use an owner-approved inventory
@@ -39,7 +46,7 @@ plan = development_plan(
 )
 ```
 
-The result describes desired state, including per-database SQL. It does
+The plan binds the database names, enrolled identities and permitted restores. It does
 not validate provider availability, authenticate inputs or install grants.
 No plan on error. Keep it in memory. Bind the reviewed revision, canonical
 plan digest, owner pin and resource inventory to the change approval.
@@ -66,6 +73,19 @@ the private API. Test access with a synthetic credential and verify denial
 for all other identities. Never put credential
 contents, service keys or static database passwords in configuration or logs.
 
+- Provision or reuse the approved private Docker repository in Google
+  Artifact Registry (GAR) as the sole development image source. Restrict
+  the writer and readers below to that repository. Reject public, broad
+  inherited or cross-project access. Build once with Cloud Build. Verify the pinned image
+  digest on pull by both the converter and the Batch identity. Confirm
+  each reader cannot push a fresh synthetic tag, change policy or delete an
+  image. Verify denied pulls for unrelated accounts. Keep the conversion
+  tool versions and private SquashFS digest with the GAR reference. Batch
+  pulls the identical OCI digest directly. Compare synthetic results on
+  both backends. All bindings, pushes, pulls and tests remain pending.
+  Optional Flyte use requires separate approval, a compatible runtime
+  and verified read-only pulls from the same repository by the selected
+  workers. This plan grants no such access.
 - Use a private network with no public SQL endpoint. Require encrypted
   transport and Cloud SQL PostgreSQL 16 IAM authentication. Use the Python
   Connector with private IP and automatic IAM authentication for the SDK. Bind only
@@ -85,12 +105,17 @@ contents, service keys or static database passwords in configuration or logs.
   any unexpected access, including via IAM groups or impersonation.
   Grant the provisioner explicit CONNECT on `postgres` only for the approved
   creation window and revoke it immediately afterward.
-- Install reviewed object definitions while closed. The bootstrap SQL
-  assumes a staging table, a guarded publication function and vetted SDK
-  views with the names below. These are integration contracts. The test
-  substitutes synthetic objects. Never deploy the test function or execute
-  the plan SQL directly. The script cannot repair existing privileges. Keep network
-  and login gates closed until all database and object checks pass.
+- Keep login and network gates closed until all database and object checks
+  pass. Use dedicated logins. A blank owner `iam_marker` requires no role
+  memberships. For direct service accounts, first confirm the actual
+  [Cloud SQL system role](https://docs.cloud.google.com/sql/docs/postgres/users)
+  and its privileges independently. Only `cloudsqliamserviceaccount` can
+  be pinned. Each checked login must then belong only to that NOLOGIN
+  marker without ADMIN option. Reject inverse grants, onward memberships,
+  administrative attributes and object dependencies of the marker.
+  Keep deployment on hold if the provider requires incompatible access.
+  Never modify a system role. Audit effective rights independently, including
+  PUBLIC access on all databases. The script cannot repair existing grants.
 - In the separate authority database, an independent administrator installs
   only approved protected Alembic revisions using the dedicated migration
   role. Check the target database and verify the applied revision before use.
@@ -138,7 +163,10 @@ For each authorized step, the launcher constructs a fresh
 independently approved digest, current effective and resource projects,
 verified instance connection name and approved tier. Use fresh sessions
 without role switching or ambient transactions. Stop on any error or drift.
-Serialize changes per database and keep external login gates closed.
+The launcher must serialize changes to shared roles, memberships and
+database grants across the entire instance through the final grant commit.
+The migration lock covers only its own database. Keep external login gates
+closed throughout.
 
 1. As the restricted provisioner with CREATEDB on the instance, call
    `create_empty(admin)` on an idle autocommit connection to `postgres`.
@@ -149,21 +177,49 @@ Serialize changes per database and keep external login gates closed.
    for reconciliation. Never retry by dropping or adopting an existing target.
 2. Connect to the new database as provisioner and call `prepare(db)` to
    restrict the public schema and allow the selected migration administrator
-   to manage objects. Remove provisioner access outside approved windows.
-3. As the pinned migration administrator without CREATEDB, call
-   `migrate(db)` on the existing database. It applies the selected Alembic
-   history at READ COMMITTED through SQLAlchemy 2.x and verifies the exact revision. Record
-   the committed result against the database, and for serving include it in
-   the restricted generation catalog. Upgrade only under change approval
-   with traffic drained. Never install raw SQL separately.
-4. Keep consumers blocked during enrollment, loading and validation. Load
-   eligible rows from verified Parquet through PostgreSQL `COPY FROM STDIN`
-   for both initial serving builds and restores. Check keys, indexes and
-   parity. Under separate approval call `grant(db)` as the same migration
-   administrator. It rechecks the revision before issuing initial grants.
-   Require a committed transaction, verify the revision again before use,
-   and run the actual identity checks below before opening traffic. Reject
-   unsupported or mismatched revisions. Withhold access on any failure.
+   to manage objects. Close this session before loading. Remove provisioner
+   access outside approved windows.
+3. For **working and authority only**, call `migrate(db)` as the pinned
+   migration administrator without CREATEDB. This applies the selected
+   Alembic history at READ COMMITTED and verifies the exact revision.
+   Upgrade under change approval with traffic drained. Keep working closed.
+4. For **authority**, follow [owner enrollment](../docs/authority.md).
+   Pin canonical model names and versions in the owner file. Reconcile
+   aliases independently. Under separate approval call `grant_authority(db)`
+   as the protected administrator after enrollment. It checks the protected
+   revision, login names, role IDs, enabled duties and pinned models.
+   It adds only CONNECT and public schema USAGE for the three operational
+   roles. Enrollment controls revision reads and duty-specific access.
+   This initial grant checks enrollment privileges at `p001_authority`
+   or `p002_promotion`. No rehearsal grants are allowed. Rotation, including
+   a model change, is unsupported here. Hold for a separately approved
+   drain, revocation and new enrollment procedure.
+5. For **snapshot or sibling**, leave the prepared database empty.
+   Never call `migrate` on serving targets. The private export check uses
+   `export_release` on its own fresh, prepared target with no readers.
+   For a separate reader copy the owner pins the approved final manifest SHA-256 in
+   `manifest_sha256`. A blank entry disables that restore. Review the new
+   plan digest and bind approval to the generation, reader, audience,
+   purpose, policy, content, current rights and exact immutable files.
+   Call `restore_and_grant(db, directory)` as the serving administrator
+   with an idle, exclusive connection and an independently staged directory.
+   The script calls [`restore_release`](../docs/export.md) on this fresh,
+   closed database. The loader applies `s001_projection` before copying
+   verified Parquet through `COPY FROM STDIN`.
+   After the private load commits, the script rechecks the target and
+   reader, read-only views, revision, sealed files and restored results
+   under the migration lock before granting access in one transaction.
+   Treat any failure as a hold. A loaded copy can remain closed. Reconcile
+   uncertain commits independently and use a new generation for a rebuild.
+   Use a fresh reader or drain and revoke its previous access first.
+   Explicit database grants outside the plan also block the new grant.
+
+Record each committed revision and serving generation privately. Verify
+revision, key and index integrity, SDK parity and real identity denials
+before opening traffic or registering availability. The script supports
+only the synthetic default exploration projection. A sibling exercises
+database isolation. Formal evaluation, exclusions, live activation and
+retirement require separate controls.
 
 ### Expected application permissions
 
@@ -177,20 +233,34 @@ on revision metadata.
 | Identity | Allowed after verification |
 | --- | --- |
 | Producer (main agent) | Submit bounded requests and edit separate run state only. No database or bucket access here. |
-| External worker | Pull approved registry images and create unique staging objects. No database access. |
-| Ingestion | Read the dedicated managed credential and approved staging objects. Insert into working `staging.candidate`. |
+| Image publisher | Repository writer for approved builds only. No database access. Separate from the release publisher. |
+| Converter | Repository reader for conversion to private SquashFS only. No database access. |
+| Batch pull identity | Repository reader for direct pulls only. No database access. |
+| External worker | Use the private converted image and create unique staging objects. No registry or database access. |
+| Ingestion | Read the dedicated managed credential and approved staging objects. No database access. |
 | Independent reviewer | Record verdicts through the authority interface using separately scoped review material. |
 | Designated approver | Approve scope, routes and candidate digest through authority functions only. |
 | Accountant | Read authority exposure, scope, route, reservation and receipt. Reserve and settle only through authority functions. |
-| Publisher | Read approved staging objects, create release objects and invoke working `publication.promote(text)` after checks. |
-| Builder | Read authorized frozen objects. Load only a closed generation via separately approved temporary access, then revoke. |
-| Reader and sibling reader | Each connects only to its own database and selects its `sdk.projection`. |
+| Publisher | Read approved staging objects and create release objects after checks. No database access. |
+| Builder | Read authorized frozen objects. No database access. |
+| Reader and sibling reader | Each connects only to its own database and reads the `serving` views for snapshot, relationship, evidence, reporting, lineage, dependency, context, term and component. No access to `projection` tables. |
 | Provisioner | Approved creation, temporary maintenance CONNECT and initial database setup. No standing application data access. |
 
-Batch limits are proposals only. The recovery workload needs a separately
-approved submitter, runtime identity, job and account-use grants, logging,
-registry pull and staging paths. Keep Batch closed until those bindings,
-paths, denials and accounting have been verified under its recovery plan.
+**Deployment holds.** The disposable admission tests combine working and
+protected histories for one atomic transaction. This plan separates those
+databases. Hold admission until an independently verified transaction
+boundary and a restricted service access path exist. The protected
+promotion rehearsal also requires separate job identities and grants.
+Neither route exposes a workload SQL entry point here. Never substitute
+owner credentials or grant private table access to bridge these gaps.
+
+Batch limits are proposals only. The [handoff tool](../tools/batch_handoff.py)
+requires a runtime worker outside the plan's accounts. It rejects the
+proposed `batch_pull` reader as a worker. No image access is established
+for that separate runtime identity. Keep Batch closed pending a separately
+approved and tested identity arrangement for pulling the pinned image.
+Also verify submitter, job and account-use grants, logging, staging paths,
+denials and accounting before use.
 
 Release export and restoration checks also require separate approval.
 Keep publication closed until an isolated exporter has verified access to
@@ -214,9 +284,7 @@ retention lock. Hold publication until the lock and compatibility are
 verified.
 Never reuse a published name. Only the publisher can change the active pointer
 after rechecking eligibility, scope, approvals, independent verdicts, receipts
-and commitments. Hold on any missing or stale evidence. Promotion remains
-blocked pending a reviewed read-only authority check in the publication
-service. This plan grants the publisher no direct authority access.
+and commitments. Hold on any missing or stale evidence. Deployment requires a separately reviewed publication service. This plan grants the publisher no direct authority access.
 
 ## Verify before opening access
 
@@ -258,13 +326,13 @@ isolate the target, revoke bindings and drain sessions before investigating.
 3. **Transfer.** Record owner approval for each direction, endpoint, region
    pair, data class, purpose, principal, permitted operations, retention and
    byte limit. Proposed paths are external Slurm worker to restricted staging
-   over private HTTPS, approved registry to worker over private HTTPS and
+   over private HTTPS, private GAR to converter and Batch over private HTTPS and
    authorized in-network workload to private SQL via connector. External
    workers have no SQL path in this design. Before transfer, the owner must
    approve and verify the external cluster link to the VPC (VPN or private
    interconnect), DNS, firewall and private API routing for storage and
    registry. Require owner-approved workload identity federation with exact
-   issuer, audience and subject binding to the worker account. Test private
+   issuer, audience and subject bindings for worker and converter separately. Test private
    routing for token exchange and scoped impersonation, and denial for a
    different cluster principal. Hold if keyless authentication is unavailable.
    Within the VPC verify private SQL routing and DNS separately. Each SQL

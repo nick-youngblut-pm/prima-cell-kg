@@ -1,5 +1,6 @@
 # The infrastructure owner supplies these independently, outside the checkout.
 development_project = ""
+iam_marker = "" # empty for plain roles, cloudsqliamserviceaccount for verified IAM roles
 
 # Service account IDs. Only the provisioner has database creation rights.
 [administrators]
@@ -13,3 +14,17 @@ serving = ""
 working = ""
 protected = ""
 serving = ""
+
+# Canonical enrollment identities from the independent administrator.
+[models.producer]
+name = ""
+version = ""
+
+[models.reviewer]
+name = ""
+version = ""
+
+# Leave empty to withhold reader access. Pin each approved manifest separately.
+[manifest_sha256]
+snapshot = ""
+sibling = ""
