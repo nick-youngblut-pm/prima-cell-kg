@@ -118,8 +118,10 @@ individual decisions against protected verdicts. For new code, also
 [verify the adapter and its known answer](docs/adapter-validation.md).
 These offline checks grant no admission.
 
-[Freeze a private default snapshot](docs/snapshots.md) before scoring or
-export. A snapshot reservation grants no reader access.
+[Freeze a private default snapshot](docs/snapshots.md), then
+[compute consensus](docs/consensus.md) and
+[rehearse export and restore offline](docs/export.md). These synthetic
+steps grant no reader access.
 
 ## Synthetic review calibration
 

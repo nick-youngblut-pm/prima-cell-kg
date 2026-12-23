@@ -96,6 +96,14 @@ def _write(path: Path, data: bytes) -> None:
         os.fsync(stream.fileno())
 
 
+def _sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _checked(path: Path, expected: str) -> bytes:
     if path.is_symlink() or not path.is_file():
         raise ValueError("Missing or indirect release file")
@@ -168,6 +176,7 @@ def _summary(rows: Rows, answers: str) -> dict[str, Any]:
 def _stage(directory: Path, rows: Rows, answers: str) -> bytes:
     summary = _summary(rows, answers)
     directory.mkdir(mode=0o700)
+    _sync_directory(directory.parent)
     files = []
     for table in TABLES:
         columns = table.columns.split()
@@ -188,6 +197,7 @@ def _stage(directory: Path, rows: Rows, answers: str) -> bytes:
     # Separate content-addressed parent avoids a circular manifest digest.
     parent = _canonical({"release_id": summary["release_id"], "files": files})
     _write(directory / "release.json", parent)
+    _sync_directory(directory)
     return _canonical(
         {**summary, "parent": "release.json", "parent_sha256": _digest(parent)}
     )
@@ -261,13 +271,18 @@ def _answers(db: Database, snapshot_id: str, *, working: bool) -> str:
     relationships = db.execute(
         """SELECT c.assertion_id, c.scope_id, c.scope_state, c.captures_opposition,
                   c.captures_qualified_null, c.support, c.opposition, c.qualified_null,
-                  c.voting, c.support_fraction::text, c.replication
+                  c.voting, c.support_fraction::text, c.replication,
+                  x.stable_id, x.kind, x.taxon, y.stable_id, y.kind, y.taxon
            FROM kg.consensus_fraction c
+           JOIN kg.assertion a ON a.stable_id = c.assertion_id
+           JOIN kg.entity x ON x.id = a.source_id
+           JOIN kg.entity y ON y.id = a.target_id
            WHERE c.snapshot_id = %s ORDER BY c.assertion_id COLLATE "C" """
         if working
         else """SELECT assertion_id, scope_id, scope_state, captures_opposition,
                   captures_qualified_null, support, opposition, qualified_null,
-                  voting, support_fraction::text, replication
+                  voting, support_fraction::text, replication,
+                  source_id, source_kind, source_taxon, target_id, target_kind, target_taxon
            FROM serving.relationship WHERE snapshot_id = %s
            ORDER BY assertion_id COLLATE "C" """,
         (snapshot_id,),
@@ -297,7 +312,7 @@ def _check_target(db: Database) -> None:
             AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname = current_user AND oid = acl.grantee)
         UNION ALL
         SELECT FROM pg_stat_activity WHERE datname = current_database()
-            AND pid <> pg_backend_pid() AND backend_type = 'client backend'
+            AND pid <> pg_backend_pid() AND (backend_type IS NULL OR backend_type = 'client backend')
         UNION ALL
         SELECT FROM pg_namespace n WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'
             AND (nspname <> 'public' OR EXISTS (SELECT FROM pg_class WHERE relnamespace = n.oid)
@@ -309,7 +324,33 @@ def _check_target(db: Database) -> None:
         raise RuntimeError("Serving requires an empty, closed database")
 
 
+def _check_contexts(db: Database) -> None:
+    # Match the working scope-v1 encoding independently of local row keys.
+    if (
+        db.execute("""
+        SELECT FROM projection.context c
+        WHERE c.context_sha256 <> encode(sha256(convert_to(jsonb_build_array(
+            'scope-v1', c.state, c.design, c.sample_state, trim_scale(c.sample_s::numeric),
+            (SELECT jsonb_agg(jsonb_build_array(dimension, state, normalized)
+                              ORDER BY dimension COLLATE "C")
+             FROM projection.term WHERE scope_id = c.scope_id),
+            (SELECT jsonb_agg(item ORDER BY item::text COLLATE "C")
+             FROM (
+                SELECT jsonb_build_array(modality, entity, action_state, action,
+                    dose_state, trim_scale(dose::numeric), unit, onset_state,
+                    trim_scale(onset_s::numeric), duration_state, trim_scale(duration_s::numeric),
+                    order_state, step) AS item
+                FROM projection.component WHERE scope_id = c.scope_id
+             ) AS components)
+        )::text, 'UTF8')), 'hex')
+    """).fetchone()
+        is not None
+    ):
+        raise ValueError("Restored context digest mismatch")
+
+
 def _check_closure(db: Database) -> None:
+    _check_contexts(db)
     if (
         db.execute("""
         WITH RECURSIVE reach(child_id, parent_id) AS (
@@ -382,6 +423,11 @@ def _check_closure(db: Database) -> None:
         UNION ALL
         SELECT FROM projection.context c WHERE
             NOT EXISTS (SELECT FROM projection.assertion a WHERE a.scope_id = c.scope_id)
+        UNION ALL
+        SELECT FROM projection.entity e WHERE
+            NOT EXISTS (SELECT FROM projection.assertion a
+                        WHERE e.entity_id IN (a.source_id, a.target_id))
+            AND NOT EXISTS (SELECT FROM projection.component x WHERE x.entity = e.entity_id)
     """).fetchone()
         is not None
     ):
@@ -470,6 +516,7 @@ def export_release(
     _write(pending, manifest)
     os.link(pending, directory / "manifest.json")
     pending.unlink()
+    _sync_directory(directory)
     return release
 
 

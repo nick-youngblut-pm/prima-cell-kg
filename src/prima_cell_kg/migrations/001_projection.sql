@@ -121,11 +121,18 @@ CREATE TABLE projection.term (
     normalized text,
     PRIMARY KEY (scope_id, dimension)
 );
+CREATE TABLE projection.entity (
+    entity_id text PRIMARY KEY,
+    kind text NOT NULL,
+    taxon bigint CHECK (taxon > 0),
+    CHECK (kind NOT IN ('gene','transcript','protein') OR taxon IS NOT NULL),
+    UNIQUE (entity_id, kind)
+);
 CREATE TABLE projection.component (
     scope_id text REFERENCES projection.context,
     component_no bigint,
     modality text NOT NULL,
-    entity text NOT NULL,
+    entity text NOT NULL REFERENCES projection.entity,
     action_state text NOT NULL,
     action text,
     dose_state text NOT NULL,
@@ -155,7 +162,9 @@ CREATE TABLE projection.assertion (
     sequence_ref text,
     residue text,
     site bigint,
-    after_state text
+    after_state text,
+    FOREIGN KEY (source_id, source_kind) REFERENCES projection.entity (entity_id, kind),
+    FOREIGN KEY (target_id, target_kind) REFERENCES projection.entity (entity_id, kind)
 );
 CREATE INDEX outgoing ON projection.assertion (source_id, predicate, scope_id);
 CREATE INDEX incoming ON projection.assertion (target_id, predicate, scope_id);
@@ -248,15 +257,19 @@ CREATE INDEX input_by_member ON projection.consensus_input (evidence_id);
 -- view grants from the separate provisioner after verification.
 CREATE VIEW serving.snapshot AS SELECT * FROM projection.snapshot OFFSET 0;
 CREATE VIEW serving.relationship AS
-SELECT c.*, a.scope_id, s.state AS scope_state, a.predicate, a.is_symmetric, a.source_id, a.source_kind,
-       a.target_id, a.target_kind, a.sign, a.mechanism, a.source_state, a.target_state,
+SELECT c.*, a.scope_id, s.state AS scope_state, a.predicate, a.is_symmetric,
+       a.source_id, a.source_kind, x.taxon AS source_taxon,
+       a.target_id, a.target_kind, y.taxon AS target_taxon,
+       a.sign, a.mechanism, a.source_state, a.target_state,
        a.sequence_ref, a.residue, a.site, a.after_state,
        support::numeric / nullif(voting, 0) AS support_fraction,
        opposition::numeric / nullif(voting, 0) AS opposition_fraction,
        qualified_null::numeric / nullif(voting, 0) AS qualified_null_fraction,
        unresolved::numeric / nullif(voting, 0) AS unresolved_fraction
 FROM projection.consensus c JOIN projection.assertion a USING (assertion_id)
-JOIN projection.context s USING (scope_id);
+JOIN projection.context s USING (scope_id)
+JOIN projection.entity x ON x.entity_id = a.source_id
+JOIN projection.entity y ON y.entity_id = a.target_id;
 CREATE VIEW serving.evidence AS
 SELECT i.snapshot_id, i.assertion_id AS claim_id, i.group_id, i.stance AS relative_stance,
        i.outcome, e.*
@@ -277,5 +290,7 @@ JOIN projection.evidence v ON v.evidence_id = o.evidence_id;
 CREATE VIEW serving.dependency AS SELECT * FROM projection.dependency OFFSET 0;
 CREATE VIEW serving.context AS SELECT * FROM projection.context OFFSET 0;
 CREATE VIEW serving.term AS SELECT * FROM projection.term OFFSET 0;
-CREATE VIEW serving.component AS SELECT * FROM projection.component OFFSET 0;
+CREATE VIEW serving.component AS
+SELECT c.*, e.kind AS entity_kind, e.taxon AS entity_taxon
+FROM projection.component c JOIN projection.entity e ON e.entity_id = c.entity;
 REVOKE ALL ON ALL TABLES IN SCHEMA projection, serving FROM PUBLIC;

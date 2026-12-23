@@ -10,8 +10,11 @@ release namespace. Store it outside the checkout.
    consensus built for that snapshot.
 2. Have a separate provisioner supply an empty database with public connection
    privileges revoked. Only the trusted owner and loader should have access.
-   Use the default read-committed isolation level for the loader. Verify role
-   memberships, default grants and identity separation independently.
+   Close the provisioner session after `prepare(db)`. Skip `migrate(db)`
+   for this serving target. The loader applies the approved serving revision
+   and loads rows together. Use the default read-committed isolation level
+   for the loader. Verify role memberships, default grants and identity
+   separation independently.
 3. Call `export_release(working, target, root, snapshot_id)` from
    `prima_cell_kg.export`. The writer reads one repeatable-read view and
    checks the working revision, exact membership, current source eligibility,
@@ -33,7 +36,8 @@ release namespace. Store it outside the checkout.
 
 Both builds use the same transaction for the serving migration, PostgreSQL
 `COPY FROM STDIN`, integrity checks and readback. A failure rolls back the
-load. A crash after commit can leave an unregistered copy. Keep it closed.
+load. The local staging filesystem must support hard links and directory
+sync. A crash after commit can leave an unregistered copy. Keep it closed.
 An interrupted directory stays reserved. Retain it for private reconciliation
 and retry under a new reservation. The loader never creates databases,
 grants access, registers a generation or changes a publication pointer.
@@ -60,11 +64,18 @@ Logical hashes cover compact ASCII JSON with sorted object keys and rows
 ordered by their encoded bytes. The membership digest follows the builder's
 ordered fixed-width identifiers. The consensus digest covers headers and
 all inputs. Comparison-only inputs preserve the independence calculation
-without contributing votes or coverage. A separate digest covers sorted relationship and evidence reads.
+without contributing votes or coverage. A separate digest covers sorted
+relationship and evidence reads.
 
-The projection contains stable endpoints, exact contexts, source versions,
-attribution notices, mapping, adapter and admission rule digests, dependencies, experiment
-and study references, and eligible reports and summaries. The reporting
+Only entities referenced by eligible assertions and interventions are
+included. The relationship view pairs each endpoint ID and kind with
+`source_taxon` or `target_taxon`. The component view pairs `entity` with
+`entity_kind` and `entity_taxon`. Restoration checks the frozen context
+digest against the normalized terms and intervention components.
+
+The projection contains source versions, attribution notices, mapping,
+adapter and admission rule digests, dependencies, experiment and study
+references, and eligible reports and summaries. The reporting
 release and its upstream rights appear in `serving.reporting`. The observation
 and its dependencies appear in `serving.lineage`. Publication links come
 from the frozen snapshot. Multiple reporters for the same observation
@@ -73,9 +84,10 @@ retain their distinct attributions and share the same independent vote.
 The evidence view preserves the report's experiment IDs, quality assessment
 and optional sample size. In the lineage view, `selected_experiment` marks
 only contributing experiments. Every traceable report must already have an
-explicit selection, even with one experiment in its ancestry. Reports with unknown independence or only a publication link select no
-experiments and cast no votes. Both still require verified source ancestry. It omits original
-files, unrelated aliases, unbound annotations, sample identifiers, protected
+explicit selection, even with one experiment in its ancestry. Reports with
+unknown independence or only a publication link select no experiments and
+cast no votes. Both still require verified source ancestry. The projection
+omits original files, unrelated aliases, unbound annotations, sample identifiers, protected
 controls and mutable serving locations. It supports the default synthetic
 fixture only. Object storage retention, workload identity tests, downstream
 reader verification, program fits and production publication remain separate.

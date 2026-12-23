@@ -47,6 +47,7 @@ class Table:
 # flags, ordinals and lists have distinct physical types even on empty sets.
 INTEGERS = frozenset(
     [
+        "taxon",
         "sample_size",
         "source_cutoff",
         "member_count",
@@ -153,6 +154,14 @@ TABLES = (
         "scope_id dimension state normalized",
         """SELECT c.stable_id, t.dimension, t.state, t.normalized FROM scopes c
            JOIN kg.context_term t ON t.context_id = c.id""",
+    ),
+    Table(
+        "entity",
+        "entity_id kind taxon",
+        """SELECT e.stable_id, e.kind, e.taxon FROM kg.entity e
+           WHERE e.id IN (SELECT source_id FROM claims UNION SELECT target_id FROM claims)
+              OR e.stable_id IN (SELECT x.entity FROM scopes c
+                                 JOIN kg.context_component x ON x.context_id = c.id)""",
     ),
     Table(
         "component",

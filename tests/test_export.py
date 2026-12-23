@@ -16,6 +16,7 @@ from psycopg import errors, sql
 from prima_cell_kg import export
 from prima_cell_kg._projection import TABLES
 from prima_cell_kg.consensus import SCORING_VERSION, build_consensus
+from prima_cell_kg.context import Component, store_context
 from prima_cell_kg.export import export_release, restore_release, verify_projection
 from prima_cell_kg.schema import Database, upgrade, verify_revision
 from prima_cell_kg.snapshot import freeze_default
@@ -93,6 +94,16 @@ def _queries(db: Database) -> list[tuple[object, ...]]:
         "reserved",
         "example",
         POLICY,
+    )
+    assert db.execute("""SELECT source_id, source_kind, source_taxon,
+                         target_id, target_kind, target_taxon
+        FROM serving.relationship WHERE assertion_id='up'""").fetchone() == (
+        "alpha",
+        "protein",
+        1,
+        "beta",
+        "protein",
+        1,
     )
     assert db.execute("""SELECT support_fraction, opposition_fraction, qualified_null_fraction
         FROM serving.relationship WHERE assertion_id='up'""").fetchone() == (
@@ -249,8 +260,15 @@ def test_refuse_damaged_or_incompatible_release(
         assert db.execute("SELECT to_regnamespace('serving')").fetchone() == (None,)
 
 
+@pytest.mark.parametrize(
+    ("table", "reason"), [("dependency", "closure"), ("term", "context digest")]
+)
 def test_no_manifest_before_verified_load(
-    graph: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    graph: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    table: str,
+    reason: str,
 ) -> None:
     _freeze(graph)
     with _closed_database() as db:
@@ -259,17 +277,73 @@ def test_no_manifest_before_verified_load(
         build_consensus(graph, "example")
         original = export._working
 
-        def missing_parent(working: Database, snapshot_id: str) -> export.Rows:
+        def missing_detail(working: Database, snapshot_id: str) -> export.Rows:
             rows = original(working, snapshot_id)
-            rows["dependency"].pop()
+            rows[table].pop()
             return rows
 
-        monkeypatch.setattr(export, "_working", missing_parent)
-        with pytest.raises(ValueError, match="closure"):
+        monkeypatch.setattr(export, "_working", missing_detail)
+        with pytest.raises(ValueError, match=reason):
             export_release(graph, db, tmp_path, "example")
         _still_empty(db)
         assert not list(tmp_path.rglob("manifest.json"))
         assert not graph.execute("SELECT FROM snapshot_catalog.manifest").fetchall()
+
+
+def test_component_identity_and_context_closure(
+    graph: Database, tmp_path: Path
+) -> None:
+    with graph.transaction():
+        graph.execute("""INSERT INTO kg.entity(stable_id,kind,taxon,display_name)
+                         VALUES ('edit','gene',2,'edit'), ('unused','gene',3,'unused')""")
+        store_context(
+            graph,
+            "intervention",
+            design="interventional",
+            components=[Component("genetic", "edit", step=1, onset_s=Decimal("3.10"))],
+        )
+        graph.execute("""INSERT INTO kg.assertion
+            (stable_id,predicate,source_id,source_kind,target_id,target_kind,scope_id,
+             is_symmetric,sign_rule,sign,mechanism,source_state,target_state)
+            SELECT 'treated',predicate,source_id,source_kind,target_id,target_kind,'intervention',
+                   is_symmetric,sign_rule,sign,mechanism,source_state,target_state
+            FROM kg.assertion WHERE stable_id='up'""")
+        test_snapshot.seed_report(graph, "intervention", "a", "treated")
+    _freeze(graph)
+    build_consensus(graph, "example")
+    with _closed_database() as db:
+        export_release(graph, db, tmp_path, "example")
+        assert db.execute("""SELECT entity, entity_kind, entity_taxon
+                            FROM serving.component""").fetchall() == [
+            ("edit", "gene", 2)
+        ]
+        assert not db.execute(
+            "SELECT FROM projection.entity WHERE entity_id='unused'"
+        ).fetchall()
+    with graph.transaction():
+        graph.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        graph.execute("SET LOCAL row_security = off")
+        rows = export._working(graph, "example")
+    rows["entity"].remove(("edit", "gene", 2))
+    directory = tmp_path / "incomplete"
+    manifest = export._stage(directory, rows, "0" * 64)
+    with _closed_database() as db:
+        with pytest.raises(errors.ForeignKeyViolation):
+            export._load(db, directory, manifest)
+        _still_empty(db)
+
+
+def test_hidden_peer_session_blocks_nonprivileged_loader() -> None:
+    with (
+        _closed_database() as db,
+        psycopg.connect(os.environ["TEST_DATABASE_URL"], dbname=db.info.dbname),
+        db.transaction(force_rollback=True),
+    ):
+        role = sql.Identifier("loader." + uuid4().hex)
+        db.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(role))
+        db.execute(sql.SQL("SET LOCAL ROLE {}").format(role))
+        with pytest.raises(RuntimeError, match="closed"):
+            export._check_target(db)
 
 
 def test_no_extra_member_or_changed_scope(graph: Database, tmp_path: Path) -> None:
