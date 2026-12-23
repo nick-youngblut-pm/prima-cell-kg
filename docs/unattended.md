@@ -106,3 +106,27 @@ scheduler evidence, durable fenced recovery and a separately verified
 publisher. Automatic promotion also requires independent held-out calibration
 for every included source type, predicate and evidence class under the exact
 models, prompts and policy, plus approved recovery and spending evidence.
+
+## Inspect a persisted checkpoint
+
+A trusted broker can call `ScheduledAccounting.recover_journal` with a
+[checkpoint journal](../src/prima_cell_kg/checkpoint_storage.py), the lease
+it already holds, independent job and artifact observations, and the expected
+database and accountant login. Supply the pins and lease independently of
+the checkpoint. Authenticate the database endpoint, bucket, broker caller
+and observation sources outside this method. Use an exclusive idle accountant
+connection and a broker-only bucket. Never expose them to the agent.
+
+Recovery checks the database, login, lease, protected session and complete
+reservation set. It writes an inspection marker before matching job IDs and
+tokens, then rechecks recorded charges, outstanding reservations, enforcement
+and outputs. The accountant takes its normal scope lock by replaying the
+model reservation. Object writes require the exact previous generation.
+Treat the result as a point-in-time observation. Repeat authority and lease
+checks at any later action.
+
+On a hold, preserve the object and all receipts for independent reconciliation.
+A write may have committed even if the response was lost. Never clear a marker
+or retry a job automatically. Interrupted preparation, cancellation and lease
+takeover need separate resolution. This method supplies no cloud credentials,
+provider collection, lease service, submission fence or dispatch operation.
