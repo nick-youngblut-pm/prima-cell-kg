@@ -47,7 +47,8 @@ grants access, registers a generation or changes a publication pointer.
 ## Format and compatibility
 
 The default format `default-parquet-v1` accepts working revision
-`w010_admission_lock` (or `w009_consensus` for prior sealed artifacts), serving revision `s001_projection` and scoring version
+`w010_admission_lock` (or `w009_consensus` for prior sealed artifacts),
+serving revision `s001_projection` and scoring version
 `descriptive-v1`. The identity and context revisions define the synthetic
 vocabulary. Reader compatibility is separate. A reader needs permission to
 verify the serving revision in `public.alembic_serving` and can use only its

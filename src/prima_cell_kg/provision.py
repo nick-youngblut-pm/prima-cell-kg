@@ -298,8 +298,10 @@ def _closed(db: Database, config: dict[str, Any], *, private: bool = False) -> N
                      AND rolcanlogin AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
                      AND NOT has_schema_privilege(oid,'public','CREATE')
                      AND NOT has_database_privilege(oid,current_database(),'CREATE,TEMP')
-                     AND has_database_privilege(oid,current_database(),'CONNECT')""",
-            (allowed,),
+                     AND has_database_privilege(oid,current_database(),'CONNECT')
+                     AND has_database_privilege(oid,current_database(),'CONNECT WITH GRANT OPTION') = (rolname=%s)
+                     AND has_schema_privilege(oid,'public','USAGE WITH GRANT OPTION') = (rolname=%s)""",
+            (allowed, admins["protected"], admins["protected"]),
         ).fetchone() != (2,):
             raise PermissionError("Sealed migration owners required")
     if (
@@ -523,9 +525,9 @@ def _audit(db: Database, config: dict[str, Any]) -> None:
         namespace = str(name).split(".")[0]
         if name == "public":
             wanted = "pg_database_owner"
-        elif namespace in ("authority", "rehearsal") or name in (
-            "public.alembic_protected",
-            "public.alembic_protected_pkc",
+        elif (
+            namespace in ("authority", "rehearsal")
+            or name == "public.alembic_protected"
         ):
             wanted = admins["protected"]
         elif namespace in ("kg", "public", "snapshot_catalog"):

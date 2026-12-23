@@ -43,8 +43,13 @@ def test_upgrade_preserves_reservation(empty_db: Database) -> None:
             with pytest.raises(errors.CheckViolation), db.transaction():
                 db.execute(sql)
     db.commit()
-    upgrade(db, "working", "w010_admission_lock")
-    db.commit()
+    for _ in range(2):
+        upgrade(db, "working", "w010_admission_lock")
+        verify_revision(db, "working", "w010_admission_lock")
+        assert db.execute("SELECT release_id, status FROM kg.release").fetchall() == [
+            ("prior", "unpublished")
+        ]
+        db.commit()
     assert not _freeze(db, "empty")
     assert build_consensus(db, "empty") == verify_consensus(db, "empty") == ()
 
