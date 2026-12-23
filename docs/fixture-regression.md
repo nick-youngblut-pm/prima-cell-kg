@@ -42,9 +42,14 @@ unit pass leaves this integration check pending.
    Freeze default membership and recompute consensus. Check that the direct
    report and the derivative with mixed parents are absent. A reporting
    release cannot confer rights on an observation, or the reverse.
-4. Export the sealed projection. Restore it again from the manifest and
+   Reconstruct the required review scopes from the frozen membership.
+   Require a retained review for every included batch and reject extra
+   reviews for excluded batches. This comparison grants no approval.
+4. Export the sealed projection. Recheck both source histories and
+   the required reviews before restoring it again from the manifest and
    Parquet files into a second empty database using the serving migration
-   and PostgreSQL `COPY`. Compare the immutable release descriptors and
+   and PostgreSQL `COPY`. Verify the files and private tables before
+   granting reader access. Compare the immutable release descriptors and
    read both databases as restricted readers. Compare each restored
    confidence interval and equivalence margin to the synthetic source.
    Check that the readers cannot query private tables, write the revision

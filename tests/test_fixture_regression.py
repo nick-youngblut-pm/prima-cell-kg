@@ -16,11 +16,17 @@ from psycopg import errors, sql
 
 from prima_cell_kg.admission import cutoff
 from prima_cell_kg.consensus import SCORING_VERSION, build_consensus
-from prima_cell_kg.export import export_release, restore_release
+from prima_cell_kg.export import (
+    VerifiedRelease,
+    export_release,
+    restore_release,
+    verify_restore,
+)
 from prima_cell_kg.lineage import trace_artifacts
+from prima_cell_kg.promotion import Reviews, requirements
 from prima_cell_kg.rights import Artifact, Operation, Use, assess_rights
 from prima_cell_kg.schema import Database
-from prima_cell_kg.snapshot import default_policy, freeze_default
+from prima_cell_kg.snapshot import default_policy, freeze_default, verify_lineage
 from tests import test_authority
 from tests.fixture_ingest import Receipt, ingest, prepare, stage_report
 from tests.fixture_reader import RELEASE, SNAPSHOT, Origin, Result, lineage, lookup
@@ -79,9 +85,20 @@ type Answers = tuple[tuple[Result, tuple[Origin, ...]], ...]
 
 
 def _restricted_read(
-    target: Database, role: str, working_name: str, pins: dict[str, str]
+    target: Database,
+    role: str,
+    working_name: str,
+    pins: dict[str, str],
+    sealed: VerifiedRelease,
 ) -> Answers:
-    _grant(target, role)
+    # The disposable loader is the only login with access at this point.
+    with target.transaction():
+        target.execute("SELECT pg_advisory_xact_lock(735856, 1)")
+        target.execute("SET LOCAL row_security = off")
+        assert (
+            verify_restore(target, sealed.directory, sealed.manifest_sha256) == sealed
+        )
+        _grant(target, role)
     assert target.execute(
         "SELECT has_database_privilege(%s, %s, 'CONNECT')",
         (role, working_name),
@@ -417,10 +434,13 @@ def admitted_fixture(logins: Sessions, tmp_path: Path) -> dict[str, Receipt]:
 
 def test_sealed_fixture(logins: Sessions, tmp_path: Path) -> None:
     working = logins["owner"]
-    receipts = admitted_fixture(logins, tmp_path)
-    assert len({manifest.run.run_id for manifest, _, _ in receipts.values()}) == 14
+    receipts = {
+        name: Reviews(*receipt)
+        for name, receipt in admitted_fixture(logins, tmp_path).items()
+    }
+    assert len({record.manifest.run.run_id for record in receipts.values()}) == 14
     assert (
-        len({manifest.run.require_container() for manifest, _, _ in receipts.values()})
+        len({record.manifest.run.require_container() for record in receipts.values()})
         == 1
     )
     selection = freeze_default(
@@ -444,6 +464,13 @@ def test_sealed_fixture(logins: Sessions, tmp_path: Path) -> None:
         )
     }
     assert locators == set(EXPECTED["snapshots"]["default"]["authorized"])
+    selected = tuple(receipts[name] for name in sorted(locators))
+    with pytest.raises(ValueError, match="reviews"):
+        requirements(working, SNAPSHOT, selected[:-1])
+    with pytest.raises(ValueError, match="reviews"):
+        requirements(working, SNAPSHOT, tuple(receipts.values()))
+    required = requirements(working, SNAPSHOT, selected)
+    assert {scope for scope, _ in required} == {"report-" + name for name in locators}
     results = build_consensus(working, SNAPSHOT)
     assert results == build_consensus(working, SNAPSHOT)
     working.execute(
@@ -451,11 +478,17 @@ def test_sealed_fixture(logins: Sessions, tmp_path: Path) -> None:
             sql.Identifier(working.info.dbname)
         )
     )
-    pins = {name: receipts[name][2].batch.source.file_sha256 for name in locators}
+    pins = {name: receipts[name].evidence.batch.source.file_sha256 for name in locators}
     with _target() as (target, role):
         sealed = export_release(working, target, tmp_path, SNAPSHOT)
-        answers = _restricted_read(target, role, working.info.dbname, pins)
+        answers = _restricted_read(target, role, working.info.dbname, pins, sealed)
     with _target() as (target, role):
-        restored = restore_release(target, sealed.directory, sealed.manifest_sha256)
-        assert sealed == restored
-        assert _restricted_read(target, role, working.info.dbname, pins) == answers
+        with working.transaction():
+            working.execute("SET LOCAL row_security = off")
+            verify_lineage(working, SNAPSHOT)
+            assert requirements(working, SNAPSHOT, selected) == required
+            restored = restore_release(target, sealed.directory, sealed.manifest_sha256)
+            assert sealed == restored
+        assert (
+            _restricted_read(target, role, working.info.dbname, pins, sealed) == answers
+        )
