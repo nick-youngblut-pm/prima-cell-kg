@@ -83,5 +83,37 @@ if __name__ == "__main__":
         if reason := violation(result.stdout):
             sys.exit(f"Output withheld. Check for {reason} locally.")
         if result.returncode:
+            for line in re.findall(
+                rb"tests/test_promotion_postgres[.]py:(\d{1,3}):", result.stdout
+            ):
+                print("Synthetic publication assertion", int(line))
+            for pattern, label in [
+                (b"SyntaxError", "query syntax"),
+                (b"InsufficientPrivilege", "role permission"),
+                (b"PermissionError", "policy check"),
+                (b"UndefinedColumn", "column reference"),
+                (b"UndefinedTable", "table reference"),
+                (b"UndefinedFunction", "function reference"),
+                (b"Ambiguous", "ambiguous reference"),
+                (b"TypeError", "type mismatch"),
+                (b"CheckViolation", "constraint"),
+                (b"UniqueViolation", "uniqueness"),
+                (b"ValueError", "field check"),
+                (b"RuntimeError", "runtime check"),
+                (b"AssertionError", "test expectation"),
+                (b"Timeout", "timeout"),
+                (b"ProgrammingError", "statement"),
+                (b"InvalidTextRepresentation", "input format"),
+                (b"DID NOT RAISE", "expected failure"),
+                (b"Regex pattern", "expected message"),
+                (b"psycopg.errors.", "postgres"),
+                (b"DeadlockDetected", "lock order"),
+                (b"QueryCanceled", "cancelled"),
+                (b"LockNotAvailable", "locking"),
+                (b"RaiseException", "procedure gate"),
+                (b"InvalidColumnReference", "column"),
+            ]:
+                if pattern in result.stdout:
+                    print("Synthetic publication category", label)
             sys.exit("Validation failed. Reproduce the check locally.")
         print("Validation and output scan passed.")
