@@ -80,15 +80,22 @@ candidate profile for the selected release.
 For every contributing batch, retain the exact run manifest, code review
 and evidence review with its prior attempts as `Reviews`. Include all
 other scopes’ negative evidence verdicts and matching adapters as
-`other_denials`. The publisher rechecks these against the ledger, the
-admitted mapping and the observation rights versions that were reviewed.
+`other_denials`. Link each related denial in the retained manifest notes,
+including any that arrived later. Preserve the original records. The
+publisher verifies the original mapping and observation rights pins,
+then checks every related dispute against the batch. A later dispute
+blocks an uncorrected claim or component even on rollback.
 Compute `requirements` on the registered snapshot and store every returned
-scope and coverage pair for this request in `rehearsal.requirement`.
-A missing or extra pair blocks publication.
+scope and coverage pair for this request with the corresponding
+`code.adapter.rules_scope` in `rehearsal.requirement`. A missing or
+extra entry blocks publication.
 
 ## Authorize and reconcile
 
-Each contributing scope must have its own current permission.
+Each contributing scope must have its own current permission. Reserve
+model capacity before starting any work. The publisher requires a
+noncancelled reservation predating both the code and evidence verdicts.
+The accountant independently verifies actual dispatch times.
 
 - For manual publication, the designated human approver calls
   `authority.approve_candidate(scope_id, request.digest)`.
@@ -96,7 +103,9 @@ Each contributing scope must have its own current permission.
   `rehearsal.authorize` with the request digest, retry and concurrency caps,
   independent evidence of recovery with outstanding costs and rejection
   outside scope, and an expiry within the scope. Require both compute and
-  model limits. The administrator separately records current passing
+  model limits. For compute, the publisher counts retries by task digest
+  and concurrent reservations from creation through receipt or cancellation.
+  The administrator separately records current passing
   challenge evidence in `rehearsal.calibration` for every required pair.
   Coverage binds source form, predicate, evidence class, both models and
   versions, both prompts, adapter rules and both review and snapshot
@@ -107,10 +116,13 @@ Each contributing scope must have its own current permission.
   delegates, retries and every outstanding attempt. Check all enabled
   routes, enforced limits and receipt sources. Hold the scope on missing
   coverage, conflicting evidence or an uncertain bound. On success call
-  `rehearsal.confirm(scope_id, request.digest, revision, observed_at, report_digest)`
-  with the inspected scope revision and actual observation time. A new
+  `rehearsal.confirm(scope_id, request.digest, revision, observed_at, enforced_until, report_digest)`
+  with the inspected scope revision, actual observation time and earliest
+  verified enforcement deadline across routes. A new
   reservation, settlement or verdict invalidates the confirmation. Its age
-  must fit every route. A delayed final receipt leaves the full reservation
+  must fit every route. The earliest age or enforcement deadline across all
+  scopes must still be in the future after the final check. A delayed final
+  receipt leaves the full reservation
   charged and requires fresh confirmation that its bound is still enforced.
 
 ## Publish and recover
@@ -134,7 +146,12 @@ small synthetic graphs.
 
 A failure leaves the prior generation unchanged. Keep failed copies
 inaccessible. Retry an interrupted change with the identical request and
-a fresh restore database. A completed retry returns the original generation
+a fresh restore database while all evidence remains current. Refresh
+accounting independently after any scope changes. Expired validation or
+unattended authorization ends the request. Preserve its records. For an
+expired automatic request, obtain a separately validated and approved
+manual request. For expired manual validation, freeze and validate a new
+release. A completed retry returns the original generation
 even after a later publication. A stale request cannot replace a newer
 generation. A rollback must pass the same checks again.
 

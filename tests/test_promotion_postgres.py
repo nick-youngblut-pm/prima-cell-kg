@@ -2,17 +2,20 @@
 
 import os
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import psycopg
 import pytest
 from psycopg import errors, sql
 
+from prima_cell_kg.adapter_validation import Adapter
 from prima_cell_kg.admission import admit
 from prima_cell_kg.consensus import SCORING_VERSION, build_consensus
-from prima_cell_kg.evidence_review import Claim
+from prima_cell_kg.evidence_review import Claim, Problem
 from prima_cell_kg.export import VerifiedRelease, export_release
 from prima_cell_kg.operations import IntegrityChecks, ReleaseProfile
 from prima_cell_kg.promotion import Request, Reviews, Validation, promote, requirements
@@ -21,6 +24,7 @@ from prima_cell_kg.schema import Database, upgrade, verify_revision
 from prima_cell_kg.snapshot import freeze_default
 from tests import test_admission_postgres as admission
 from tests import test_authority as ledger
+from tests.test_adapter_validation_postgres import approve_rules
 from tests.test_admission import FIRST, REPORT, SECOND, staged
 from tests.test_evidence_review_postgres import Sessions
 from tests.test_export import _closed_database
@@ -120,7 +124,8 @@ def test_separated_roles(graph: Sessions, publisher: Database) -> None:
 
 def confirm(graph: Sessions, scope: str, request: str) -> None:
     graph["accountant"].execute(
-        """SELECT rehearsal.confirm(scope_id, %s, revision, clock_timestamp(), %s)
+        """SELECT rehearsal.confirm(scope_id, %s, revision, clock_timestamp(),
+                                       clock_timestamp()+interval '1 hour', %s)
            FROM authority.scope WHERE scope_id = %s""",
         (request, HASH, scope),
     )
@@ -156,6 +161,15 @@ def test_independent_bounds(graph: Sessions, publisher: Database) -> None:
     )
     with pytest.raises(errors.RaiseException):
         owner.execute(check, (scope, HASH))
+    confirm(graph, scope, HASH)
+    # A recent meter reading is insufficient after its bound lapses.
+    owner.execute(
+        """UPDATE rehearsal.accounting SET enforced_until=clock_timestamp()
+           WHERE scope_id=%s""",
+        (scope,),
+    )
+    with pytest.raises(errors.RaiseException, match="accounting"):
+        owner.execute(check, (scope, HASH))
     graph["accountant"].execute(
         "SELECT authority.settle(%s,'meter',%s,clock_timestamp(),3,0,false)",
         (attempt, uuid4().hex),
@@ -181,6 +195,31 @@ def test_independent_bounds(graph: Sessions, publisher: Database) -> None:
         owner.execute(check, (expired, HASH))
 
 
+def test_reservation_chronology_and_caps(graph: Sessions) -> None:
+    owner, approver = graph["owner"], graph["approver"]
+    scope = uuid4().hex
+    approver.execute(ledger.APPROVE, (scope,))
+    approver.execute(ledger.ALLOW, (scope, "model", 10, 0))
+    approver.execute(ledger.ALLOW, (scope, "slurm", 10, 0))
+    graph["reviewer"].execute(
+        ledger.VERDICT, (scope, HASH, graph["producer"].info.user, HASH)
+    )
+    reserve(graph, scope, "v1", 1)
+    approver.execute(ledger.PROMOTE, (scope, HASH))
+    confirm(graph, scope, HASH)
+    with pytest.raises(errors.RaiseException, match="accounting"):
+        owner.execute("SELECT rehearsal.check_budget(%s,%s,false)", (scope, HASH))
+    for _ in range(2):
+        graph["accountant"].execute(
+            ledger.RESERVE, (scope, "v1", uuid4(), "slurm", HASH, 1, 0)
+        )
+    assert owner.execute(
+        """SELECT rehearsal.within_caps(%s,0,2), rehearsal.within_caps(%s,1,1),
+                  rehearsal.within_caps(%s,1,2)""",
+        (scope, scope, scope),
+    ).fetchone() == (False, False, True)
+
+
 def release(owner: Database, root: Path, label: str) -> VerifiedRelease:
     freeze_default(
         owner,
@@ -200,18 +239,18 @@ def release(owner: Database, root: Path, label: str) -> VerifiedRelease:
     return verified
 
 
-def profile() -> ReleaseProfile:
+def profile(count: int = 2) -> ReleaseProfile:
     return ReleaseProfile(
         release=uuid4(),
-        accepted=2,
+        accepted=count,
         rejected=0,
-        source={"atlas": 2},
-        predicate={"regulates": 2},
-        context={"rest": 2},
-        support={"support": 1, "inconclusive": 1},
-        missingness={"none": 2},
-        disagreement={"none": 2},
-        coverage={"sample": 2},
+        source={"atlas": count},
+        predicate={"regulates": count},
+        context={"rest": count},
+        support={"support": count - 1, "inconclusive": 1},
+        missingness={"none": count},
+        disagreement={"none": count},
+        coverage={"sample": count},
         rights_by_source={"atlas": "1.2"},
     )
 
@@ -219,7 +258,7 @@ def profile() -> ReleaseProfile:
 def validate(
     owner: Database,
     release: VerifiedRelease,
-    reviews: Reviews,
+    reviews: tuple[Reviews, ...],
     request: Request,
     candidate: ReleaseProfile,
     previous: ReleaseProfile | None = None,
@@ -253,10 +292,11 @@ def validate(
             proof.candidate_profile,
         ),
     )
-    for scope, coverage in requirements(owner, release.snapshot_id, (reviews,)):
+    rules = {r.code.access.scope_id: r.code.adapter.rules_scope for r in reviews}
+    for scope, coverage in requirements(owner, release.snapshot_id, reviews):
         owner.execute(
-            "INSERT INTO rehearsal.requirement VALUES (%s,%s,%s)",
-            (request.digest, scope, coverage),
+            "INSERT INTO rehearsal.requirement VALUES (%s,%s,%s,%s)",
+            (request.digest, scope, coverage, rules[scope]),
         )
     return proof
 
@@ -265,7 +305,7 @@ def publish(
     publisher: Database,
     release: VerifiedRelease,
     validation: Validation,
-    reviews: Reviews,
+    reviews: tuple[Reviews, ...],
 ) -> int:
     with _closed_database() as target:
         return promote(
@@ -274,7 +314,7 @@ def publish(
             directory=release.directory,
             target=target,
             validation=validation,
-            records=(reviews,),
+            records=reviews,
         )
 
 
@@ -322,13 +362,78 @@ def reviewed_pair(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> Reviews:
         inputs, manifest, code, evidence = admission.prepare(
             graph, staged(up, down), reader=binding
         )
-    access = evidence.batch.access
-    reserve(graph, access.scope_id, access.policy_version, 10)
     admit(owner, inputs, manifest, code, evidence)
     assert owner.execute(
         "SELECT quality_assessment, sample_size, experiment_ids FROM kg.evidence ORDER BY locator"
     ).fetchall() == [("pass", 1, ["shared"]), ("pass", 1, ["shared"])]
     return Reviews(manifest, code, evidence)
+
+
+def check_deadlines(
+    graph: Sessions,
+    publisher: Database,
+    proof: Validation,
+    scopes: dict[str, Database],
+) -> None:
+    owner = graph["owner"]
+    key = proof.request.digest
+    record = "SELECT rehearsal.record(%s,%s,clock_timestamp()+interval '1 hour')"
+    args = (key, proof.digest)
+    with publisher.transaction():
+        publisher.execute("SELECT rehearsal.begin_change()")
+        publisher.execute("SELECT kg.lock_snapshot_inputs()")
+        for table in ("authority.scope", "public.license_decision"):
+            with pytest.raises(errors.LockNotAvailable), owner.transaction():
+                owner.execute(
+                    sql.SQL("LOCK TABLE {} IN ROW EXCLUSIVE MODE NOWAIT").format(
+                        sql.Identifier(*table.split("."))
+                    )
+                )
+    with pytest.raises(errors.RaiseException, match="validation"):
+        publisher.execute("SELECT rehearsal.record(%s,%s,now())", args)
+    for table in ("validation", "unattended", "calibration"):
+        # Simulate the passage of time in the disposable owner fixture.
+        change = sql.SQL(
+            "UPDATE rehearsal.{} SET expires_at=now()+%s::interval"
+        ).format(sql.Identifier(table))
+        owner.execute(change, ("-1 hour",))
+        with pytest.raises(errors.RaiseException, match="validation"):
+            publisher.execute(record, args)
+        owner.execute(change, ("1 hour",))
+
+    # Hold the last approver row until the first scope's independent bound
+    # expires. Table-level SHARE is compatible with this row lock.
+    first, last = sorted(scopes)
+    with ThreadPoolExecutor(1) as pool:
+        with owner.transaction():
+            owner.execute(
+                "SELECT FROM authority.principal WHERE login=%s FOR UPDATE",
+                (scopes[last].info.user,),
+            )
+            # Set the short deadline from a separate committed transaction.
+            with ledger.connect(owner.info.dbname, owner.info.user) as admin:
+                admin.execute(
+                    """UPDATE rehearsal.accounting SET enforced_until=clock_timestamp()+interval '1 second'
+                       WHERE request=%s AND scope_id=%s""",
+                    (key, first),
+                )
+            future = pool.submit(publisher.execute, record, args)
+            end = monotonic() + 3
+            while owner.execute(
+                "SELECT pg_backend_pid()=ANY(pg_blocking_pids(%s))",
+                (publisher.info.backend_pid,),
+            ).fetchone() != (True,):
+                assert monotonic() < end and not future.done()
+                sleep(0.01)
+            owner.execute(
+                """SELECT pg_sleep(greatest(0,extract(epoch FROM max(enforced_until)-clock_timestamp())))
+                   FROM rehearsal.accounting WHERE request=%s AND scope_id=%s""",
+                (key, first),
+            )
+        with pytest.raises(errors.RaiseException, match="validation"):
+            future.result()
+    assert owner.execute("SELECT generation FROM rehearsal.active").fetchall() == [(1,)]
+    confirm(graph, first, key)
 
 
 def test_publication_and_recovery(
@@ -338,18 +443,27 @@ def test_publication_and_recovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owner, approver = graph["owner"], graph["approver"]
-    reviews = reviewed_pair(graph, monkeypatch)
-    code, evidence = reviews.code, reviews.evidence
+    # Reserve as soon as the synthetic scope is ready, before projection
+    # or either review. Keep the original rule approval in place.
+
+    def before_review(sessions: Sessions, adapter: Adapter) -> None:
+        approve_rules(sessions, adapter)
+        reserve(sessions, adapter.run.scope_id, adapter.run.policy_version, 10)
+
+    monkeypatch.setattr(admission, "approve_rules", before_review)
+    pair = reviewed_pair(graph, monkeypatch)
+    reviews = (pair,)
+    code, evidence = pair.code, pair.evidence
     access = evidence.batch.access
     scope = access.scope_id
-    first, second = release(owner, tmp_path, "one"), release(owner, tmp_path, "two")
-    assert len(requirements(owner, first.snapshot_id, (reviews,))) == 2
+    first = release(owner, tmp_path, "one")
+    assert len(requirements(owner, first.snapshot_id, reviews)) == 2
     with owner.transaction(force_rollback=True):
         # Even a new positive admission decision changes the reviewed pin.
         admission.decision(owner, 3, True, admission.ORIGIN)
         with pytest.raises(PermissionError, match="observation rights"):
-            requirements(owner, first.snapshot_id, (reviews,))
-    first_profile, second_profile = profile(), profile()
+            requirements(owner, first.snapshot_id, reviews)
+    first_profile, second_profile = profile(), profile(3)
     manual = validate(
         owner, first, reviews, Request(first.manifest_sha256, 0), first_profile
     )
@@ -367,14 +481,12 @@ def test_publication_and_recovery(
             replace(manual, checks=replace(manual.checks, sdk_results_match=None)),
             reviews,
         )
-    with pytest.raises(ValueError, match="checksum"):
-        publish(publisher, second, manual, reviews)
     with pytest.raises(ValueError, match="run record"):
         publish(
             publisher,
             first,
             manual,
-            replace(reviews, code=replace(code, reason="changed")),
+            (replace(pair, code=replace(code, reason="changed")),),
         )
     with pytest.raises(errors.InsufficientPrivilege):
         graph["producer"].execute(
@@ -405,7 +517,7 @@ def test_publication_and_recovery(
                 directory=first.directory,
                 target=target,
                 validation=manual,
-                records=(reviews,),
+                records=reviews,
             )
             == 1
         )
@@ -416,53 +528,86 @@ def test_publication_and_recovery(
             ("binding-down", "alpha", None, None, code.adapter.rules_sha256)
         ]
 
+    # A rejected interpretation in another scope is corrected and linked
+    # before release. It must not retroactively poison the earlier pair.
+    other = dict(graph, approver=graph["alternate"])
+    row = dict(SECOND, record="c")
+    bad = dict(row, report=dict(REPORT, method="interpretation"))
+    attempt, _, _, prior = admission.prepare(other, staged(bad))
+    assert prior.comparisons[0].differences == ("strength",)
+    denials = ((prior, attempt.adapter),)
+    inputs, state, accepted, corrected = admission.prepare(
+        other, staged(row), denials=denials
+    )
+    state = admission._link(state, denials)
+    admit(owner, inputs, state, accepted, corrected)
+    with pytest.raises(PermissionError, match="cross-scope"):
+        requirements(owner, first.snapshot_id, reviews)
+    reviews = (
+        replace(
+            pair,
+            manifest=admission._link(pair.manifest, denials),
+            other_denials=denials,
+        ),
+    )
+    both = (*reviews, Reviews(state, accepted, corrected, other_denials=denials))
+    second = release(owner, tmp_path, "two")
+    scopes = {scope: approver, corrected.batch.access.scope_id: other["approver"]}
+    assert len(requirements(owner, second.snapshot_id, both)) == 3
+    with pytest.raises(ValueError, match="reviews"):
+        requirements(owner, second.snapshot_id, reviews)
+
     # Even a manually approved comparison against the wrong baseline cannot
     # replace the active selection.
     wrong = validate(
         owner,
         second,
-        reviews,
+        both,
         Request(second.manifest_sha256, 1),
         second_profile,
         profile(),
     )
-    approver.execute(ledger.PROMOTE, (scope, wrong.request.digest))
-    confirm(graph, scope, wrong.request.digest)
+    for key, signer in scopes.items():
+        signer.execute(ledger.PROMOTE, (key, wrong.request.digest))
+        confirm(graph, key, wrong.request.digest)
     with pytest.raises(errors.RaiseException, match="Stale"):
-        publish(publisher, second, wrong, reviews)
+        publish(publisher, second, wrong, both)
     assert owner.execute(active).fetchall() == [(1, "one")]
 
     automatic = validate(
         owner,
         second,
-        reviews,
+        both,
         Request(second.manifest_sha256, 1, automatic=True),
         second_profile,
         first_profile,
     )
     key = automatic.request.digest
-    confirm(graph, scope, key)
-    # No manual approval of this digest, even for the successful retry.
-    with pytest.raises(errors.RaiseException, match="approval"):
-        publish(publisher, second, automatic, reviews)
-    approver.execute(ledger.ALLOW, (scope, "slurm", 10, 4))
-    approver.execute(
-        """SELECT rehearsal.authorize(%s,%s,0,1,%s,%s,now()+interval '1 hour')""",
-        (scope, key, HASH, HASH),
-    )
-    confirm(graph, scope, key)
+    with pytest.raises(ValueError, match="checksum"):
+        publish(publisher, first, automatic, both)
+    for selected, signer in scopes.items():
+        # Missing even one contributing authorization is a hard failure.
+        confirm(graph, selected, key)
+        with pytest.raises(errors.RaiseException, match="approval"):
+            publish(publisher, second, automatic, both)
+        signer.execute(ledger.ALLOW, (selected, "slurm", 10, 4))
+        signer.execute(
+            """SELECT rehearsal.authorize(%s,%s,0,1,%s,%s,now()+interval '1 hour')""",
+            (selected, key, HASH, HASH),
+        )
+        confirm(graph, selected, key)
     owner.execute(
         """INSERT INTO rehearsal.calibration
         SELECT scope_id,coverage,%s,now()+interval '1 day' FROM rehearsal.requirement
-        WHERE request=%s ORDER BY coverage LIMIT 1""",
+        WHERE request=%s ORDER BY scope_id,coverage LIMIT 2""",
         (HASH, key),
     )
     with pytest.raises(errors.RaiseException, match="calibration"):
-        publish(publisher, second, automatic, reviews)
+        publish(publisher, second, automatic, both)
     owner.execute(
         """INSERT INTO rehearsal.calibration
         SELECT scope_id,coverage,%s,now()+interval '1 day' FROM rehearsal.requirement
-        WHERE request=%s ORDER BY coverage OFFSET 1""",
+        WHERE request=%s ORDER BY scope_id,coverage OFFSET 2""",
         (HASH, key),
     )
     with pytest.raises(errors.RaiseException, match="Stale"):
@@ -470,6 +615,7 @@ def test_publication_and_recovery(
             "SELECT rehearsal.record(%s,%s,now()+interval '1 hour')",
             (manual.request.digest, manual.digest),
         )
+    check_deadlines(graph, publisher, automatic, scopes)
     # Fail as late as commit. The first pointer must still be readable.
     owner.execute("""
         CREATE FUNCTION rehearsal.interrupt() RETURNS trigger LANGUAGE plpgsql
@@ -478,10 +624,21 @@ def test_publication_and_recovery(
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION rehearsal.interrupt()
     """)
     with pytest.raises(errors.RaiseException, match="interrupted"):
-        publish(publisher, second, automatic, reviews)
+        publish(publisher, second, automatic, both)
     assert owner.execute(active).fetchall() == [(1, "one")]
     owner.execute("DROP TRIGGER interrupt ON rehearsal.history")
-    assert publish(publisher, second, automatic, reviews) == 2
+    with (
+        ledger.connect(owner.info.dbname, publisher.info.user) as concurrent,
+        ThreadPoolExecutor(2) as pool,
+    ):
+        attempts = [
+            pool.submit(publish, db, second, automatic, both)
+            for db in (publisher, concurrent)
+        ]
+        assert [f.result() for f in attempts] == [2, 2]
+    assert owner.execute(
+        "SELECT generation FROM rehearsal.history ORDER BY 1"
+    ).fetchall() == [(1,), (2,)]
     assert publish(publisher, first, manual, reviews) == 1
     assert owner.execute(active).fetchall() == [(2, "two")]
     back = validate(
@@ -498,22 +655,31 @@ def test_publication_and_recovery(
     denied = validate(
         owner,
         second,
-        reviews,
+        both,
         Request(second.manifest_sha256, 3, rollback=True),
         second_profile,
         first_profile,
     )
-    approver.execute(ledger.PROMOTE, (scope, denied.request.digest))
-    confirm(graph, scope, denied.request.digest)
-    another = uuid4().hex
-    approver.execute(ledger.APPROVE, (another,))
-    approver.execute(ledger.ALLOW, (another, "model", 10, 0))
-    graph["reviewer"].execute(
-        "SELECT authority.record_verdict(%s,%s,'batch',%s,'reject',%s)",
-        (another, evidence.batch.digest, access.producer.login, HASH),
+    for selected, signer in scopes.items():
+        signer.execute(ledger.PROMOTE, (selected, denied.request.digest))
+        confirm(graph, selected, denied.request.digest)
+    disputed, _, _, rejected = admission.prepare(
+        graph,
+        staged(row),
+        denials=denials,
+        problem=Problem("c", "invalid", "Disputed evidence"),
     )
     with pytest.raises(PermissionError, match="cross-scope"):
-        publish(publisher, second, denied, reviews)
+        publish(publisher, second, denied, both)
+    linked = (*denials, (rejected, disputed.adapter))
+    current = tuple(
+        replace(
+            r, manifest=admission._link(r.manifest, linked[1:]), other_denials=linked
+        )
+        for r in both
+    )
+    with pytest.raises(ValueError, match="Uncorrected disputed"):
+        publish(publisher, second, denied, current)
     owner.execute("""INSERT INTO terms_observation
         (artifact_id, terms_version, terms_sha256, terms_url, terms_retrieved_at)
         VALUES ('atlas',2,repeat('b',64),'https://example.org/change',now())""")
@@ -522,5 +688,5 @@ def test_publication_and_recovery(
         "SELECT max(terms_version) FROM terms_observation WHERE artifact_id='panel'"
     ).fetchone() == (1,)
     with pytest.raises(PermissionError, match="rights"):
-        publish(publisher, second, denied, reviews)
+        publish(publisher, second, denied, both)
     assert owner.execute(active).fetchall() == [(3, "one")]

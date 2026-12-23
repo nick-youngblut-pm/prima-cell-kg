@@ -20,7 +20,7 @@ from psycopg.rows import class_row
 from prima_cell_kg.adapter_validation import Adapter, CodeReview, verify_adapter
 from prima_cell_kg.calibration import Scope
 from prima_cell_kg.checkpoint import Manifest
-from prima_cell_kg.evidence_review import Access, Readers, Review
+from prima_cell_kg.evidence_review import Access, Readers, Review, _require_correction
 from prima_cell_kg.operations import IntegrityChecks, ReleaseProfile, compare_releases
 from prima_cell_kg.rights import Artifact, Operation, Use, assess_rights
 from prima_cell_kg.schema import Database, verify_revision
@@ -147,14 +147,16 @@ def _coverage(row: _Member, access: Access, policy: str) -> str:
 def _check_history(db: Database, record: Reviews) -> None:
     """Compare the admission mapping pin to current rights and other scopes."""
     batch = record.evidence.batch
-    expected = set(
-        db.execute(
-            """SELECT v.scope_id, v.record_digest, v.subject, v.kind, v.decision
+    negatives = db.execute(
+        """SELECT v.scope_id, v.record_digest, v.subject, v.kind, v.decision,
+                  v.recorded_at <= b.recorded_at
            FROM authority.verdict v JOIN authority.route r USING (scope_id)
+           JOIN kg.admission_batch b ON b.batch_sha256 = %s
            WHERE r.route='model' AND v.scope_id<>%s AND v.decision<>'accept'""",
-            (batch.access.scope_id,),
-        )
-    )
+        (batch.digest, batch.access.scope_id),
+    ).fetchall()
+    expected = {row[:5] for row in negatives}
+    original = {row[1] for row in negatives if row[5]}
     retained: set[tuple[str, str, str, str, str]] = set()
     related = []
     for prior, adapter in record.other_denials:
@@ -176,8 +178,14 @@ def _check_history(db: Database, record: Reviews) -> None:
         if same is None:
             raise PermissionError("Unknown reporting source")
         if same[0]:
-            related.append(prior.digest)
-    if retained != expected or not set(related) <= set(record.manifest.notes.reviews):
+            # A later rejection can dispute an earlier claim but cannot
+            # retroactively change the admission-time mapping digest.
+            _require_correction(prior, batch)
+            if prior.digest not in record.manifest.notes.reviews:
+                raise PermissionError("Missing linked rejection")
+            if prior.digest in original:
+                related.append(prior.digest)
+    if retained != expected:
         raise PermissionError("Missing or changed cross-scope review history")
 
     with db.cursor(row_factory=class_row(Artifact)) as cursor:
@@ -318,11 +326,12 @@ def _check_proof(
     ).fetchone():
         raise PermissionError("Unverified catalog or report")
     needed = requirements(db, release.snapshot_id, records)
+    rules = {r.code.access.scope_id: r.code.adapter.rules_scope for r in records}
     approved = db.execute(
-        "SELECT scope_id, coverage FROM rehearsal.requirement WHERE request = %s",
+        "SELECT scope_id, coverage, rules_scope FROM rehearsal.requirement WHERE request = %s",
         (request.digest,),
     ).fetchall()
-    if set(approved) != needed:
+    if set(approved) != {(s, coverage, rules[s]) for s, coverage in needed}:
         raise PermissionError("Changed publication scope")
 
 

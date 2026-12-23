@@ -27,6 +27,7 @@ CREATE TABLE rehearsal.requirement (
     request authority.digest REFERENCES rehearsal.validation,
     scope_id text REFERENCES authority.scope,
     coverage authority.digest,
+    rules_scope text NOT NULL REFERENCES authority.scope,
     PRIMARY KEY (request, scope_id, coverage)
 );
 CREATE TABLE rehearsal.calibration (
@@ -84,13 +85,14 @@ CREATE TABLE rehearsal.accounting (
     request authority.digest,
     revision bigint NOT NULL,
     observed_at timestamptz NOT NULL CHECK (isfinite(observed_at)),
+    enforced_until timestamptz NOT NULL CHECK (isfinite(enforced_until) AND enforced_until > observed_at),
     report authority.digest NOT NULL,
     accountant name NOT NULL REFERENCES authority.principal,
     PRIMARY KEY (scope_id, request, revision, observed_at)
 );
 CREATE FUNCTION rehearsal.confirm(
     scope_key text, request_hash text, expected_revision bigint,
-    observed timestamptz, report_hash text
+    observed timestamptz, deadline timestamptz, report_hash text
 ) RETURNS void LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -100,11 +102,12 @@ BEGIN
     SELECT * INTO STRICT budget FROM authority.scope WHERE scope_id = scope_key FOR SHARE;
     PERFORM authority.check_scope(budget);
     IF budget.revision IS DISTINCT FROM expected_revision
-       OR observed < budget.approved_at OR observed > clock_timestamp() THEN
+       OR observed < budget.approved_at OR observed > clock_timestamp()
+       OR deadline <= clock_timestamp() THEN
         RAISE EXCEPTION 'Stale accounting confirmation';
     END IF;
     INSERT INTO rehearsal.accounting
-    VALUES (scope_key, request_hash, expected_revision, observed, report_hash, session_user);
+    VALUES (scope_key, request_hash, expected_revision, observed, deadline, report_hash, session_user);
 END
 $$;
 
@@ -152,52 +155,88 @@ BEGIN
 END
 $$;
 
+-- Count attempts per scheduled task and the historical peak of simultaneous
+-- compute reservations. A final receipt closes a reservation, never a crash.
+CREATE FUNCTION rehearsal.within_caps(scope_key text, retries integer, concurrency integer)
+RETURNS boolean LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
+    WITH compute AS (
+        SELECT r.request_digest, r.reserved_at, c.received_at
+        FROM authority.reservation r LEFT JOIN authority.receipt c USING (attempt_id)
+        WHERE r.scope_id = scope_key AND r.route <> 'model'
+    ), events AS (
+        SELECT reserved_at AS instant, 1 AS delta FROM compute
+        UNION ALL
+        SELECT received_at, -1 FROM compute WHERE received_at IS NOT NULL
+    )
+    SELECT NOT EXISTS (
+        SELECT FROM compute GROUP BY request_digest HAVING count(*) - 1 > retries
+    ) AND NOT EXISTS (
+        SELECT FROM (SELECT sum(delta) OVER (ORDER BY instant, delta DESC) AS active FROM events) counts
+        WHERE active > concurrency
+    )
+$$;
+
 -- A confirmation must cover the last scope mutation, the exact request and
 -- all routes. Final settlements stay final. Pending maxima remain charged.
 CREATE FUNCTION rehearsal.check_budget(scope_key text, request_hash text, unattended boolean)
-RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+RETURNS timestamptz LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     budget authority.scope;
-    checked timestamptz;
+    confirmation rehearsal.accounting;
+    deadline timestamptz;
 BEGIN
     SELECT * INTO STRICT budget FROM authority.scope WHERE scope_id = scope_key;
     PERFORM authority.check_scope(budget);
-    SELECT max(c.observed_at) INTO checked
-    FROM rehearsal.accounting c
-    JOIN authority.principal p ON p.login = c.accountant
-    JOIN pg_roles r ON r.oid = p.role_id AND r.rolname = p.login
+    SELECT * INTO confirmation FROM rehearsal.accounting c
     WHERE c.scope_id = scope_key AND c.request = request_hash AND c.revision = budget.revision
-      AND p.enabled AND p.duty = 'accountant' AND r.rolcanlogin;
-    IF checked IS NULL OR NOT EXISTS (
+    ORDER BY c.observed_at DESC LIMIT 1;
+    SELECT least(confirmation.enforced_until, budget.expires_at,
+                 confirmation.observed_at + make_interval(secs => min(max_age_seconds)))
+    INTO deadline FROM authority.route WHERE scope_id = scope_key;
+    IF deadline <= clock_timestamp() OR NOT EXISTS (
+        SELECT FROM authority.principal p
+        JOIN pg_roles r ON r.oid = p.role_id AND r.rolname = p.login
+        WHERE p.login = confirmation.accountant AND p.enabled AND p.duty = 'accountant'
+          AND r.rolcanlogin
+    ) OR NOT EXISTS (
         SELECT FROM pg_roles WHERE rolname = budget.approver AND rolcanlogin
     ) OR (NOT unattended AND NOT EXISTS (
         SELECT FROM authority.promotion a
         WHERE a.scope_id = scope_key AND a.approver = budget.approver
-          AND a.candidate = request_hash AND a.approved_at <= checked
+          AND a.candidate = request_hash AND a.approved_at <= confirmation.observed_at
     )) OR (unattended AND NOT EXISTS (
         SELECT FROM rehearsal.unattended d JOIN authority.route b USING (scope_id)
         WHERE d.scope_id = scope_key AND d.approver = budget.approver
-          AND d.request = request_hash AND d.authorized_at <= checked
+          AND d.request = request_hash AND d.authorized_at <= confirmation.observed_at
           AND b.route IN ('slurm', 'batch')
+          AND rehearsal.within_caps(scope_key, d.retry_cap, d.concurrency_cap)
     )) OR NOT EXISTS (
         SELECT FROM authority.reservation r LEFT JOIN authority.receipt c USING (attempt_id)
         WHERE r.scope_id = scope_key AND r.route = 'model' AND NOT coalesce(c.cancelled, false)
+          AND NOT EXISTS (
+              SELECT FROM authority.verdict v WHERE v.recorded_at < r.reserved_at
+                AND (v.scope_id = scope_key OR v.scope_id IN (
+                    SELECT rules_scope FROM rehearsal.requirement
+                    WHERE request = request_hash AND scope_id = scope_key
+                ))
+          )
     ) OR EXISTS (
         SELECT FROM authority.exposure e JOIN authority.route b USING (scope_id, route)
         WHERE e.scope_id = scope_key AND (
             e.charged > e.ceiling OR e.gpu_charged > e.gpu_seconds_ceiling
-            OR b.approved_at > checked
-            OR clock_timestamp() - checked > make_interval(secs => b.max_age_seconds))
+            OR b.approved_at > confirmation.observed_at)
     ) OR EXISTS (
         SELECT FROM authority.reservation r
         JOIN authority.route b USING (scope_id, route)
         LEFT JOIN authority.receipt c USING (attempt_id)
         WHERE r.scope_id = scope_key AND (
-            r.reserved_at > checked OR c.received_at > checked OR c.source_id <> b.source_id
+            r.reserved_at > confirmation.observed_at OR c.received_at > confirmation.observed_at
+            OR c.source_id <> b.source_id
             OR c.used_units > r.max_units OR c.used_gpu_seconds > r.max_gpu_seconds)
     ) THEN
         RAISE EXCEPTION 'Missing approval or unverified accounting';
     END IF;
+    RETURN deadline;
 END
 $$;
 
@@ -209,6 +248,8 @@ DECLARE
     proof rehearsal.validation;
     prior rehearsal.history;
     scope_key text;
+    accounting_deadline timestamptz;
+    evidence_deadline timestamptz;
 BEGIN
     PERFORM rehearsal.begin_change();
     SELECT * INTO STRICT proof FROM rehearsal.validation
@@ -229,19 +270,26 @@ BEGIN
     VALUES (proof.expected_generation + 1, proof.request, proof.release_id, proof.snapshot_id,
             proof.manifest, proof.candidate_profile, proof.rollback, proof.automatic);
     -- Recheck after any blocking write. An exception rolls back the insert.
-    FOR scope_key IN SELECT DISTINCT scope_id FROM rehearsal.requirement WHERE request = request_hash
+    FOR scope_key IN SELECT DISTINCT scope_id FROM rehearsal.requirement
+                     WHERE request = request_hash ORDER BY scope_id
     LOOP
-        PERFORM rehearsal.check_budget(scope_key, request_hash, proof.automatic);
+        accounting_deadline := least(accounting_deadline,
+            rehearsal.check_budget(scope_key, request_hash, proof.automatic));
     END LOOP;
-    IF NOT FOUND OR valid_until IS NULL OR valid_until <= clock_timestamp()
-       OR proof.expires_at <= clock_timestamp() OR (proof.automatic AND EXISTS (
-        SELECT FROM rehearsal.requirement x
-        LEFT JOIN rehearsal.calibration c USING (scope_id, coverage)
-        LEFT JOIN rehearsal.unattended d USING (scope_id, request)
-        WHERE x.request = request_hash AND (
-            c.expires_at IS NULL OR c.expires_at <= clock_timestamp()
-            OR d.expires_at IS NULL OR d.expires_at <= clock_timestamp())
-    )) THEN
+    -- Missing automatic evidence has already expired. Only read the
+    -- clock after collecting every deadline, including separate rule scopes.
+    SELECT min(least(r.expires_at,
+        CASE WHEN proof.automatic THEN coalesce(c.expires_at, '-infinity') END,
+        CASE WHEN proof.automatic THEN coalesce(d.expires_at, '-infinity') END
+    )) INTO evidence_deadline
+    FROM rehearsal.requirement x
+    JOIN authority.scope r ON r.scope_id = x.rules_scope
+    LEFT JOIN rehearsal.calibration c ON c.scope_id = x.scope_id AND c.coverage = x.coverage
+    LEFT JOIN rehearsal.unattended d ON d.scope_id = x.scope_id AND d.request = x.request
+    WHERE x.request = request_hash;
+    IF valid_until IS NULL OR accounting_deadline IS NULL OR evidence_deadline IS NULL
+       OR least(valid_until, proof.expires_at, accounting_deadline, evidence_deadline)
+          <= clock_timestamp() THEN
         RAISE EXCEPTION 'Missing validation, calibration or unattended evidence';
     END IF;
     RETURN proof.expected_generation + 1;
