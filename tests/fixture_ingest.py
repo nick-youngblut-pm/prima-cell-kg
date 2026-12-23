@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from decimal import Decimal
 from hashlib import sha256
+from uuid import uuid4
 
 import pytest
 from psycopg.errors import CheckViolation
@@ -33,6 +34,7 @@ from prima_cell_kg.evidence_review import (
     Readers,
     Review,
     Sample,
+    check_access,
     record_review,
     review_rights,
     simulate_review,
@@ -43,6 +45,7 @@ from prima_cell_kg.schema import Database, upgrade, verify_revision
 from tests.test_adapter_validation import adapt, evaluate, implementation
 from tests.test_adapter_validation_postgres import approve_rules, checkpoint
 from tests.test_admission import REPORT, staged
+from tests.test_authority import BALANCE, RESERVE
 from tests.test_evidence_fixture import DATA, lineage
 from tests.test_evidence_review import BATCH
 from tests.test_evidence_review_postgres import Sessions
@@ -380,6 +383,18 @@ def ingest(sessions: Sessions, name: str, image: ContainerImage) -> Receipt:
         access, source, _source(name), stage_report(name), adapter, origin=_origin(name)
     )
     batch = project_batch(db, inputs)
+    check_access(Readers(db, db), batch)
+    # Reserve both synthetic reviews on the model route. The separate
+    # standing-rules scope carries no spending authority.
+    accountant = sessions["accountant"]
+    verify_revision(accountant, "protected")
+    attempts = (uuid4(), uuid4())
+    for attempt, digest in zip(attempts, (adapter.digest, batch.digest), strict=True):
+        args = (access.scope_id, access.policy_version, attempt, "model", digest, 5, 0)
+        assert accountant.execute(RESERVE, args).fetchone() == (True,)
+        assert accountant.execute(RESERVE, args).fetchone() == (False,)
+    route = (access.scope_id, "model")
+    assert db.execute(BALANCE, route).fetchone() == (10, 0, 2)
     code = evaluate(adapter, batch)
     (row,) = batch.rows
     assert row.proposal.sign in (-1, 1)
@@ -415,6 +430,22 @@ def ingest(sessions: Sessions, name: str, image: ContainerImage) -> Receipt:
         ).fetchall()
     record_code_review(reviewer, Readers(db, db), batch, code)
     record_adapter_evidence(reviewer, Readers(db, db), adapter, review, code=code)
+    for attempt in attempts:
+        assert accountant.execute(
+            "SELECT authority.settle(%s, 'meter', %s, clock_timestamp(), 1, 0, false)",
+            (attempt, uuid4().hex),
+        ).fetchone() == ("settled",)
+    assert db.execute(BALANCE, route).fetchone() == (2, 0, 0)
+    assert db.execute(
+        """
+        SELECT max(r.reserved_at) <= min(v.recorded_at),
+               max(v.recorded_at) <= min(c.observed_at)
+        FROM authority.reservation r JOIN authority.receipt c USING (attempt_id)
+        CROSS JOIN authority.verdict v
+        WHERE r.scope_id = %s AND v.scope_id IN (%s, %s)
+        """,
+        (access.scope_id, access.scope_id, adapter.rules_scope),
+    ).fetchone() == (True, True)
     at = admit(db, inputs, manifest, code, review)
     assert admit(db, inputs, manifest, code, review) == at
     return manifest, code, review

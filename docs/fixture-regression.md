@@ -29,7 +29,11 @@ unit pass leaves this integration check pending.
    digest against the Slurm and Batch probe records. Pin that same image
    on every reviewed run and reject a changed manifest digest.
    Stage the signed claims. Reject an ambiguous endpoint and a missing
-   sign. Reconstruct the one row selected in every batch from the pinned
+   sign. Use the accountant login to reserve separate synthetic units
+   for code and evidence review. Replay each reservation and check the
+   pending balance. Both reservations must precede the verdicts and the
+   simulated receipts must follow them. Verify the settled balance.
+   Reconstruct the one row selected in every batch from the pinned
    source. Invert its sign and require the inspection to catch the change.
    Simulated comparisons alone cannot admit data. Check the code and
    evidence verdicts through separate producer, approver and reviewer
