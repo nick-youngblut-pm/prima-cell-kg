@@ -68,6 +68,11 @@ commit before sharing a branch. If a credential is exposed, revoke or rotate
 it immediately. Removing the line in a later commit leaves the original
 value in history.
 
+## Development infrastructure
+
+[Adopt existing dedicated resources with Terraform](infrastructure/README.md)
+using a private inventory and a reviewed import-only plan.
+
 ## PostgreSQL schema revisions
 
 [Plan development access and provision an empty database](development/README.md)
