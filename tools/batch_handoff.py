@@ -305,12 +305,12 @@ class ProbeEvidence:
 
     def binding(self) -> tuple[BatchTarget, ContainerImage, str, Amount, int]:
         probe = self.probe
-        _require(
-            probe.container == self.saved_container
-            and type(self.max_seconds) is int
-            and self.max_seconds >= 300,
-            "invalid probe binding",
-        )
+        if (
+            probe.container != self.saved_container
+            or type(self.max_seconds) is not int
+            or self.max_seconds < 300
+        ):
+            raise Hold("invalid probe binding")
         return (
             BatchTarget(probe.project, probe.region),
             probe.container,
@@ -339,10 +339,33 @@ class ProbeEvidence:
         try:
             if job_id is None:
                 raise ValueError("missing intended ID")
+            saved = recorded(Attempt(intent, job_id), self.saved_container)
+            expected = saved.bind(self.probe)
+            if self.nonexecution is not None:
+                _require(
+                    not self.matches and self.nonexecution == expected,
+                    "conflicting cancellation",
+                )
+                # Only a broker with independent accounting can accept this.
+                return (JobRecord(intent, job_id, "cancelled"),)
+            _require(len(self.matches) == 1, "ambiguous job")
+            (observed,) = self.matches
+            _require(observed.job == expected, "job identity mismatch")
+            if observed.state == "succeeded":
+                # Preserve terminal success even if independent parity, log or
+                # output validation fails. Withhold unverified bytes so that
+                # reconciliation holds and cannot permit a later failed retry.
+                try:
+                    inspect(self.probe, saved, self.matches, slurm=self.slurm)
+                    staged = observed.staged
+                except ValueError:
+                    staged = None
+                return (
+                    JobRecord(
+                        intent, job_id, "succeeded", sha256(_RESULT).hexdigest(), staged
+                    ),
+                )
             state, digest = self(Attempt(intent, job_id))
-            observed = self.matches[0]
-            if state not in ("pending", "running", "succeeded", "failed"):
-                raise ValueError("unknown job state")
             return (
                 JobRecord(intent, job_id, cast(State, state), digest, observed.staged),
             )

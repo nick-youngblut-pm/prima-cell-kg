@@ -933,3 +933,60 @@ def test_journal_batch(ledger: ScheduledAccounting, evidence: BatchEvidence) -> 
     with pytest.raises(Hold):
         recover(ledger)
     assert journal.read().manifest.inspecting
+
+
+@pytest.mark.parametrize("staged", [None, b"wrong"])
+def test_failed_after_incomplete_success(
+    ledger: ScheduledAccounting, evidence: BatchEvidence, staged: bytes | None
+) -> None:
+    store, _, current = begin(ledger)
+    current = store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
+    attempt = current.manifest.attempts[0]
+    job = recorded(attempt, evidence.saved_container).bind(evidence.probe)
+    evidence.matches = (Observation(job, "succeeded", "example-log", staged),)
+    evidence.slurm = SlurmResult(
+        evidence.probe.slurm_job_id, evidence.saved_container, b"v1 10\n", b"sum=55"
+    )
+
+    class Backend(MemoryBackend):
+        def lookup(self, intent: Intent, job_id: str | None) -> tuple[JobRecord, ...]:
+            return evidence.snapshot().lookup(intent, job_id)
+
+    backend = Backend()
+    recovered = MemoryStore(
+        current.manifest, frozenset({"next"}), lambda: int(time()), ledger, backend
+    )
+    next_lease = recovered.acquire(ledger.run.run_id, "next", 60).lease
+    with pytest.raises(Hold):
+        recovered.recover(recovered.read(next_lease))
+    previous = recovered.read(next_lease).manifest.attempts[0]
+    assert previous.state == "succeeded" and previous.output_digest is None
+    evidence.matches = (Observation(job, "failed", "example-log"),)
+    with pytest.raises(Hold, match="terminal state"):
+        recovered.dispatch(recovered.read(next_lease), SECOND)
+    assert recovered.read(next_lease).manifest.attempts == (previous,)
+    assert not backend.jobs
+
+
+@pytest.mark.parametrize("case", ["duration", "saved_image"])
+def test_invalid_snapshot_before_dispatch(
+    ledger: ScheduledAccounting, evidence: BatchEvidence, case: str
+) -> None:
+    snapshot = evidence.snapshot()
+    if case == "duration":
+        snapshot = replace(snapshot, max_seconds=299)
+    else:
+        snapshot = replace(
+            snapshot,
+            saved_container=replace(
+                snapshot.saved_container, squashfs="sha256:" + "0" * 64
+            ),
+        )
+    store, backend, current = begin(replace(ledger, inspect_batch=snapshot))
+    with pytest.raises(Hold, match="invalid probe binding"):
+        store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
+    assert not backend.jobs
+    assert store.read(current.lease).manifest.preparing is None
+    assert ledger.db.execute(
+        BALANCE, (ledger.schedule.scope_id, "batch")
+    ).fetchone() == (0, 0, 0)

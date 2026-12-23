@@ -431,7 +431,7 @@ def test_checkpoint_and_accountant_share_one_probe_snapshot() -> None:
     checked = reconcile(attempt, evidence)
     assert evidence(checked) == ("succeeded", sha256(b"sum=55").hexdigest())
     assert evidence.binding()[-1] == 330
-    with pytest.raises(ValueError):
+    with pytest.raises(Hold):
         replace(evidence, max_seconds=299).binding()
     with pytest.raises(Hold):
         reconcile(replace(attempt, job_id=None), evidence)
@@ -444,3 +444,18 @@ def test_checkpoint_and_accountant_share_one_probe_snapshot() -> None:
     ):
         with pytest.raises(Hold):
             reconcile(attempt, conflict)
+
+
+def test_nonexecution_is_inspectable_but_needs_accounting() -> None:
+    target = BatchTarget(PROJECT, REGION)
+    intent = Intent(Work("probe", "batch", PROBE.request_digest, target), ATTEMPT)
+    attempt = Attempt(intent, SAVED.job_id)
+    evidence = ProbeEvidence(PROBE, PROBE.container, 330, nonexecution=JOB)
+    assert evidence.lookup(intent, SAVED.job_id)[0].state == "cancelled"
+    assert evidence(replace(attempt, state="cancelled")) == ("cancelled", None)
+    with pytest.raises(Hold, match="independent cancellation"):
+        reconcile(attempt, evidence)
+    with pytest.raises(Hold):
+        replace(evidence, nonexecution=replace(JOB, resource="other")).lookup(
+            intent, SAVED.job_id
+        )
