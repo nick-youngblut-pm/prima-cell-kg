@@ -46,6 +46,10 @@ def file_violation(name: str, data: bytes) -> str | None:
         return "review report"
     if path.suffix not in TEXT and path.name not in SPECIAL:
         return "file type"
+    # Only the writer's exact suffix constant. Keep artifact paths, captured
+    # output and every other source string subject to the same checks.
+    if name == "src/prima_cell_kg/export.py":
+        data = re.sub(rb'(?m)^    return table[.]name [+] "[.]parquet"$', b"", data)
     if name == ".gitignore":
         data = re.sub(
             rb"(?m)^(?:\*\.(?:key|pem|parquet|csv|tsv|dump|h5ad|fastq|bam|rds)|"
