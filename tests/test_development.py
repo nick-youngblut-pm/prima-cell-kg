@@ -2,7 +2,8 @@
 
 import os
 import tomllib
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -12,10 +13,17 @@ import psycopg
 import pytest
 from psycopg import sql
 
+from prima_cell_kg.consensus import build_consensus
 from prima_cell_kg.development import development_plan
+from prima_cell_kg.export import export_release
+from prima_cell_kg.images import ContainerImage
 from prima_cell_kg.provision import Target, plan_digest
+from prima_cell_kg.schema import Database, verify_revision
 from prima_cell_kg.schema import Target as History
-from prima_cell_kg.schema import verify_revision
+from tests import test_export
+
+empty_db = test_export.empty_db
+graph = test_export.graph
 
 TEMPLATES = Path(__file__).parents[1] / "development"
 PROJECT = "example-test"
@@ -29,6 +37,8 @@ def settings(tmp_path: Path) -> Path:
         key, _, value = line.partition(" = ")
         if value.startswith('""'):
             name = PROJECT if key == "project" else "test-" + key.replace("_", "-")
+            if key == "image_sha256":
+                name = "e" * 64
             if key in {"working", "authority", "snapshot", "sibling"}:
                 name = key
             line = f'{key} = "{name}"'
@@ -49,8 +59,12 @@ def pin(tmp_path: Path) -> Path:
         "test-protected",
         "test-serving",
         "w001_base",
-        "p000_base",
+        "p001_authority",
         "s000_base",
+        "model-a",
+        "v1",
+        "model-b",
+        "v2",
     ):
         text = text.replace('""', f'"{value}"', 1)
     path.write_text(text)
@@ -83,8 +97,25 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert result["managed_credential"]["project"] == PROJECT
     assert result["managed_credential"]["consumer"] == "ingestion"
     assert result["network"].startswith(f"projects/{PROJECT}/")
-    assert result["registry"].startswith(f"test-region-docker.pkg.dev/{PROJECT}/")
+    repository = f"test-region-docker.pkg.dev/{PROJECT}/test-registry"
+    assert result["registry"] == {
+        "repository": repository,
+        "format": "DOCKER",
+        "private": True,
+        "image": f"{repository}/test-image@sha256:" + "e" * 64,
+        "writer": "image_publisher",
+        "readers": ["converter", "batch_pull"],
+    }
+    image = ContainerImage(
+        result["registry"]["image"], "sha256:" + "a" * 64, "sha256:" + "b" * 64
+    )
+    assert image.matches_target(PROJECT, result["region"])
     database = result["sql"]
+    assert database["restores"] == {}
+    assert database["principals"] == {
+        duty: expected_logins(settings)[duty]
+        for duty in ("reviewer", "approver", "producer", "accountant")
+    }
     assert database["connection_name"] == f"{PROJECT}:test-region:test-instance"
     assert database["connector"] == {"ip_type": "PRIVATE", "enable_iam_auth": True}
     assert database["cloudsql.iam_authentication"] == "on"
@@ -171,6 +202,12 @@ def test_no_plan_on_mismatch(
         ('project = "example-test"', ""),
         ('"development"', '"production"'),
         ('"test-ingestion"', '"test-producer"'),
+        ('"test-registry"', '"other-project/repository"'),
+        ('"test-image"', '"image:latest"'),
+        ("e" * 64, "invalid"),
+        ('"test-image-publisher"', '"test-publisher"'),
+        ('"test-converter"', '"test-image-publisher"'),
+        ('"test-batch-pull"', '"test-image-publisher"'),
         ('"test-sibling-reader"', '"test-reader"'),
         ('"test-release-bucket"', '"test-staging-bucket"'),
         ('"sibling"', '"snapshot"'),
@@ -206,7 +243,12 @@ def test_invalid_config(settings: Path, pin: Path, old: str, new: str) -> None:
     [
         ("test-provisioner", "test-publisher"),
         ("test-working", "test-protected"),
-        ("p000_base", "s000_base"),
+        ("p001_authority", "s000_base"),
+        ("model-a", "model-b"),
+        ("model-a", ""),
+        ("v2", ""),
+        ('snapshot = ""', 'snapshot = "bad"'),
+        ('sibling = ""', 'sibling = "' + "a" * 64 + '"'),
         ("w001_base", "head"),
         ("w001_base", "w999_missing"),
         ("s000_base", ""),
@@ -228,29 +270,19 @@ def test_independent_inputs(settings: Path, pin: Path) -> None:
         plan(settings, pin)
 
 
-@pytest.mark.postgres
-@pytest.mark.parametrize(
-    ("tier", "history", "revision", "allowed"),
-    [
-        ("working", "working", "w001_base", {"ingestion", "publisher"}),
-        ("authority", "protected", "p000_base", {"approver", "reviewer", "accountant"}),
-        ("snapshot", "serving", "s000_base", {"reader"}),
-        ("sibling", "serving", "s000_base", {"sibling_reader"}),
-    ],
-)
-def test_database_grants(
+@contextmanager
+def _database(
     settings: Path,
     pin: Path,
     tier: str,
     history: History,
-    revision: str,
-    allowed: set[str],
-) -> None:
+) -> Iterator[tuple[Target, Database]]:
     dsn = os.environ.get("TEST_DATABASE_URL")
     if not dsn:
         pytest.fail("Set TEST_DATABASE_URL or select -m 'not postgres'")
     name = "test_" + uuid4().hex
-    settings.write_text(settings.read_text().replace(f'"{tier}"', f'"{name}"'))
+    old = tomllib.loads(settings.read_text())["databases"][tier]
+    settings.write_text(settings.read_text().replace(f'"{old}"', f'"{name}"'))
     result = plan(settings, pin)
     target = Target(
         settings,
@@ -321,7 +353,7 @@ def test_database_grants(
             with pytest.raises(PermissionError):
                 target.migrate(db)
         with psycopg.connect(dsn, dbname=name, user=owner) as db:
-            for step in (target.migrate, target.grant):
+            for step in (target.migrate, target.grant_authority):
                 with db.transaction(), pytest.raises(ValueError, match="Idle"):
                     step(db)
             root.execute(
@@ -329,7 +361,7 @@ def test_database_grants(
                     sql.Identifier(creator), sql.Identifier(owner)
                 )
             )
-            for step in (target.migrate, target.grant):
+            for step in (target.migrate, target.grant_authority):
                 with pytest.raises(PermissionError):
                     step(db)
             root.execute(
@@ -337,89 +369,192 @@ def test_database_grants(
                     sql.Identifier(creator), sql.Identifier(owner)
                 )
             )
-            with pytest.raises(RuntimeError):
-                target.grant(db)
-            assert target.migrate(db) == revision
-            assert target.migrate(db) == revision
-            # Stand-ins for application objects supplied by separate revisions.
-            db.execute("""
-                CREATE SCHEMA staging;
-                CREATE TABLE staging.candidate (id integer);
-                CREATE SCHEMA publication;
-                CREATE FUNCTION publication.promote(text) RETURNS int LANGUAGE sql AS 'SELECT 1';
-                GRANT EXECUTE ON FUNCTION publication.promote(text) TO PUBLIC;
-                CREATE SCHEMA sdk;
-                CREATE TABLE sdk.base (id integer);
-                CREATE VIEW sdk.projection AS SELECT id FROM sdk.base;
-            """)
-            for login in logins.values():
-                assert db.execute(
-                    "SELECT has_database_privilege(%s::name, current_database(), 'CONNECT')",
-                    (login,),
-                ).fetchone() == (False,)
-            db.commit()
-            assert target.grant(db) == revision
-        with psycopg.connect(dsn, dbname=name) as db:
-            check_access(db, tier, logins, allowed)
-        for duty, login in logins.items():
-            if duty in allowed:
-                with psycopg.connect(dsn, dbname=name, user=login) as db:
-                    assert db.execute("SELECT session_user").fetchone() == (login,)
-                    assert verify_revision(db, history, revision) == revision
-                    with (
-                        pytest.raises(psycopg.errors.InsufficientPrivilege),
-                        db.transaction(),
-                    ):
-                        db.execute(
-                            sql.SQL("DELETE FROM public.{}").format(
-                                sql.Identifier(f"alembic_{history}")
-                            )
-                        )
-            else:
-                with pytest.raises(
-                    psycopg.OperationalError, match="permission denied for database"
-                ):
-                    psycopg.connect(dsn, dbname=name, user=login).close()
+            assert_closed(db, logins)
+            yield target, db
+
+
+def assert_closed(db: Database, logins: dict[str, str]) -> None:
+    with db.transaction():
+        for login in logins.values():
+            assert db.execute(
+                "SELECT has_database_privilege(%s::name, current_database(), 'CONNECT')",
+                (login,),
+            ).fetchone() == (False,)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("tier", ["working", "authority"])
+def test_migration_grants(settings: Path, pin: Path, tier: str) -> None:
+    history: History = "working" if tier == "working" else "protected"
+    revision = "w001_base" if tier == "working" else "p001_authority"
+    logins = expected_logins(settings)
+    with _database(settings, pin, tier, history) as (target, db):
+        assert target.migrate(db) == revision
+        assert target.migrate(db) == revision
+        if tier == "working":
+            with pytest.raises(ValueError, match="authority"):
+                target.grant_authority(db)
+            assert_closed(db, logins)
+            check_access(db, logins, history, revision, set())
+            return
+        with pytest.raises(PermissionError, match="enrollment"):
+            target.grant_authority(db)
+        with db.transaction():
+            for duty, model, version in (
+                ("approver", None, None),
+                ("accountant", None, None),
+                ("reviewer", "model-b", "v2"),
+                ("producer", "model-a", "v1"),
+            ):
+                db.execute(
+                    "SELECT authority.enroll(%s,%s,%s,%s)",
+                    (logins[duty], duty, model, version),
+                )
+            db.execute(
+                "UPDATE authority.principal SET model_version='wrong' WHERE duty='producer'"
+            )
+        with pytest.raises(PermissionError, match="enrollment"):
+            target.grant_authority(db)
+        assert_closed(db, logins)
+        with db.transaction():
+            db.execute(
+                "UPDATE authority.principal SET model_version='v1' WHERE duty='producer'"
+            )
+        assert target.grant_authority(db) == revision
+        check_access(
+            db, logins, history, revision, {"approver", "reviewer", "accountant"}
+        )
 
 
 def check_access(
-    db: psycopg.Connection[tuple[object, ...]],
-    tier: str,
+    db: Database,
     logins: dict[str, str],
+    history: History,
+    revision: str,
     allowed: set[str],
 ) -> None:
-    if tier == "working":
-        for duty, login in logins.items():
-            assert db.execute(
-                "SELECT has_function_privilege(%s::name, 'publication.promote(text)'::regprocedure::oid, 'EXECUTE')",
-                (login,),
-            ).fetchone() == (duty == "publisher",)
-    checks = [
-        ("INSERT INTO staging.candidate VALUES (1)", "ingestion"),
-        ("SELECT publication.promote('test')", "publisher"),
-        (
-            "SELECT * FROM sdk.projection",
-            "reader" if tier == "snapshot" else "sibling_reader",
-        ),
-        ("INSERT INTO sdk.projection VALUES (1)", None),
-        ("SELECT * FROM sdk.base", None),
-        ("DELETE FROM staging.candidate", None),
-        ("CREATE TABLE public.extra (id int)", None),
-        ("CREATE TEMP TABLE extra (id int)", None),
-        ("CREATE SCHEMA extra", None),
-    ]
     for duty, login in logins.items():
-        db.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(login)))
-        assert db.execute(
-            "SELECT has_database_privilege(current_database(), 'CONNECT')"
-        ).fetchone() == (duty in allowed,)
-        for query, grantee in checks:
-            if duty in allowed and duty == grantee:
-                db.execute(query)
+        if duty not in allowed:
+            with pytest.raises(
+                psycopg.OperationalError, match="permission denied for database"
+            ):
+                psycopg.connect(
+                    os.environ["TEST_DATABASE_URL"], dbname=db.info.dbname, user=login
+                ).close()
+            continue
+        with psycopg.connect(
+            os.environ["TEST_DATABASE_URL"], dbname=db.info.dbname, user=login
+        ) as reader:
+            assert verify_revision(reader, history, revision) == revision
+            denied = [
+                "CREATE TABLE public.extra (id int)",
+                "CREATE TEMP TABLE extra (id int)",
+                "CREATE SCHEMA extra",
+                f"DELETE FROM public.alembic_{history}",
+            ]
+            if history == "protected":
+                for function, actor in (
+                    ("approve_scope", "approver"),
+                    ("record_verdict", "reviewer"),
+                    ("reserve", "accountant"),
+                ):
+                    assert reader.execute(
+                        "SELECT has_function_privilege(%s::regproc::oid, 'EXECUTE')",
+                        ("authority." + function,),
+                    ).fetchone() == (duty == actor,)
+                denied.extend(
+                    ["DELETE FROM authority.scope", "SELECT * FROM authority.principal"]
+                )
             else:
+                for view in (
+                    "snapshot",
+                    "relationship",
+                    "evidence",
+                    "reporting",
+                    "lineage",
+                    "dependency",
+                    "context",
+                    "component",
+                    "term",
+                ):
+                    assert reader.execute(
+                        "SELECT has_table_privilege(%s, 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')",
+                        ("serving." + view,),
+                    ).fetchone() == (False,)
+                    reader.execute(
+                        sql.SQL("SELECT * FROM serving.{}").format(sql.Identifier(view))
+                    )
+                # Exercise the same representative answers as the private restore.
+                test_export._queries(reader)
+                denied.extend(
+                    [
+                        "SELECT * FROM projection.snapshot",
+                        "SELECT * FROM projection.evidence",
+                        "SELECT * FROM projection.reporting",
+                    ]
+                )
+            for query in denied:
                 with (
                     pytest.raises(psycopg.errors.InsufficientPrivilege),
-                    db.transaction(),
+                    reader.transaction(),
                 ):
-                    db.execute(query)
-        db.execute("RESET ROLE")
+                    reader.execute(query)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("tier", "reader"), [("snapshot", "reader"), ("sibling", "sibling_reader")]
+)
+def test_restore_grants(
+    settings: Path, pin: Path, graph: Database, tmp_path: Path, tier: str, reader: str
+) -> None:
+    test_export._freeze(graph)
+    build_consensus(graph, "example")
+    with test_export._closed_database() as source:
+        release = export_release(graph, source, tmp_path, "example")
+    graph.close()
+    logins = expected_logins(settings)
+    pin.write_text(
+        pin.read_text()
+        .replace("s000_base", "s001_projection")
+        .replace(f'{tier} = ""', f'{tier} = "{release.manifest_sha256}"')
+    )
+    with _database(settings, pin, tier, "serving") as (target, db):
+        with pytest.raises(ValueError, match="loader"):
+            target.migrate(db)
+        with db.transaction(), pytest.raises(ValueError, match="Idle"):
+            target.restore_and_grant(db, release.directory)
+        with psycopg.connect(os.environ["TEST_DATABASE_URL"], autocommit=True) as root:
+            roles = (sql.Identifier(logins[reader]), sql.Identifier(logins["producer"]))
+            root.execute(sql.SQL("GRANT {} TO {}").format(*roles))
+            with pytest.raises(PermissionError, match="unprivileged"):
+                target.restore_and_grant(db, release.directory)
+            root.execute(sql.SQL("REVOKE {} FROM {}").format(*roles))
+        original = pin.read_text()
+        for bad in ("", "b" * 64):
+            pin.write_text(original.replace(release.manifest_sha256, bad))
+            with pytest.raises(ValueError, match="Unapproved"):
+                target.restore_and_grant(db, release.directory)
+            wrong = replace(target, approved_digest=plan_digest(plan(settings, pin)))
+            with pytest.raises(ValueError):
+                wrong.restore_and_grant(db, release.directory)
+            assert_closed(db, logins)
+        pin.write_text(original)
+        assert target.restore_and_grant(db, release.directory) == "s001_projection"
+        check_access(db, logins, "serving", "s001_projection", {reader})
+        with pytest.raises(PermissionError, match="closed"):
+            target.restore_and_grant(db, release.directory)
+
+    # An unexpected default grant must leave even a successfully loaded copy closed.
+    with _database(settings, pin, tier, "serving") as (target, db):
+        with db.transaction():
+            db.execute(
+                sql.SQL("ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO {}").format(
+                    sql.Identifier(logins[reader])
+                )
+            )
+        with pytest.raises(PermissionError, match="projection"):
+            target.restore_and_grant(db, release.directory)
+        assert_closed(db, logins)
+        with pytest.raises(RuntimeError, match="empty"):
+            target.restore_and_grant(db, release.directory)

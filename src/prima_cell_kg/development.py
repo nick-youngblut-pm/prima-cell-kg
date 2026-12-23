@@ -5,24 +5,33 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from psycopg import sql
-
 from prima_cell_kg.schema import Target as History
 from prima_cell_kg.schema import _history
 
-# Application access after bootstrapping empty databases. The independent
-# authority owner grants narrower entry points through the protected migration.
-_CONNECTIONS = {
-    "working": ("ingestion", "publisher"),
-    "authority": ("approver", "accountant", "reviewer"),
-    "snapshot": ("reader",),
-    "sibling": ("sibling_reader",),
-}
-_ACCOUNTS = {duty for duties in _CONNECTIONS.values() for duty in duties} | {
-    "producer",
+_READERS = {"snapshot": "reader", "sibling": "sibling_reader"}
+_AUTHORITY = ("approver", "accountant", "reviewer", "producer")
+_ACCOUNTS = {
+    *_AUTHORITY,
+    *_READERS.values(),
+    "ingestion",
+    "publisher",
     "worker",
+    "image_publisher",
+    "converter",
+    "batch_pull",
     "builder",
 }
+VIEWS = (
+    "snapshot",
+    "relationship",
+    "evidence",
+    "reporting",
+    "lineage",
+    "dependency",
+    "context",
+    "term",
+    "component",
+)
 HISTORIES: dict[str, History] = {
     "working": "working",
     "authority": "protected",
@@ -77,54 +86,6 @@ def _routes(settings: dict[str, Any]) -> dict[str, dict[str, str | int]]:
     return limits
 
 
-def _grants(tier: str, database: str, logins: dict[str, str]) -> str:
-    """Bootstrap as owner in one transaction on a fresh, closed database."""
-    db = sql.Identifier(database)
-    statements: list[sql.Composable] = [
-        sql.SQL(
-            "DO $$ BEGIN IF current_database() <> {} THEN RAISE EXCEPTION 'wrong database'; END IF; END $$"
-        ).format(sql.Literal(database)),
-    ]
-    for duty in _CONNECTIONS[tier]:
-        login = sql.Identifier(logins[duty])
-        statements.extend(
-            [
-                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(db, login),
-                sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(login),
-                sql.SQL("GRANT SELECT ON public.{} TO {}").format(
-                    sql.Identifier(f"alembic_{HISTORIES[tier]}"), login
-                ),
-            ]
-        )
-        if tier in ("snapshot", "sibling"):
-            statements.extend(
-                [
-                    sql.SQL("GRANT USAGE ON SCHEMA sdk TO {}").format(login),
-                    sql.SQL("GRANT SELECT ON sdk.projection TO {}").format(login),
-                ]
-            )
-        elif duty == "ingestion":
-            statements.extend(
-                [
-                    sql.SQL("GRANT USAGE ON SCHEMA staging TO {}").format(login),
-                    sql.SQL("GRANT INSERT ON staging.candidate TO {}").format(login),
-                ]
-            )
-        elif duty == "publisher":
-            statements.extend(
-                [
-                    sql.SQL("GRANT USAGE ON SCHEMA publication TO {}").format(login),
-                    sql.SQL(
-                        "REVOKE EXECUTE ON FUNCTION publication.promote(text) FROM PUBLIC"
-                    ),
-                    sql.SQL(
-                        "GRANT EXECUTE ON FUNCTION publication.promote(text) TO {}"
-                    ).format(login),
-                ]
-            )
-    return sql.SQL(";\n").join(statements).as_string() + ";"
-
-
 def development_plan(
     settings: Path, *, owner_pin: Path, effective_project: str, resource_project: str
 ) -> dict[str, Any]:
@@ -138,7 +99,13 @@ def development_plan(
     try:
         pin = _fields(
             tomllib.loads(owner_pin.read_text()),
-            {"development_project", "administrators", "revisions"},
+            {
+                "development_project",
+                "administrators",
+                "revisions",
+                "models",
+                "manifest_sha256",
+            },
         )
         config = tomllib.loads(settings.read_text())
     except ValueError:
@@ -160,6 +127,7 @@ def development_plan(
         "release_prefix",
         "release_bucket",
         "registry",
+        "image",
         "managed_credential_name",
     }
     bounds = {
@@ -170,19 +138,20 @@ def development_plan(
     }
     _fields(
         config,
-        names | bounds | {"environment", "project", "accounts", "databases", *_ROUTES},
+        names
+        | bounds
+        | {"image_sha256", "environment", "project", "accounts", "databases", *_ROUTES},
     )
     for key in names:
         _name(config[key])
+    _name(config["image_sha256"], r"[0-9a-f]{64}")
     for key in bounds:
         _limit(config[key])
     if config["retention_seconds"] > 3_155_760_000:
         raise ValueError("Retention exceeds storage limit")
     if config["staging_bucket"] == config["release_bucket"]:
         raise ValueError("Separate buckets required")
-    databases = _distinct(
-        config["databases"], set(_CONNECTIONS), r"[a-z][a-z0-9_]{0,62}"
-    )
+    databases = _distinct(config["databases"], set(HISTORIES), r"[a-z][a-z0-9_]{0,62}")
     if {"postgres", "template0", "template1", "cloudsqladmin"} & set(
         databases.values()
     ):
@@ -196,11 +165,24 @@ def development_plan(
     for history in set(HISTORIES.values()):
         if revisions[history] not in _history(history):
             raise ValueError("Revision not in packaged history")
+    models = _fields(pin["models"], {"producer", "reviewer"})
+    for model in models.values():
+        for value in _fields(model, {"name", "version"}).values():
+            _name(value, r"[a-z0-9][a-z0-9._/-]{0,127}")
+    if models["producer"]["name"] == models["reviewer"]["name"]:
+        raise ValueError("Independent reviewer model required")
+    manifests = _fields(pin["manifest_sha256"], set(_READERS))
+    for digest in manifests.values():
+        if digest != "":
+            _name(digest, r"[0-9a-f]{64}")
+            if revisions["serving"] != "s001_projection":
+                raise ValueError("Unsupported projection revision")
     accounts.update(admins)
     logins = {duty: f"{account}@{project}.iam" for duty, account in accounts.items()}
     if any(len(login) > 63 for login in logins.values()):
         raise ValueError("Database login too long")
     region = config["region"]
+    repository = f"{region}-docker.pkg.dev/{project}/{config['registry']}"
     return {
         "environment": "development",
         "project": project,
@@ -208,7 +190,14 @@ def development_plan(
         "region": region,
         "worker_region": config["worker_region"],
         "network": f"projects/{project}/global/networks/{config['network']}",
-        "registry": f"{region}-docker.pkg.dev/{project}/{config['registry']}",
+        "registry": {
+            "repository": repository,
+            "format": "DOCKER",
+            "private": True,
+            "image": f"{repository}/{config['image']}@sha256:{config['image_sha256']}",
+            "writer": "image_publisher",
+            "readers": ["converter", "batch_pull"],
+        },
         "managed_credential": {
             "project": project,
             "name": config["managed_credential_name"],
@@ -228,8 +217,16 @@ def development_plan(
             "databases": databases,
             "revisions": revisions,
             "administrators": {duty: logins[duty] for duty in admins},
-            "bootstrap": {
-                tier: _grants(tier, db, logins) for tier, db in databases.items()
+            "principals": {duty: logins[duty] for duty in _AUTHORITY},
+            "models": models,
+            "restores": {
+                tier: {
+                    "reader": logins[duty],
+                    "manifest_sha256": manifests[tier],
+                    "views": VIEWS,
+                }
+                for tier, duty in _READERS.items()
+                if manifests[tier]
             },
         },
         "storage": {

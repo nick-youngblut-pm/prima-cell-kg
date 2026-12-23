@@ -13,3 +13,17 @@ serving = ""
 working = ""
 protected = ""
 serving = ""
+
+# Canonical enrollment identities from the independent administrator.
+[models.producer]
+name = ""
+version = ""
+
+[models.reviewer]
+name = ""
+version = ""
+
+# Leave empty to withhold reader access. Pin each approved manifest separately.
+[manifest_sha256]
+snapshot = ""
+sibling = ""
