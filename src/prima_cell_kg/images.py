@@ -33,4 +33,5 @@ class ContainerImage:
         return self.reference.split("@")[1]
 
     def matches_target(self, project: str, region: str) -> bool:
-        return self.reference.startswith(f"{region}-docker.pkg.dev/{project}/")
+        host, owner, _ = self.reference.split("/", 2)
+        return host == f"{region}-docker.pkg.dev" and owner == project
