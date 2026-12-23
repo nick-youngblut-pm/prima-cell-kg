@@ -42,9 +42,9 @@ def test_upgrade_preserves_ledger(db: Database) -> None:
     upgrade(db, "protected", "p001_authority", protected_admin=db.info.user)
     db.execute("""INSERT INTO authority.principal (login,role_id,duty)
                   SELECT rolname,oid,'approver' FROM pg_roles WHERE rolname=current_user""")
-    for _ in range(2):
-        upgrade(db, "protected", "p002_promotion", protected_admin=db.info.user)
-        verify_revision(db, "protected", "p002_promotion")
+    for revision in ("p002_promotion", "p003_control_lock", "p003_control_lock"):
+        upgrade(db, "protected", revision, protected_admin=db.info.user)
+        verify_revision(db, "protected", revision)
         assert db.execute("SELECT duty FROM authority.principal").fetchall() == [
             ("approver",)
         ]
@@ -406,7 +406,9 @@ def binding(source: Artifact, locator: str) -> Claim:
     )
 
 
-def reviewed_pair(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> Reviews:
+def prepare_pair(
+    graph: Sessions, monkeypatch: pytest.MonkeyPatch, producer_login: str | None = None
+) -> admission.Attempt:
     """Two signed claims about the same assay, one inconclusive."""
     owner = graph["owner"]
     owner.execute("""
@@ -435,9 +437,17 @@ def reviewed_pair(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> Reviews:
     )
     with monkeypatch.context() as fixture:
         fixture.setattr(admission, "reconstruct", binding)
-        inputs, manifest, code, evidence = admission.prepare(
-            graph, staged(BINDING_UP, down), reader=binding
+        return admission.prepare(
+            graph,
+            staged(BINDING_UP, down),
+            reader=binding,
+            producer_login=producer_login,
         )
+
+
+def reviewed_pair(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> Reviews:
+    owner = graph["owner"]
+    inputs, manifest, code, evidence = prepare_pair(graph, monkeypatch)
     admit(owner, inputs, manifest, code, evidence)
     assert owner.execute(
         "SELECT quality_assessment, sample_size, experiment_ids FROM kg.evidence ORDER BY locator"

@@ -6,9 +6,9 @@ only synthetic records in a disposable PostgreSQL 16 cluster.
 
 ## Independent setup
 
-1. An independent administrator controls a fresh, separate authority
-   database and a dedicated non-superuser owner. Keep live accounting
-   isolated from the working graph and serving databases as described in
+1. An independent administrator controls the protected schemas and their
+   dedicated non-superuser owner. In development, keep a separate working
+   owner in the same private database. Keep serving isolated as described in
    [development setup](../development/README.md#owner-setup-after-authorization).
    Audit default grants, schema creation rights, login
    memberships (including indirect grants), authentication and connection
@@ -38,7 +38,7 @@ only synthetic records in a disposable PostgreSQL 16 cluster.
 
    The standalone ledger expects `p001_authority`. For evidence review,
    adapter validation, admission or publication, upgrade to the protected
-   head `p002_promotion` and verify it as shown in the
+   head `p003_control_lock` and verify it as shown in the
    [publication rehearsal](promotion.md). Pin the matching protected
    revision in scheduled controls before deriving a scope. Stop on any
    mismatch. Reapplying the installed revision preserves existing records.

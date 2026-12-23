@@ -2,10 +2,9 @@
 
 This offline integration requires both independently migrated tracks in one
 disposable PostgreSQL database. The working migration alone installs no
-protected objects. The development topology separates these databases and
-cannot use this transaction until a cross-database transaction boundary and
-access path have been independently verified. Never grant ownership to a
-producer or reader to bridge that gap.
+protected objects. In development the trusted job uses a dedicated login in
+the private database. The working owner can invoke the protected lock
+function and cannot change the protected records. Keep all readers separate.
 
 Use a dedicated trusted writer with full ledger visibility and an idle connection.
 Only this service may insert admission records. Producers supply staged bytes and

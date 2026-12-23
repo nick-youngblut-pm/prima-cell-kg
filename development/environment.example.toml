@@ -19,8 +19,7 @@ max_parallel_jobs = 0 # concurrent jobs across the run
 max_attempts = 0 # per work item, including the initial attempt
 
 [databases]
-working = ""
-authority = ""
+private = "" # independent working and protected schemas
 snapshot = ""
 sibling = "" # second isolated generation for denial testing
 
@@ -32,6 +31,8 @@ image_publisher = ""
 converter = ""
 batch_pull = ""
 ingestion = ""
+admission = ""
+publication = ""
 reviewer = ""
 approver = ""
 accountant = ""

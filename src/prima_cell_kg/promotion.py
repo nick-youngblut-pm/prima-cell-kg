@@ -416,7 +416,7 @@ def _authorize(
 def _published(db: Database, request: Request) -> bool:
     db.execute("SET LOCAL search_path = pg_catalog, public, pg_temp")
     db.execute("SET LOCAL row_security = off")
-    verify_revision(db, "protected", "p002_promotion")
+    verify_revision(db, "protected", "p003_control_lock")
     if db.execute("SELECT session_user = current_user").fetchone() != (True,):
         raise PermissionError("Dedicated publisher login required")
     db.execute("SELECT rehearsal.begin_change()")
