@@ -106,7 +106,7 @@ def test_exact_inventory(clean: bool) -> None:
 def test_no_mutations(actions: list[str]) -> None:
     plan = sample()
     plan["resource_changes"][1]["change"]["actions"] = actions
-    with pytest.raises(ValueError):
+    with pytest.raises(gate.Refusal, match="planned action"):
         gate.check(plan, PINS, clean=False)
 
 
@@ -140,7 +140,10 @@ def test_pinned_inventory(field: str) -> None:
     ["resource_drift", "deferred_changes", "action_invocations", "output_changes"],
 )
 def test_no_other_effects(key: str) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(
+        gate.Refusal,
+        match="resource drift" if key == "resource_drift" else "plan or inventory",
+    ):
         gate.check(dict(sample(), **{key: [{}]}), PINS, clean=False)
 
 
@@ -201,6 +204,145 @@ def test_refuse_incomplete_ambiguous_or_moved_imports() -> None:
             gate.check(plan, PINS, clean=False)
 
 
+CUSTODY = {
+    "bucket": "example-state",
+    "project_number": "123456789",
+    "generation": "234",
+    "created": "2026-01-01T10:00:00Z",
+}
+BACKEND = {
+    "type": "gcs",
+    "config": {"bucket": "example-state", "prefix": "development/v1"},
+}
+
+
+def cloud_data(clean: bool = False) -> dict[str, Any]:
+    resources = []
+    if clean:
+        for address, values in gate.inventory(PINS).items():
+            kind, name = address.split(".")
+            resources.append(
+                {
+                    "type": kind,
+                    "name": name,
+                    "mode": "managed",
+                    "instances": [{"attributes": values}],
+                }
+            )
+    return {
+        "projects": {"projectId": PINS["project"], "projectNumber": "123456789"},
+        "buckets": {
+            "name": "example-state",
+            "projectNumber": "123456789",
+            "timeCreated": CUSTODY["created"],
+            "location": "US-EAST1",
+            "storageClass": "STANDARD",
+            "iamConfiguration": {
+                "uniformBucketLevelAccess": {"enabled": True},
+                "publicAccessPrevention": "enforced",
+            },
+            "versioning": {"enabled": True},
+            "softDeletePolicy": {"retentionDurationSeconds": "604800"},
+        },
+        "objects": {"generation": "234"},
+        "cat": {
+            "version": 4,
+            "lineage": "synthetic",
+            "outputs": {},
+            "resources": resources,
+        },
+    }
+
+
+def mock_reads(monkeypatch: pytest.MonkeyPatch, data: dict[str, Any]) -> None:
+    def read(cmd: list[str], **kwargs: Any) -> bytes:
+        if cmd[0] == "terraform":
+            assert cmd[1] == "show"
+            return json.dumps(sample()).encode()
+        assert cmd[:3] == ["gcloud", "--quiet", "--project=example-demo"]
+        part = cmd[3] if cmd[3] == "projects" else cmd[4]
+        if part == "cat":
+            assert cmd[-1].endswith("/development/v1/default.tfstate#234")
+        return json.dumps(data[part]).encode()
+
+    monkeypatch.setattr(subprocess, "check_output", read)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "bucket",
+        "prefix",
+        "credentials",
+        "storage_custom_endpoint",
+        "impersonate_service_account",
+    ],
+)
+def test_backend_configuration(field: str) -> None:
+    changed = copy.deepcopy(BACKEND)
+    config = changed["config"]
+    assert isinstance(config, dict)
+    config[field] = "elsewhere"
+    with pytest.raises(gate.Refusal, match="backend"):
+        gate.verify_backend(changed, CUSTODY, PINS, clean=False, env={})
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "value", "reason"),
+    [
+        ("projects", "projectNumber", "000", "bucket controls"),
+        ("buckets", "projectNumber", "000", "bucket controls"),
+        ("buckets", "timeCreated", "different", "bucket controls"),
+        ("buckets", "versioning", {"enabled": False}, "bucket controls"),
+        (
+            "buckets",
+            "iamConfiguration",
+            {"uniformBucketLevelAccess": {"enabled": False}},
+            "bucket controls",
+        ),
+        (
+            "buckets",
+            "iamConfiguration",
+            {
+                "uniformBucketLevelAccess": {"enabled": True},
+                "publicAccessPrevention": "inherited",
+            },
+            "bucket controls",
+        ),
+        (
+            "buckets",
+            "softDeletePolicy",
+            {"retentionDurationSeconds": "0"},
+            "bucket controls",
+        ),
+        ("buckets", "defaultEventBasedHold", True, "bucket controls"),
+        ("buckets", "retentionPolicy", {"retentionPeriod": "3600"}, "bucket controls"),
+        ("objects", "generation", "233", "state generation"),
+        ("cat", "resources", [{}], "state presence"),
+    ],
+)
+def test_storage_drift(
+    monkeypatch: pytest.MonkeyPatch, section: str, key: str, value: Any, reason: str
+) -> None:
+    data = cloud_data()
+    data[section][key] = value
+    mock_reads(monkeypatch, data)
+    with pytest.raises(gate.Refusal, match=reason):
+        gate.verify_backend(BACKEND, CUSTODY, PINS, clean=False, env={})
+
+
+def test_clean_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = cloud_data(True)
+    mock_reads(monkeypatch, data)
+    gate.verify_backend(BACKEND, CUSTODY, PINS, clean=True, env={})
+    data["cat"]["resources"][0]["instances"][0]["attributes"]["id"] = "wrong"
+    with pytest.raises(gate.Refusal, match="state identity"):
+        gate.verify_backend(BACKEND, CUSTODY, PINS, clean=True, env={})
+    data["cat"]["resources"] = []
+    with pytest.raises(gate.Refusal, match="state presence"):
+        gate.verify_backend(BACKEND, CUSTODY, PINS, clean=True, env={})
+
+
 def test_guard_before_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     work = tmp_path / "work"
     state = tmp_path / "state"
@@ -208,8 +350,12 @@ def test_guard_before_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     work.mkdir(mode=0o700)
     tmp_path.chmod(0o700)
     (work / ".terraform").mkdir()
-    backend = {"type": "local", "config": {"path": str(state / "development.tfstate")}}
+    backend = BACKEND
+    custody = tmp_path / "custody.json"
+    custody.write_text(json.dumps(CUSTODY))
+    custody.chmod(0o600)
     (work / ".terraform/terraform.tfstate").write_text(json.dumps({"backend": backend}))
+    (work / ".terraform/terraform.tfstate").chmod(0o600)
     source = Path(__file__).resolve().parents[1] / "infrastructure"
     binary = tmp_path / "saved"
     pins = tmp_path / "pins"
@@ -235,16 +381,18 @@ def test_guard_before_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         calls.append(Path(args[-1]).read_bytes())
 
     monkeypatch.setattr(subprocess, "run", mock_apply)
-    monkeypatch.setattr(
-        subprocess, "check_output", lambda *a, **kw: json.dumps(sample())
-    )
+    mock_reads(monkeypatch, cloud_data())
     args = ["checker", str(pins), str(binary), "--adopt", "bad"]
     monkeypatch.setattr(sys, "argv", args)
-    with pytest.raises(ValueError):
+    with pytest.raises(gate.Refusal, match="binary digest"):
         gate.run()
     assert not calls
     args[-1] = hashlib.sha256(binary.read_bytes()).hexdigest()
     for variable in (
+        "TF_LOG_PROVIDER",
+        "TF_LOG_CORE",
+        "CLOUDSDK_API_ENDPOINT_OVERRIDES_STORAGE",
+        "GOOGLE_BACKEND_STORAGE_CUSTOM_ENDPOINT",
         "TF_REATTACH_PROVIDERS",
         "TF_CLI_CONFIG_FILE",
         "TF_CLI_ARGS_apply",
@@ -252,20 +400,20 @@ def test_guard_before_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     ):
         with monkeypatch.context() as scoped:
             scoped.setenv(variable, "unsafe")
-            with pytest.raises(ValueError):
+            with pytest.raises(gate.Refusal, match="environment"):
                 gate.run()
     selection = work / ".terraform/environment"
     selection.write_text("unapproved")
-    with pytest.raises(ValueError):
+    with pytest.raises(gate.Refusal, match="workspace"):
         gate.run()
     selection.write_text("default")
     pins.chmod(0o644)
-    with pytest.raises(ValueError):
+    with pytest.raises(gate.Refusal, match="permissions"):
         gate.run()
     pins.chmod(0o600)
     current = state / "development.tfstate"
     current.touch()
-    with pytest.raises(ValueError):
+    with pytest.raises(gate.Refusal, match="local state"):
         gate.run()
     current.unlink()
     config_path = work / ".terraform/terraform.tfstate"
@@ -273,7 +421,7 @@ def test_guard_before_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     config_path.write_text(
         json.dumps({"backend": {"type": "local", "config": {"path": "elsewhere"}}})
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(gate.Refusal, match="backend"):
         gate.run()
     config_path.write_bytes(original)
     assert not calls
@@ -290,7 +438,7 @@ def test_guard_before_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert signal.getsignal(signal.SIGINT) == initial
     assert calls == [binary.read_bytes()]
     (work / "main.tf").write_text("different")
-    with pytest.raises(ValueError):
+    with pytest.raises(gate.Refusal, match="reviewed source"):
         gate.run()
     assert len(calls) == 1
 
@@ -301,6 +449,7 @@ def test_public_scan_scope() -> None:
         "infrastructure/run.tfvars",
         "infrastructure/plan.tfplan",
         "sample.tfstate",
+        "infrastructure/bootstrap/extra.tf",
         "infrastructure/backend.hcl",
     ):
         assert file_violation(path, b"sample") == "file type"

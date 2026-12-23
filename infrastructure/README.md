@@ -30,13 +30,16 @@ peering, as a separate reviewed change. Do not bypass the guard to fix drift.
    absence of competing management. Check existing state custodians,
    deployments and recent writes. A name or owner tag alone is insufficient.
    Stop the entire adoption on any unknown, mismatch or other owner.
-2. Use a single trusted operator and one durable, private, access-controlled
-   workspace outside the repository. Use encrypted storage and protected
-   versioned backups. No workload, shared state bucket or CI access.
-   Record the authoritative location privately. The local backend locks
-   one state file only. Never run from a second copy, shared filesystem
-   without reliable locking or a disposable machine. Keep the default
-   workspace, locking and refresh enabled. Serialize operators externally.
+2. Complete the [separate state bootstrap](bootstrap/README.md) first.
+   Verify the exact dedicated bucket, exclusive custody, recovery, effective
+   permissions and independent protected backups. Stop if project or inherited
+   access is broad or unknown. Keep all local inputs, plans, credentials and
+   diagnostics out of the bucket. Use one trusted operator and an encrypted
+   private workspace outside Git. Keep the default Terraform workspace,
+   locking and refresh enabled. Serialize operators externally. The GCS
+   lock covers one state key only. Never copy a local installation into
+   this backend or run from competing states. A local deployment needs a
+   separately approved migration.
 3. Use Linux amd64 with verified Terraform 1.17.3, the committed
    provider lock and a short-lived authenticated identity. Verify the
    effective project independently of input values. Clear ambient settings,
@@ -55,15 +58,27 @@ peering, as a separate reviewed change. Do not bypass the guard to fix drift.
 (
   set -eu
   umask 077
-  mkdir -m 700 "$ROOT/work" "$ROOT/state"
+  mkdir -m 700 "$ROOT/work"
   cd "$ROOT/work"
   cp "$CODE"/infrastructure/{main.tf,imports.tf,versions.tf,.terraform.lock.hcl} .
   terraform init -input=false -lockfile=readonly \
-    -backend-config="path=$ROOT/state/development.tfstate"
+    -backend-config="bucket=${STATE_BUCKET:?}" -backend-config=prefix=development/v1
   terraform fmt -check
   terraform validate
 )
 ```
+
+Set `STATE_BUCKET` to the approved bucket name before initialization.
+Terraform can initialize an empty remote state even during setup. Inspect
+all generations of `development/v1/default.tfstate` before initialization
+and after planning. For first adoption start with an unused prefix and
+verify the new empty state and lineage. Never treat missing state as
+evidence of an unused installation. Before every guard check, prepare
+`$ROOT/custody.json` independently with four strings, `bucket`,
+`project_number`, `created` (exact timeCreated from gcloud storage buckets
+describe with --raw --format=json) and `generation` (the approved current
+state generation). Refresh this pin only after verifying any state change
+with the custodian. Reuse it unchanged between plan approval and adoption.
 
 Supply owner-only files with mode 0600. In `inputs.tfvars.json`, provide
 one `development` object containing all fields in [main.tf](main.tf).
@@ -89,20 +104,31 @@ the field. Compare all six identities with the independent allowlist.
   set -eu
   umask 077
   cd "$ROOT/work"
+  attempt=$(mktemp -d "$ROOT/import.XXXXXXXX")
+  echo "Private import directory $attempt"
   terraform plan -input=false -lock-timeout=30s \
-    -var-file="$ROOT/inputs.tfvars.json" -out="$ROOT/import.tfplan"
-  python3 "$CODE/tools/check_adoption.py" "$ROOT/inventory.json" "$ROOT/import.tfplan"
+    -var-file="$ROOT/inputs.tfvars.json" -out="$attempt/import.tfplan"
+  python3 "$CODE/tools/check_adoption.py" "$ROOT/inventory.json" "$attempt/import.tfplan"
 )
 ```
 
-Record the resulting binary SHA-256 with the reviewed commit, inventory,
+Set `IMPORT_DIR` to the exact recorded attempt directory. Record the resulting binary SHA-256 with the reviewed commit, inventory,
 backend location, operator and scope. Check approval, identity, live
 inventory and freshness again before using that recorded digest. A new
 plan requires a new review. The [guard](../tools/check_adoption.py)
 checks the pinned archive layout, source, resource IDs, dependency links
 and actions, then passes the same private copy to Terraform. It cannot
 establish provenance, authority, absence of other managers or current
-cloud state. Use it only with locally generated, trusted plans.
+cloud state outside the checks below. Use only locally generated, trusted plans.
+
+The guard uses the authenticated gcloud CLI for read-only project, bucket
+and exact state generation checks. Verify that gcloud and Terraform use
+the same intended principal, project and default service endpoints. The
+guard compares the initialized backend, storage controls and state contents.
+It cannot prove access isolation or authenticate the backend embedded in
+the saved binary. Never accept a plan from another workspace. Hold the
+external writer freeze through apply and recheck all generations afterward.
+Terraform checks the state serial and lineage under its own lock.
 
 ```bash
 (
@@ -110,7 +136,7 @@ cloud state. Use it only with locally generated, trusted plans.
   umask 077
   cd "$ROOT/work"
   python3 "$CODE/tools/check_adoption.py" "$ROOT/inventory.json" \
-    "$ROOT/import.tfplan" --adopt "${REVIEWED_SHA256:?}"
+    "${IMPORT_DIR:?}/import.tfplan" --adopt "${REVIEWED_SHA256:?}"
 )
 ```
 
@@ -196,11 +222,10 @@ blindly retry, force unlock, push state, apply a partial import or destroy
 resources. Reconcile partial records with the state custodian. To recover
 a first import without a backup, confirm no active operation or lock,
 verify all six live resources remain unchanged and establish that only
-local state was written. If the state is complete, run both clean checks.
-If partial, have the custodian archive the entire workspace and any backups
-as inactive evidence. Confirm it is no longer authoritative, then obtain
-approval for a new empty workspace, full inventory check, new import plan,
-review and digest. Stop if any fact is uncertain. For lost state after
+state objects were written. If the state is complete, run both clean checks.
+If partial, have the custodian preserve the workspace, remote generations
+and backups. Stop until a separately approved reconciliation establishes
+one authoritative state. Never restart against a partial or emptied prefix. Stop if any fact is uncertain. For lost state after
 successful adoption, verify the newest matching protected backup and restore under
 exclusive control only after approval. Recheck both clean plans before
 resuming. Expire temporary plans and diagnostics under the operator's

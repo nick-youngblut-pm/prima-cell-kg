@@ -4,11 +4,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlunsplit
 from zipfile import BadZipFile, ZipFile
 
 PROVIDER = "registry.terraform.io/hashicorp/google"
@@ -190,6 +192,93 @@ def verify_source(saved: Path) -> None:
             )
 
 
+PREFIX = "development/v1"
+
+
+def verify_backend(
+    backend: dict[str, Any],
+    custody: dict[str, str],
+    pins: dict[str, str],
+    *,
+    clean: bool,
+    env: dict[str, str],
+) -> None:
+    """Check a separately authorized bucket and exact state revision before use."""
+    bucket = custody["bucket"]
+    generation = custody["generation"]
+    require(
+        set(custody) == {"bucket", "project_number", "created", "generation"}
+        and re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", bucket) is not None
+        and generation.isascii()
+        and generation.isdecimal()
+        and re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", pins["project"]) is not None
+        and backend["type"] == "gcs"
+        and {k: v for k, v in backend["config"].items() if v is not None}
+        == {"bucket": bucket, "prefix": PREFIX},
+        "backend",
+    )
+
+    def read(*args: str) -> dict[str, Any]:
+        cmd = ["gcloud", "--quiet", "--project=" + pins["project"], *args]
+        try:
+            result = json.loads(
+                subprocess.check_output(
+                    cmd, stderr=subprocess.DEVNULL, env=env, timeout=60
+                )
+            )
+        except (subprocess.SubprocessError, ValueError, OSError):
+            raise Refusal("backend metadata") from None
+        require(isinstance(result, dict), "backend metadata")
+        return dict(result)
+
+    project = read("projects", "describe", pins["project"], "--format=json")
+    uri = urlunsplit(("gs", bucket, "", "", ""))
+    meta = read("storage", "buckets", "describe", uri, "--raw", "--format=json")
+    iam = meta["iamConfiguration"]
+    require(
+        project["projectId"] == pins["project"]
+        and project["projectNumber"]
+        == custody["project_number"]
+        == meta["projectNumber"]
+        and meta["name"] == bucket
+        and meta["timeCreated"] == custody["created"]
+        and meta["location"] == pins["region"].upper()
+        and meta["storageClass"] == "STANDARD"
+        and iam["uniformBucketLevelAccess"]["enabled"] is True
+        and iam["publicAccessPrevention"] == "enforced"
+        and meta["versioning"]["enabled"] is True
+        and str(meta["softDeletePolicy"]["retentionDurationSeconds"]) == "604800"
+        and not meta.get("retentionPolicy")
+        and not meta.get("defaultEventBasedHold"),
+        "bucket controls",
+    )
+    path = f"{uri}/{PREFIX}/default.tfstate"
+    info = read("storage", "objects", "describe", path, "--raw", "--format=json")
+    require(str(info["generation"]) == generation, "state generation")
+    current = read("storage", "cat", path + "#" + generation)
+    expected = inventory(pins) if clean else {}
+    records = current["resources"]
+    require(
+        current["version"] == 4
+        and current["lineage"]
+        and not current["outputs"]
+        and len(records) == len(expected)
+        and {r["type"] + "." + r["name"] for r in records} == set(expected),
+        "state presence",
+    )
+    for record in records:
+        values = expected[record["type"] + "." + record["name"]]
+        (instance,) = record["instances"]
+        require(
+            record["mode"] == "managed"
+            and "module" not in record
+            and "deposed" not in instance
+            and "index_key" not in instance
+            and all(str(instance["attributes"][k]) == v for k, v in values.items()),
+            "state identity",
+        )
+
+
 def run() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
@@ -204,15 +293,31 @@ def run() -> None:
         help="write only the verified imports to state",
     )
     args = parser.parse_args()
-    require(not any(k.startswith("TF_CLI_ARGS") for k in os.environ), "environment")
+    require(
+        not any(
+            k.startswith(
+                (
+                    "TF_CLI_ARGS",
+                    "TF_LOG",
+                    "CLOUDSDK_API_ENDPOINT_OVERRIDES_",
+                    "GOOGLE_BACKEND_",
+                    "GOOGLE_STORAGE_CUSTOM_ENDPOINT",
+                    "GOOGLE_CLOUD_STORAGE_CUSTOM_ENDPOINT",
+                    "STORAGE_EMULATOR_HOST",
+                    "GOOGLE_ENCRYPTION_KEY",
+                    "GOOGLE_KMS_ENCRYPTION_KEY",
+                )
+            )
+            for k in os.environ
+        ),
+        "environment",
+    )
     require(
         not any(
             k in os.environ
             for k in (
                 "TF_DATA_DIR",
                 "TF_WORKSPACE",
-                "TF_LOG",
-                "TF_LOG_PATH",
                 "TF_CLI_CONFIG_FILE",
                 "TF_REATTACH_PROVIDERS",
             )
@@ -226,22 +331,25 @@ def run() -> None:
     )
     env = dict(os.environ, TF_CLI_CONFIG_FILE=os.devnull)
     cwd = Path.cwd()
-    folder = cwd.parent / "state"
-    for path in (cwd, cwd.parent, folder):
+    for path in (cwd, cwd.parent):
         require(
             not path.is_symlink()
             and path.stat().st_uid == os.getuid()
             and path.stat().st_mode & 0o077 == 0,
             "permissions",
         )
-    state = folder / "development.tfstate"
-    backend = json.loads(Path(".terraform/terraform.tfstate").read_text())["backend"]
-    require(
-        backend["type"] == "local" and backend["config"]["path"] == str(state),
-        "backend",
-    )
-    require(not state.is_symlink() and state.exists() == args.clean, "state presence")
-    for path in (args.inventory, args.plan, *([state] if args.clean else [])):
+    custody = cwd.parent / "custody.json"
+    for path in (
+        cwd / "terraform.tfstate",
+        cwd.parent / "state" / "development.tfstate",
+    ):
+        require(not path.is_symlink() and not path.exists(), "local state")
+    for path in (
+        args.inventory,
+        args.plan,
+        custody,
+        Path(".terraform/terraform.tfstate"),
+    ):
         require(
             path.is_file()
             and not path.is_symlink()
@@ -249,6 +357,9 @@ def run() -> None:
             and path.stat().st_mode & 0o077 == 0,
             "permissions",
         )
+    pins = json.loads(args.inventory.read_text())
+    inventory(pins)
+    backend = json.loads(Path(".terraform/terraform.tfstate").read_text())["backend"]
     payload = args.plan.read_bytes()
     digest = hashlib.sha256(payload).hexdigest()
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
@@ -260,11 +371,13 @@ def run() -> None:
             stderr=subprocess.DEVNULL,
             env=env,
         )
-        check(
-            json.loads(data), json.loads(args.inventory.read_text()), clean=args.clean
-        )
+        check(json.loads(data), pins, clean=args.clean)
         if args.adopt is not None:
             require(digest == args.adopt, "binary digest")
+        verify_backend(
+            backend, json.loads(custody.read_text()), pins, clean=args.clean, env=env
+        )
+        if args.adopt is not None:
             with tempfile.NamedTemporaryFile(
                 dir=cwd.parent, prefix="adoption-", suffix=".log", delete=False
             ) as log:
