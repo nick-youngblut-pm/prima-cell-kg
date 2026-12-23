@@ -240,6 +240,47 @@ def test_guard_before_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         gate.run()
     assert not calls
     args[-1] = hashlib.sha256(binary.read_bytes()).hexdigest()
+    for variable in (
+        "TF_REATTACH_PROVIDERS",
+        "TF_CLI_CONFIG_FILE",
+        "TF_CLI_ARGS_apply",
+        "TF_WORKSPACE",
+    ):
+        with monkeypatch.context() as scoped:
+            scoped.setenv(variable, "unsafe")
+            with pytest.raises(ValueError):
+                gate.run()
+    selection = work / ".terraform/environment"
+    selection.write_text("unapproved")
+    with pytest.raises(ValueError):
+        gate.run()
+    selection.write_text("default")
+    pins.chmod(0o644)
+    with pytest.raises(ValueError):
+        gate.run()
+    pins.chmod(0o600)
+    current = state / "development.tfstate"
+    current.touch()
+    with pytest.raises(ValueError):
+        gate.run()
+    current.unlink()
+    config_path = work / ".terraform/terraform.tfstate"
+    original = config_path.read_bytes()
+    config_path.write_text(
+        json.dumps({"backend": {"type": "local", "config": {"path": "elsewhere"}}})
+    )
+    with pytest.raises(ValueError):
+        gate.run()
+    config_path.write_bytes(original)
+    assert not calls
+    with monkeypatch.context() as scoped:
+
+        def interrupted(*args: Any, **kwargs: Any) -> None:
+            raise subprocess.CalledProcessError(1, "terraform")
+
+        scoped.setattr(subprocess, "run", interrupted)
+        with pytest.raises(SystemExit, match="State may be partial"):
+            gate.run()
     gate.run()
     assert calls == [binary.read_bytes()]
     (work / "main.tf").write_text("different")

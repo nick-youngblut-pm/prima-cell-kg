@@ -199,10 +199,19 @@ def run() -> None:
     require(
         not any(
             k in os.environ
-            for k in ("TF_DATA_DIR", "TF_WORKSPACE", "TF_LOG", "TF_LOG_PATH")
+            for k in (
+                "TF_DATA_DIR",
+                "TF_WORKSPACE",
+                "TF_LOG",
+                "TF_LOG_PATH",
+                "TF_CLI_CONFIG_FILE",
+                "TF_REATTACH_PROVIDERS",
+            )
         )
     )
-    os.umask(0o077)
+    workspace = Path(".terraform/environment")
+    require(not workspace.exists() or workspace.read_text().strip() == "default")
+    env = dict(os.environ, TF_CLI_CONFIG_FILE=os.devnull)
     cwd = Path.cwd()
     folder = cwd.parent / "state"
     for path in (cwd, cwd.parent, folder):
@@ -215,7 +224,7 @@ def run() -> None:
     backend = json.loads(Path(".terraform/terraform.tfstate").read_text())["backend"]
     require(backend["type"] == "local" and backend["config"]["path"] == str(state))
     require(not state.is_symlink() and state.exists() == args.clean)
-    for path in (args.inventory, args.plan):
+    for path in (args.inventory, args.plan, *([state] if args.clean else [])):
         require(
             path.is_file()
             and not path.is_symlink()
@@ -229,23 +238,50 @@ def run() -> None:
         saved.write_bytes(payload)
         verify_source(saved)
         data = subprocess.check_output(
-            ["terraform", "show", "-json", str(saved)], stderr=subprocess.DEVNULL
+            ["terraform", "show", "-json", str(saved)],
+            stderr=subprocess.DEVNULL,
+            env=env,
         )
         check(
             json.loads(data), json.loads(args.inventory.read_text()), clean=args.clean
         )
         if args.adopt is not None:
             require(digest == args.adopt)
-            subprocess.run(
-                ["terraform", "apply", "-input=false", "-lock-timeout=30s", str(saved)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
+            with tempfile.NamedTemporaryFile(
+                dir=cwd.parent, prefix="adoption-", suffix=".log", delete=False
+            ) as log:
+                print(
+                    "Starting import. Preserve the private diagnostic",
+                    Path(log.name).name,
+                    flush=True,
+                )
+                try:
+                    subprocess.run(
+                        [
+                            "terraform",
+                            "apply",
+                            "-input=false",
+                            "-lock-timeout=30s",
+                            str(saved),
+                        ],
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        check=True,
+                        env=env,
+                    )
+                except (OSError, subprocess.CalledProcessError, KeyboardInterrupt):
+                    raise SystemExit(
+                        "Import interrupted. State may be partial. Follow recovery."
+                    ) from None
+                print("Imported to state", digest)
+        else:
+            print(
+                "Verified clean state" if args.clean else "Verified import plan", digest
             )
-    print("Verified saved plan", digest)
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     try:
         run()
     except (
@@ -258,5 +294,5 @@ if __name__ == "__main__":
         subprocess.CalledProcessError,
     ):
         raise SystemExit(
-            "Stopped. Check the private plan, inventory and state before proceeding."
+            "Verification or cleanup failed. If import started, reconcile state before proceeding."
         ) from None

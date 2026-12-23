@@ -37,7 +37,7 @@ peering, as a separate reviewed change. Do not bypass the guard to fix drift.
    one state file only. Never run from a second copy, shared filesystem
    without reliable locking or a disposable machine. Keep the default
    workspace, locking and refresh enabled. Serialize operators externally.
-3. Use a clean environment with verified Terraform 1.17.3, the committed
+3. Use Linux amd64 with verified Terraform 1.17.3, the committed
    provider lock and a short-lived authenticated identity. Verify the
    effective project independently of input values. Clear ambient settings,
    provider overrides, proxies, command injections, alternate endpoints,
@@ -45,7 +45,8 @@ peering, as a separate reviewed change. Do not bypass the guard to fix drift.
    arguments, plans, review material or Git. Treat all generated files and
    terminal output as sensitive even if Terraform marks no values sensitive.
 4. Set `ROOT` to an absolute, private, owner-only directory and `CODE` to
-   the trusted reviewed checkout. Stop if state already exists for a first
+   the trusted reviewed checkout. Restore both variables and the clean
+   environment in every new shell. Stop if state already exists for a first
    import, or is missing for drift checks. Use only the files below. Never
    accept binaries from third parties or a different backend. The saved plan
    can embed backend settings which the JSON interface cannot authenticate.
@@ -82,6 +83,9 @@ setting missing from code calls for a reviewed correction, never ignoring
 the field. Compare all six identities with the independent allowlist.
 
 ```bash
+set -eu
+umask 077
+cd "$ROOT/work"
 terraform plan -input=false -lock-timeout=30s \
   -var-file="$ROOT/inputs.tfvars.json" -out="$ROOT/import.tfplan"
 python3 "$CODE/tools/check_adoption.py" "$ROOT/inventory.json" "$ROOT/import.tfplan"
@@ -111,16 +115,46 @@ Also repeat the live checks above for attributes and resources outside
 the provider's drift detection.
 
 ```bash
+set -eu
+umask 077
+cd "$ROOT/work"
+check=$(mktemp -d "$ROOT/check.XXXXXXXX")
 terraform plan -input=false -lock-timeout=30s -detailed-exitcode \
-  -var-file="$ROOT/inputs.tfvars.json" -out="$ROOT/check.tfplan"
-python3 "$CODE/tools/check_adoption.py" "$ROOT/inventory.json" "$ROOT/check.tfplan" --clean
+  -var-file="$ROOT/inputs.tfvars.json" -out="$check/check.tfplan"
+python3 "$CODE/tools/check_adoption.py" "$ROOT/inventory.json" "$check/check.tfplan" --clean
 ```
 
-After an interruption stop all writers, preserve the current files and
+### Computed drift
+
+Exit 0 with guard refusal can indicate drift in a computed field, such as
+the list of available maintenance versions. Do not ignore it. Compare
+the protected backup, provider schema, current inventory and full plan.
+Stop if any identity, dependency, access, configuration or managed setting
+changed. For confirmed provider-computed metadata only, obtain separate
+state reconciliation approval. Back up state and generate a fresh saved
+plan with the same inputs and `-refresh-only`. Review the exact drift fields,
+all six IDs, zero additions or removals from state, no other objects and
+zero infrastructure actions. Bind that binary digest and the approved
+metadata delta to the decision. Have the state custodian verify the digest
+and apply only that saved refresh under exclusive lock, outside the
+one-time import command. Back up the result and repeat both clean checks.
+This procedure never authorizes a normal update.
+
+### Interrupted adoption
+
+If import started, preserve its private diagnostic even if the command
+reported failure. After an interruption stop all writers, preserve the current files and
 check locks, state lineage, serial, addresses and cloud inventory. Never
 blindly retry, force unlock, push state, apply a partial import or destroy
 resources. Reconcile partial records with the state custodian. To recover
-lost state, verify the newest matching protected backup and restore under
+a first import without a backup, confirm no active operation or lock,
+verify all six live resources remain unchanged and establish that only
+local state was written. If the state is complete, run both clean checks.
+If partial, have the custodian archive the entire workspace and any backups
+as inactive evidence. Confirm it is no longer authoritative, then obtain
+approval for a new empty workspace, full inventory check, new import plan,
+review and digest. Stop if any fact is uncertain. For lost state after
+successful adoption, verify the newest matching protected backup and restore under
 exclusive control only after approval. Recheck both clean plans before
 resuming. Expire temporary plans and diagnostics under the operator's
 retention rules. Keep private evidence and prior state versions retrievable.
