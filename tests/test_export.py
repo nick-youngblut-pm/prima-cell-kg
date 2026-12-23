@@ -71,7 +71,7 @@ def test_upgrade_preserves_baseline(empty_db: Database) -> None:
         assert db.execute("SELECT * FROM serving.relationship").fetchall() == []
         with pytest.raises(errors.ForeignKeyViolation), db.transaction():
             db.execute(
-                "INSERT INTO projection.membership VALUES (repeat('1',64),'missing')"
+                "INSERT INTO projection.membership VALUES (repeat('1',64),'missing',repeat('2',64))"
             )
     db.execute("UPDATE public.alembic_serving SET version_num='future'")
     with pytest.raises(RuntimeError):
@@ -115,6 +115,11 @@ def _queries(db: Database) -> list[tuple[object, ...]]:
     )
     assert db.execute("""SELECT count(DISTINCT group_id) FROM serving.evidence
         WHERE claim_id='up' AND locator IN ('original','repeat')""").fetchone() == (1,)
+    assert (
+        db.execute("""SELECT locator, group_id, relative_stance FROM serving.evidence
+        WHERE claim_id='down' AND outcome='comparison_only' ORDER BY 1""").fetchall()
+        == [("precise", None, None), ("weak", None, None)]
+    )
     assert not db.execute("""SELECT FROM information_schema.views
         WHERE table_schema='serving' AND is_updatable <> 'NO'""").fetchall()
     assert (
