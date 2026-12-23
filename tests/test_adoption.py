@@ -236,6 +236,7 @@ def cloud_data(clean: bool = False) -> dict[str, Any]:
             "projectNumber": "123456789",
             "timeCreated": CUSTODY["created"],
             "location": "US-EAST1",
+            "locationType": "region",
             "storageClass": "STANDARD",
             "iamConfiguration": {
                 "uniformBucketLevelAccess": {"enabled": True},
@@ -248,6 +249,7 @@ def cloud_data(clean: bool = False) -> dict[str, Any]:
         "cat": {
             "version": 4,
             "lineage": "synthetic",
+            "serial": 2,
             "outputs": {},
             "resources": resources,
         },
@@ -293,6 +295,10 @@ def test_backend_configuration(field: str) -> None:
         ("projects", "projectNumber", "000", "bucket controls"),
         ("buckets", "projectNumber", "000", "bucket controls"),
         ("buckets", "timeCreated", "different", "bucket controls"),
+        ("buckets", "objectRetention", {"mode": "Enabled"}, "bucket controls"),
+        ("buckets", "locationType", "multi-region", "bucket controls"),
+        ("buckets", "lifecycle", {"rule": [{}]}, "bucket controls"),
+        ("buckets", "encryption", {"defaultKmsKeyName": "other"}, "bucket controls"),
         ("buckets", "versioning", {"enabled": False}, "bucket controls"),
         (
             "buckets",
@@ -331,11 +337,34 @@ def test_storage_drift(
         gate.verify_backend(BACKEND, CUSTODY, PINS, clean=False, env={})
 
 
+def test_missing_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = cloud_data()
+    mock_reads(monkeypatch, data)
+    for field in ("versioning", "softDeletePolicy", "iamConfiguration"):
+        value = data["buckets"].pop(field)
+        with pytest.raises(gate.Refusal, match="bucket controls"):
+            gate.verify_backend(BACKEND, CUSTODY, PINS, clean=False, env={})
+        data["buckets"][field] = value
+    data["buckets"]["versioning"] = None
+    mock_reads(monkeypatch, data)
+    with pytest.raises(gate.Refusal, match="bucket controls"):
+        gate.verify_backend(BACKEND, CUSTODY, PINS, clean=False, env={})
+    incorrect: list[Any] = [{}, {**CUSTODY, "generation": 123}]
+    for invalid in incorrect:
+        with pytest.raises(gate.Refusal, match="backend"):
+            gate.verify_backend(BACKEND, invalid, PINS, clean=False, env={})
+
+
 def test_clean_state(monkeypatch: pytest.MonkeyPatch) -> None:
     data = cloud_data(True)
     mock_reads(monkeypatch, data)
     gate.verify_backend(BACKEND, CUSTODY, PINS, clean=True, env={})
-    data["cat"]["resources"][0]["instances"][0]["attributes"]["id"] = "wrong"
+    instances = data["cat"]["resources"][0]["instances"]
+    instances.append({})
+    with pytest.raises(gate.Refusal, match="state identity"):
+        gate.verify_backend(BACKEND, CUSTODY, PINS, clean=True, env={})
+    instances.pop()
+    instances[0]["attributes"]["id"] = "wrong"
     with pytest.raises(gate.Refusal, match="state identity"):
         gate.verify_backend(BACKEND, CUSTODY, PINS, clean=True, env={})
     data["cat"]["resources"] = []
@@ -367,7 +396,8 @@ def test_guard_before_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
             archive.writestr(
                 name if name.startswith(".") else f"tfconfig/m-/{name}", data
             )
-        for name in ("tfplan", "tfstate", "tfstate-prev", "tfconfig/modules.json"):
+        archive.writestr("tfstate", json.dumps(cloud_data()["cat"]))
+        for name in ("tfplan", "tfstate-prev", "tfconfig/modules.json"):
             archive.writestr(name, b"")
     pins.chmod(0o600)
     binary.chmod(0o600)
@@ -391,6 +421,12 @@ def test_guard_before_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     for variable in (
         "TF_LOG_PROVIDER",
         "TF_LOG_CORE",
+        "GOOGLE_COMPUTE_CUSTOM_ENDPOINT",
+        "GOOGLE_UNIVERSE_DOMAIN",
+        "CLOUDSDK_CORE_UNIVERSE_DOMAIN",
+        "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT",
+        "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT",
+        "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
         "CLOUDSDK_API_ENDPOINT_OVERRIDES_STORAGE",
         "GOOGLE_BACKEND_STORAGE_CUSTOM_ENDPOINT",
         "TF_REATTACH_PROVIDERS",
@@ -411,6 +447,18 @@ def test_guard_before_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(gate.Refusal, match="permissions"):
         gate.run()
     pins.chmod(0o600)
+    leftover = work / "errored.tfstate"
+    leftover.touch()
+    with pytest.raises(gate.Refusal, match="local state"):
+        gate.run()
+    leftover.unlink()
+    for field in ("serial", "lineage"):
+        with monkeypatch.context() as scoped:
+            wrong = cloud_data()
+            wrong["cat"][field] = 42 if field == "serial" else "different"
+            mock_reads(scoped, wrong)
+            with pytest.raises(gate.Refusal, match="plan state"):
+                gate.run()
     current = state / "development.tfstate"
     current.touch()
     with pytest.raises(gate.Refusal, match="local state"):

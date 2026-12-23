@@ -41,7 +41,11 @@ peering, as a separate reviewed change. Do not bypass the guard to fix drift.
    this backend or run from competing states. A local deployment needs a
    separately approved migration.
 3. Use Linux amd64 with verified Terraform 1.17.3, the committed
-   provider lock and a short-lived authenticated identity. Verify the
+   provider lock and a short-lived authenticated identity. Verify and
+   record the gcloud principal and the effective Terraform application
+   default identity independently. Require the same approved principal.
+   Use a clean, keyless environment with no credential or impersonation
+   overrides. Stop on any uncertainty. Verify the
    effective project independently of input values. Clear ambient settings,
    provider overrides, proxies, command injections, alternate endpoints,
    debug logging and saved credentials. Never put credentials in configuration,
@@ -49,10 +53,16 @@ peering, as a separate reviewed change. Do not bypass the guard to fix drift.
    terminal output as sensitive even if Terraform marks no values sensitive.
 4. Set `ROOT` to an absolute, private, owner-only directory and `CODE` to
    the trusted reviewed checkout. Restore both variables and the clean
-   environment in every new shell. Stop if state already exists for a first
-   import, or is missing for drift checks. Use only the files below. Never
+   environment in every new shell. Stop if state exists before first
+   initialization, or is missing for drift checks. Use only the files below. Never
    accept binaries from third parties or a different backend. The saved plan
    can embed backend settings which the JSON interface cannot authenticate.
+
+Before initialization, set `STATE_BUCKET` to the approved bucket name.
+Terraform can write an empty state during setup. Inspect all generations
+and locks at `development/v1` first. For initial adoption require an unused
+prefix, including no prior deleted generations. Stop on uncertain history,
+a missing expected state or another writer.
 
 ```bash
 (
@@ -68,13 +78,10 @@ peering, as a separate reviewed change. Do not bypass the guard to fix drift.
 )
 ```
 
-Set `STATE_BUCKET` to the approved bucket name before initialization.
-Terraform can initialize an empty remote state even during setup. Inspect
-all generations of `development/v1/default.tfstate` before initialization
-and after planning. For first adoption start with an unused prefix and
-verify the new empty state and lineage. Never treat missing state as
-evidence of an unused installation. Before every guard check, prepare
-`$ROOT/custody.json` independently with four strings, `bucket`,
+After initialization and again after planning, verify all generations,
+the new empty state and lineage. If the first state appears only at plan
+time, verify it before checking that plan. Before every guard check, prepare
+`$ROOT/custody.json` independently in mode 0600 with four strings, `bucket`,
 `project_number`, `created` (exact timeCreated from gcloud storage buckets
 describe with --raw --format=json) and `generation` (the approved current
 state generation). Refresh this pin only after verifying any state change
@@ -108,11 +115,23 @@ the field. Compare all six identities with the independent allowlist.
   echo "Private import directory $attempt"
   terraform plan -input=false -lock-timeout=30s \
     -var-file="$ROOT/inputs.tfvars.json" -out="$attempt/import.tfplan"
-  python3 "$CODE/tools/check_adoption.py" "$ROOT/inventory.json" "$attempt/import.tfplan"
+
 )
 ```
 
-Set `IMPORT_DIR` to the exact recorded attempt directory. Record the resulting binary SHA-256 with the reviewed commit, inventory,
+Set `IMPORT_DIR` to the exact recorded attempt directory. Verify the
+current state generation and prepare the custody file before continuing.
+
+```bash
+(
+  set -eu
+  umask 077
+  cd "$ROOT/work"
+  python3 "$CODE/tools/check_adoption.py" "$ROOT/inventory.json" "${IMPORT_DIR:?}/import.tfplan"
+)
+```
+
+Record the resulting binary SHA-256 with the reviewed commit, inventory,
 backend location, operator and scope. Check approval, identity, live
 inventory and freshness again before using that recorded digest. A new
 plan requires a new review. The [guard](../tools/check_adoption.py)
@@ -124,7 +143,8 @@ cloud state outside the checks below. Use only locally generated, trusted plans.
 The guard uses the authenticated gcloud CLI for read-only project, bucket
 and exact state generation checks. Verify that gcloud and Terraform use
 the same intended principal, project and default service endpoints. The
-guard compares the initialized backend, storage controls and state contents.
+guard compares the initialized backend, storage controls, state contents
+and the archived state lineage and serial.
 It cannot prove access isolation or authenticate the backend embedded in
 the saved binary. Never accept a plan from another workspace. Hold the
 external writer freeze through apply and recheck all generations afterward.
@@ -142,6 +162,8 @@ Terraform checks the state serial and lineage under its own lock.
 
 ## Verify, recover and monitor
 
+After import have the custodian verify the new state and update
+`generation` in `custody.json` before either clean check.
 Check `terraform state list` and compare every ID privately. Protect and
 back up the state immediately. Repeat the following twice after import
 and before any later change. Require exit 0 and six matching no-ops.
@@ -178,7 +200,8 @@ all six IDs, zero additions or removals from state, no other objects and
 zero infrastructure actions. Bind that binary digest and the approved
 metadata delta to the decision. Have the state custodian verify the digest
 and apply only that saved refresh under exclusive lock, outside the
-one-time import command. Back up the result and repeat both clean checks.
+one-time import command. Back up the result and have the custodian verify and update the
+generation pin in `custody.json` before repeating both clean checks.
 This procedure never authorizes a normal update.
 
 The adoption guard deliberately rejects refresh-only reconciliation.
@@ -215,6 +238,8 @@ applying it in the same exclusive workspace.
 
 ### Interrupted adoption
 
+Preserve any `errored.tfstate` as private evidence for custodian
+reconciliation. It can contain newer state than the bucket.
 If import started, preserve its private diagnostic even if the command
 reported failure. After an interruption stop all writers, preserve the current files and
 check locks, state lineage, serial, addresses and cloud inventory. Never
@@ -222,7 +247,8 @@ blindly retry, force unlock, push state, apply a partial import or destroy
 resources. Reconcile partial records with the state custodian. To recover
 a first import without a backup, confirm no active operation or lock,
 verify all six live resources remain unchanged and establish that only
-state objects were written. If the state is complete, run both clean checks.
+state objects were written. If the state is complete, verify and update the
+generation pin with the custodian and run both clean checks.
 If partial, have the custodian preserve the workspace, remote generations
 and backups. Stop until a separately approved reconciliation establishes
 one authoritative state. Never restart against a partial or emptied prefix. Stop if any fact is uncertain. For lost state after

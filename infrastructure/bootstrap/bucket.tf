@@ -19,6 +19,16 @@ variable "bucket" {
     created        = string
     labels         = map(string)
   })
+  validation {
+    condition = (
+      can(regex("^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$", var.bucket.name)) &&
+      can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]$", var.bucket.project)) &&
+      can(regex("^[a-z]+-[a-z]+[0-9]+$", var.bucket.region)) &&
+      can(regex("^[0-9]+$", var.bucket.project_number)) &&
+      can(timecmp(var.bucket.created, var.bucket.created))
+    )
+    error_message = "Check the dedicated bucket name, project ID, region, numeric project number and RFC 3339 creation time."
+  }
 }
 
 provider "google" {
@@ -51,7 +61,7 @@ resource "google_storage_bucket" "state" {
   lifecycle {
     prevent_destroy = true
     postcondition {
-      condition     = tostring(self.project_number) == var.bucket.project_number && self.time_created == var.bucket.created
+      condition     = tostring(self.project_number) == var.bucket.project_number && timecmp(self.time_created, var.bucket.created) == 0
       error_message = "Verify the project number and original bucket creation time."
     }
   }

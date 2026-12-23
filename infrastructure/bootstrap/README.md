@@ -12,11 +12,16 @@ Never store the bucket's own state in that bucket. Neither root grants IAM.
 
 1. Confirm the authenticated principal, project ID and number, region,
    dedicated ownership, creation event and timestamp with the owner.
+   This guard requires the same project and region as the six development
+   resources. Names must be 3 to 63 lowercase letters, digits or hyphens
+   with alphanumeric first and last characters. Check these limits before
+   provisioning. A separate project requires a design change and approval.
    Obtain separate authority to create a bucket if needed. Create it once
    outside these roots with regional Standard storage, uniform access,
    enforced public access prevention, Google-managed encryption, object
    versioning and seven-day soft delete. Do not set default object holds
-   or bucket retention that would prevent releasing locks. Re-read all
+   or bucket retention that would prevent releasing locks. Forbid lifecycle
+   rules and default customer-managed keys. Re-read all
    settings and the creation record. Stop on unknowns or competing owners.
 2. Review bucket bindings, project convenience grants, service agents,
    group membership, impersonation, project and ancestor policies and any
@@ -26,8 +31,8 @@ Never store the bucket's own state in that bucket. Neither root grants IAM.
    members. Bucket policy alone cannot remove inherited grants. Require
    verified allow and denial evidence for all relevant identities.
    If shared access remains, keep the bucket empty except for explicitly
-   approved disposable checks. Use an approved isolated boundary or obtain
-   separate access decisions. Never change shared IAM as part of bootstrap.
+   approved disposable checks. Stop until project administrators
+   can prove isolation in this project or a revised design is approved. Never change shared IAM as part of bootstrap.
 3. Identify the state custodian and recovery operator. Document exclusive
    writer control and recovery approvals. Separate bucket administration
    from routine state use. No workload, CI or unrelated client access.
@@ -37,7 +42,9 @@ Never store the bucket's own state in that bucket. Neither root grants IAM.
 ## Adopt the bucket separately
 
 Only after explicit approval and the checks above, use a fresh, owner-only
-directory on the custodian's approved durable encrypted storage. Confirm
+directory on the custodian's approved durable encrypted storage.
+Set `umask 077`, use mode 0600 for files, and apply the parent's clean
+environment and independent identity checks before any command. Confirm
 no previous state or competing management. Use the same verified Linux
 amd64 Terraform and provider lock as the parent. Copy only `bucket.tf` from
 this directory and `.terraform.lock.hcl` from its parent. Keep the default
@@ -46,12 +53,14 @@ up the state separately after every change.
 
 Supply an owner-only variable file containing one `bucket` object with
 the name, project, project_number (string), region, created (exact provider
-time_created string) and labels from the independently verified inventory.
+time_created instant in RFC 3339, for example
+`2026-01-01T10:00:00Z`) and labels from the independently verified inventory.
 Run `terraform init -input=false -lockfile=readonly` and `terraform validate`.
 Generate a fresh saved import plan with that file. Inspect its complete
 JSON privately and compare creation time, location, labels and project
 number with the original inventory. This differs from the parent guard's
-raw CLI timestamp format. Require a single no-op import of
+raw CLI timestamp format. Convert the independent creation timestamp to
+UTC, retaining fractional seconds. Stop if provider precision disagrees. Require a single no-op import of
 `google_storage_bucket.state`, successful checks, no drift, no other
 resources or side effects and zero creates, updates, deletes or replacements.
 Stop for any mismatch. The six-resource guard rejects this separate root.

@@ -167,7 +167,7 @@ def check(plan: dict[str, Any], pins: dict[str, str], *, clean: bool) -> None:
     require(not pending)
 
 
-def verify_source(saved: Path) -> None:
+def verify_source(saved: Path) -> dict[str, Any]:
     # The archive layout is specific to the pinned CLI. Reject new layouts.
     source = Path(__file__).resolve().parents[1] / "infrastructure"
     files = {
@@ -190,6 +190,9 @@ def verify_source(saved: Path) -> None:
                 == Path(name).read_bytes(),
                 "reviewed source",
             )
+        # Terraform 1.17.3 keeps the backend snapshot metadata here.
+        # The tfstate-prev member can have an empty lineage and serial zero.
+        return dict(json.loads(archive.read("tfstate")))
 
 
 PREFIX = "development/v1"
@@ -202,17 +205,25 @@ def verify_backend(
     *,
     clean: bool,
     env: dict[str, str],
-) -> None:
+) -> dict[str, Any]:
     """Check a separately authorized bucket and exact state revision before use."""
+    require(
+        isinstance(custody, dict)
+        and set(custody) == {"bucket", "project_number", "created", "generation"}
+        and all(isinstance(v, str) and v.strip() for v in custody.values())
+        and re.fullmatch(r"[0-9]+", custody["project_number"]) is not None
+        and isinstance(backend, dict)
+        and isinstance(backend.get("config"), dict),
+        "backend",
+    )
     bucket = custody["bucket"]
     generation = custody["generation"]
     require(
-        set(custody) == {"bucket", "project_number", "created", "generation"}
-        and re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", bucket) is not None
+        re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", bucket) is not None
         and generation.isascii()
         and generation.isdecimal()
         and re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", pins["project"]) is not None
-        and backend["type"] == "gcs"
+        and backend.get("type") == "gcs"
         and {k: v for k, v in backend["config"].items() if v is not None}
         == {"bucket": bucket, "prefix": PREFIX},
         "backend",
@@ -234,49 +245,77 @@ def verify_backend(
     project = read("projects", "describe", pins["project"], "--format=json")
     uri = urlunsplit(("gs", bucket, "", "", ""))
     meta = read("storage", "buckets", "describe", uri, "--raw", "--format=json")
-    iam = meta["iamConfiguration"]
+
+    def nested(data: dict[str, Any], key: str) -> dict[str, Any]:
+        value = data.get(key)
+        if not isinstance(value, dict):
+            raise Refusal("bucket controls")
+        return dict(value)
+
+    iam = nested(meta, "iamConfiguration")
     require(
-        project["projectId"] == pins["project"]
-        and project["projectNumber"]
+        project.get("projectId") == pins["project"]
+        and str(project.get("projectNumber"))
         == custody["project_number"]
-        == meta["projectNumber"]
-        and meta["name"] == bucket
-        and meta["timeCreated"] == custody["created"]
-        and meta["location"] == pins["region"].upper()
-        and meta["storageClass"] == "STANDARD"
-        and iam["uniformBucketLevelAccess"]["enabled"] is True
-        and iam["publicAccessPrevention"] == "enforced"
-        and meta["versioning"]["enabled"] is True
-        and str(meta["softDeletePolicy"]["retentionDurationSeconds"]) == "604800"
+        == str(meta.get("projectNumber"))
+        and meta.get("name") == bucket
+        and meta.get("timeCreated") == custody["created"]
+        and meta.get("location") == pins["region"].upper()
+        and meta.get("storageClass") == "STANDARD"
+        and nested(iam, "uniformBucketLevelAccess").get("enabled") is True
+        and iam.get("publicAccessPrevention") == "enforced"
+        and nested(meta, "versioning").get("enabled") is True
+        and str(nested(meta, "softDeletePolicy").get("retentionDurationSeconds"))
+        == "604800"
+        and meta.get("locationType") == "region"
+        and not meta.get("objectRetention")
+        and not meta.get("lifecycle")
+        and not meta.get("encryption")
         and not meta.get("retentionPolicy")
         and not meta.get("defaultEventBasedHold"),
         "bucket controls",
     )
     path = f"{uri}/{PREFIX}/default.tfstate"
     info = read("storage", "objects", "describe", path, "--raw", "--format=json")
-    require(str(info["generation"]) == generation, "state generation")
+    require(str(info.get("generation")) == generation, "state generation")
     current = read("storage", "cat", path + "#" + generation)
     expected = inventory(pins) if clean else {}
-    records = current["resources"]
+    records = current.get("resources")
     require(
-        current["version"] == 4
+        current.get("version") == 4
+        and isinstance(current.get("lineage"), str)
         and current["lineage"]
-        and not current["outputs"]
-        and len(records) == len(expected)
-        and {r["type"] + "." + r["name"] for r in records} == set(expected),
+        and type(current.get("serial")) is int
+        and current.get("outputs") == {}
+        and isinstance(records, list)
+        and len(records) == len(expected),
         "state presence",
     )
-    for record in records:
-        values = expected[record["type"] + "." + record["name"]]
-        (instance,) = record["instances"]
+    for record in current["resources"]:
         require(
-            record["mode"] == "managed"
+            isinstance(record, dict)
+            and record.get("mode") == "managed"
             and "module" not in record
-            and "deposed" not in instance
-            and "index_key" not in instance
-            and all(str(instance["attributes"][k]) == v for k, v in values.items()),
+            and isinstance(record.get("instances"), list)
+            and len(record["instances"]) == 1,
             "state identity",
         )
+        address = f"{record.get('type')}.{record.get('name')}"
+        require(address in expected, "state identity")
+        values = expected.pop(address)
+        instance = record["instances"][0]
+        require(
+            isinstance(instance, dict)
+            and "deposed" not in instance
+            and "index_key" not in instance
+            and isinstance(instance.get("attributes"), dict)
+            and all(
+                k in instance["attributes"] and str(instance["attributes"][k]) == v
+                for k, v in values.items()
+            ),
+            "state identity",
+        )
+    return current
 
 
 def run() -> None:
@@ -301,13 +340,22 @@ def run() -> None:
                     "TF_LOG",
                     "CLOUDSDK_API_ENDPOINT_OVERRIDES_",
                     "GOOGLE_BACKEND_",
-                    "GOOGLE_STORAGE_CUSTOM_ENDPOINT",
-                    "GOOGLE_CLOUD_STORAGE_CUSTOM_ENDPOINT",
+                    "GOOGLE_CREDENTIALS",
+                    "GOOGLE_APPLICATION_CREDENTIALS",
+                    "GOOGLE_CLOUD_KEYFILE_JSON",
+                    "GCLOUD_KEYFILE_JSON",
+                    "GOOGLE_OAUTH_ACCESS_TOKEN",
+                    "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT",
+                    "CLOUDSDK_AUTH_",
+                    "CLOUDSDK_CORE_ACCOUNT",
+                    "GOOGLE_UNIVERSE_DOMAIN",
+                    "CLOUDSDK_CORE_UNIVERSE_DOMAIN",
                     "STORAGE_EMULATOR_HOST",
                     "GOOGLE_ENCRYPTION_KEY",
                     "GOOGLE_KMS_ENCRYPTION_KEY",
                 )
             )
+            or (k.startswith("GOOGLE_") and k.endswith("_CUSTOM_ENDPOINT"))
             for k in os.environ
         ),
         "environment",
@@ -341,6 +389,7 @@ def run() -> None:
     custody = cwd.parent / "custody.json"
     for path in (
         cwd / "terraform.tfstate",
+        cwd / "errored.tfstate",
         cwd.parent / "state" / "development.tfstate",
     ):
         require(not path.is_symlink() and not path.exists(), "local state")
@@ -365,7 +414,7 @@ def run() -> None:
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
         saved = Path(temp) / "saved.tfplan"
         saved.write_bytes(payload)
-        verify_source(saved)
+        snapshot = verify_source(saved)
         data = subprocess.check_output(
             ["terraform", "show", "-json", str(saved)],
             stderr=subprocess.DEVNULL,
@@ -374,8 +423,14 @@ def run() -> None:
         check(json.loads(data), pins, clean=args.clean)
         if args.adopt is not None:
             require(digest == args.adopt, "binary digest")
-        verify_backend(
+        current = verify_backend(
             backend, json.loads(custody.read_text()), pins, clean=args.clean, env=env
+        )
+        require(
+            current["lineage"] == snapshot.get("lineage")
+            and type(current["serial"]) is int
+            and current["serial"] == snapshot.get("serial"),
+            "plan state",
         )
         if args.adopt is not None:
             with tempfile.NamedTemporaryFile(
@@ -424,6 +479,7 @@ if __name__ == "__main__":
     except subprocess.CalledProcessError:
         raise SystemExit("Terraform could not inspect the saved plan.") from None
     except (
+        AttributeError,
         BadZipFile,
         OSError,
         ValueError,
