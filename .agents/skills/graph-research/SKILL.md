@@ -34,14 +34,15 @@ Batch uses the same pinned reference on submission and recovery.
 Rehearse the [Batch handoff](../batch-handoff/SKILL.md) offline with
 synthetic records. The tool cannot submit jobs or settle charges.
 
-Before dispatch, use [protected accounting](../../../docs/authority.md)
-to verify independent limits against settled usage and outstanding
-reservations. Reserve the maximum for each attempt, including retries
-and model sessions with delegates. Bound resources and wall time.
+Before dispatch, have the independent accountant use
+[protected accounting](../../../docs/authority.md) to check limits against
+settled usage and outstanding reservations and reserve the maximum for
+each attempt, including retries and model sessions with delegates.
+Bound resources and wall time.
 
-- Acquire an expiring single-writer lease. Condition
-  [checkpoint writes](../../../docs/checkpoint-storage.md) on storage
-  generation and reject stale holders at dispatch.
+- Acquire an expiring single-writer lease through the trusted broker.
+  The broker must condition [checkpoint writes](../../../docs/checkpoint-storage.md)
+  on storage generation and reject stale holders at dispatch.
 - Persist a unique attempt token first. Include it in Slurm job metadata and
   save the assigned ID on receipt. For a separate Google Cloud Batch recovery
   test, save the intended job ID before submission.
@@ -97,9 +98,11 @@ descendants, recomputed consensus, a deterministic validation report and a
 checksummed manifest. Require restoration and query checks from immutable
 artifacts without upstream access. Readers use only authorized named
 snapshots through the SDK. Keep working tables private.
-Use the [offline export and restore guide](../../../docs/export.md) and
-the [restricted publication rehearsal](../../../docs/promotion.md) to
-check a synthetic request.
+
+For a synthetic request, [freeze a snapshot](../../../docs/snapshots.md)
+and [compute consensus](../../../docs/consensus.md) before rehearsing
+[offline export and restore](../../../docs/export.md) and
+[restricted publication](../../../docs/promotion.md).
 
 Only the restricted publisher may promote after rechecking current rights,
 budget, reviews, integrity and independent authorization for that digest
