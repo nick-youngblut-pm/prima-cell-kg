@@ -32,7 +32,8 @@ The [protected accounting](docs/authority.md), private database, development
 provisioning and restore grant tests run only in GitHub Actions. A local
 pass skips ledger, role selection, maintenance access and reader grant
 checks. The [development bootstrap](development/README.md#restricted-database-script)
-remains blocked on Cloud SQL even if CI passes.
+requires independent Cloud SQL verification even if both synthetic
+bootstrap modes pass.
 
 Use a disposable local database only. Tests may change schema and roles.
 On an isolated development machine with Docker, start PostgreSQL 16 and

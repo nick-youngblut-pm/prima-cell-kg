@@ -99,12 +99,15 @@ def development_plan(
     if owner_pin.samefile(settings):
         raise ValueError("Independent owner pin required")
     try:
-        pin = _fields(
-            tomllib.loads(owner_pin.read_text()),
+        pin = tomllib.loads(owner_pin.read_text())
+        pin.setdefault("allow_postgres_creator", False)
+        _fields(
+            pin,
             {
                 "development_project",
                 "iam_marker",
                 "administrator",
+                "allow_postgres_creator",
                 "roles",
                 "revisions",
                 "models",
@@ -117,6 +120,9 @@ def development_plan(
     project = _name(pin["development_project"], _PROJECT)
     if pin["iam_marker"] not in ("", "cloudsqliamserviceaccount"):
         raise ValueError("Unsupported IAM marker")
+    allow_creator = pin["allow_postgres_creator"]
+    if type(allow_creator) is not bool or (allow_creator and not pin["iam_marker"]):
+        raise ValueError("Invalid development creator policy")
     if config.get("environment") != "development" or any(
         _name(value, _PROJECT) != project
         for value in (config.get("project"), effective_project, resource_project)
@@ -234,6 +240,7 @@ def development_plan(
             "databases": databases,
             "revisions": revisions,
             "administrator": logins["administrator"],
+            "allow_postgres_creator": allow_creator,
             "roles": roles,
             "iam_marker": pin["iam_marker"],
             "principals": {duty: logins[duty] for duty in _AUTHORITY},

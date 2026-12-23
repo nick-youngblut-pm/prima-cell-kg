@@ -29,6 +29,26 @@ def _require_idle(db: Database) -> None:
         raise ValueError("Idle session required")
 
 
+# PostgreSQL 16 BOOTSTRAP_SUPERUSERID, independent of the initdb username.
+_BOOTSTRAP = 10
+
+
+@dataclass(frozen=True)
+class VerifiedPostgres:
+    """Independent instance and creation records supplied by the trusted launcher.
+
+    Database catalogs cannot establish provider provenance or historical creation.
+    Never construct this evidence from the session being checked.
+    """
+
+    connection_name: str
+    approved_digest: str
+    postgres_oid: int
+    bootstrap_name: str
+    administrator_oid: int
+    role_oids: dict[str, int]
+
+
 @dataclass(frozen=True)
 class Target:
     """Construct in a trusted launcher for each step, using fresh owner metadata."""
@@ -40,6 +60,7 @@ class Target:
     resource_project: str
     connection_name: str
     tier: str
+    verified_postgres: VerifiedPostgres | None = None
 
     @property
     def physical(self) -> str:
@@ -59,7 +80,37 @@ class Target:
             or self.approved_digest != plan_digest(plan)
         ):
             raise ValueError("Unapproved database target")
+        evidence = self.verified_postgres
+        if config["allow_postgres_creator"]:
+            if (
+                not isinstance(evidence, VerifiedPostgres)
+                or evidence.connection_name != self.connection_name
+                or evidence.approved_digest != self.approved_digest
+                or not isinstance(evidence.role_oids, dict)
+                or evidence.role_oids.keys() != config["roles"].keys()
+            ):
+                raise PermissionError("Verified postgres creator records required")
+        elif evidence is not None:
+            raise PermissionError("Development creator exception disabled")
         return config
+
+    def _preflight(
+        self, db: Database, config: dict[str, Any], maintenance: bool
+    ) -> str:
+        database = "postgres" if maintenance else config["databases"][self.physical]
+        login = config["administrator"]
+        db.execute("SET LOCAL search_path = pg_catalog, public, pg_temp")
+        _identity(db, database, login, login)
+        _administration(db, config, maintenance, self.verified_postgres)
+        return str(database)
+
+    def verify_bootstrap(self, db: Database, *, maintenance: bool) -> None:
+        """Read-only check of the approved role graph, repeated by every operation."""
+        _require_idle(db)
+        config = self._config()
+        with db.transaction():
+            db.execute("SET TRANSACTION READ ONLY")
+            self._preflight(db, config, maintenance)
 
     @contextmanager
     def _selected(
@@ -75,13 +126,10 @@ class Target:
         config = self._config()
         login = config["administrator"]
         role = config["roles"]["provisioner" if provisioner else HISTORIES[self.tier]]
-        database = "postgres" if maintenance else config["databases"][self.physical]
         switched = False
         try:
             with db.transaction():
-                db.execute("SET LOCAL search_path = pg_catalog, public, pg_temp")
-                _identity(db, database, login, login)
-                _administration(db, config, maintenance)
+                database = self._preflight(db, config, maintenance)
                 command = "SET ROLE {}" if across_transactions else "SET LOCAL ROLE {}"
                 db.execute(sql.SQL(command).format(sql.Identifier(role)))
                 switched = True
@@ -337,32 +385,87 @@ def _identity(db: Database, database: str, login: str, role: str) -> None:
         raise PermissionError("Unexpected database or administrator")
 
 
-def _administration(db: Database, config: dict[str, Any], maintenance: bool) -> None:
+def _verify_creator(
+    db: Database,
+    evidence: VerifiedPostgres,
+    identities: dict[str, int],
+) -> None:
+    """Match the independent record to a distinct non-superuser and bootstrap."""
+    if db.info.server_version // 10000 != 16:
+        raise PermissionError("PostgreSQL 16 required for creator exception")
+    expected = {**evidence.role_oids, "administrator": evidence.administrator_oid}
+    if (
+        any(type(oid) is not int for oid in (*expected.values(), evidence.postgres_oid))
+        or identities != expected
+    ):
+        raise PermissionError("Unexpected administrator or owner identity")
+    row = db.execute(
+        """SELECT creator.oid, bootstrap.rolname
+           FROM pg_roles creator, pg_roles bootstrap, pg_roles provider
+           WHERE creator.rolname='postgres' AND creator.oid<>bootstrap.oid
+             AND creator.rolcanlogin AND creator.rolcreatedb AND creator.rolcreaterole
+             AND NOT (creator.rolsuper OR creator.rolreplication OR creator.rolbypassrls)
+             AND bootstrap.oid=%s AND bootstrap.rolsuper
+             AND provider.rolname='cloudsqlsuperuser'
+             AND NOT (provider.rolcanlogin OR provider.rolsuper OR provider.rolreplication
+                      OR provider.rolbypassrls OR provider.rolcreatedb OR provider.rolcreaterole)
+             AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=provider.oid)""",
+        (_BOOTSTRAP,),
+    ).fetchone()
+    if row != (evidence.postgres_oid, evidence.bootstrap_name):
+        raise PermissionError("Unexpected postgres creator or bootstrap identity")
+
+
+def _administration(
+    db: Database,
+    config: dict[str, Any],
+    maintenance: bool,
+    evidence: VerifiedPostgres | None,
+) -> None:
     """Check all four roles and both directions of membership before switching."""
     login = config["administrator"]
     roles = config["roles"]
     owners = list(roles.values())
     rows = db.execute(
-        """SELECT rolname, rolcanlogin, rolcreatedb FROM pg_roles
-           WHERE rolname=ANY(%s) AND NOT
-           (rolsuper OR rolcreaterole OR rolreplication OR rolbypassrls)""",
-        ([login, *owners],),
+        """SELECT rolname, oid FROM pg_roles
+           WHERE rolname=ANY(%s) AND rolcanlogin=(rolname=%s) AND rolcreatedb=(rolname=%s)
+             AND NOT (rolsuper OR rolcreaterole OR rolreplication OR rolbypassrls)""",
+        ([login, *owners], login, roles["provisioner"]),
     ).fetchall()
-    if set(rows) != {
-        (login, True, False),
-        *((role, False, role == roles["provisioner"]) for role in owners),
-    }:
+    ids = {str(name): oid for name, oid in rows if type(oid) is int}
+    if ids.keys() != {login, *owners}:
         raise PermissionError("Unexpected administrator attributes")
+
+    # Compare every row including grantor and multiplicity. Only postgres may
+    # retain creator ADMIN, and only on the four roles in the approved plan.
+    audited = owners.copy()
+    grantors = list(ids.values())
+    grantor = _BOOTSTRAP
+    if evidence is not None:
+        identities = {duty: ids[name] for duty, name in roles.items()}
+        _verify_creator(db, evidence, identities | {"administrator": ids[login]})
+        audited.extend(("postgres", login))
+        grantor = evidence.postgres_oid
+        grantors.append(grantor)
     memberships = db.execute(
-        """SELECT g.rolname, r.rolname, m.inherit_option, m.set_option, m.admin_option
+        """SELECT g.rolname, r.rolname, m.grantor, m.admin_option, m.set_option, m.inherit_option
            FROM pg_auth_members m JOIN pg_roles g ON m.roleid=g.oid
            JOIN pg_roles r ON m.member=r.oid
-           WHERE g.rolname=ANY(%s) OR r.rolname=ANY(%s)""",
-        (owners, owners),
+           WHERE g.rolname=ANY(%s) OR r.rolname=ANY(%s) OR m.grantor=ANY(%s::oid[])""",
+        (audited, audited, grantors),
     ).fetchall()
-    if sorted(memberships) != sorted(
-        (role, login, False, True, False) for role in owners
-    ):
+    expected = [(role, login, grantor, False, True, False) for role in owners]
+    if evidence is not None:
+        expected.extend(
+            (role, "postgres", _BOOTSTRAP, True, False, False) for role in owners
+        )
+        expected.extend(
+            [
+                ("cloudsqlsuperuser", "postgres", _BOOTSTRAP, False, True, True),
+                (config["iam_marker"], login, _BOOTSTRAP, False, True, True),
+            ]
+        )
+    if sorted(memberships) != sorted(expected):
         raise PermissionError("Unexpected owner membership")
     _membership(db, login, config["iam_marker"], owners)
     if db.execute(

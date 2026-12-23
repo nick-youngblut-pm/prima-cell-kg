@@ -27,6 +27,7 @@ from tests.test_evidence_review_postgres import Sessions
 pytestmark = ledger.pytestmark
 settings = dev.settings
 pin = dev.pin
+creator_dsn = dev.creator_dsn
 
 
 @contextmanager
@@ -76,13 +77,26 @@ def _as_protected(target: Target, db: Database, query: str | sql.Composed) -> No
         db.execute(query)
 
 
-def test_closed_until_exact_grants(settings: Path, pin: Path) -> None:
+@pytest.mark.parametrize("creator", [False, True])
+def test_closed_until_exact_grants(
+    settings: Path,
+    pin: Path,
+    creator: bool,
+    creator_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if creator:
+        monkeypatch.setenv("TEST_DATABASE_URL", creator_dsn)
+        dev.opt_in(pin)
     logins = dev.expected_logins(settings)
     admins = dev.plan(settings, pin)["sql"]["roles"]
     identities = (
         logins
         | admins
-        | {"administrator": dev.plan(settings, pin)["sql"]["administrator"]}
+        | {
+            "administrator": dev.plan(settings, pin)["sql"]["administrator"],
+            "postgres": "postgres",
+        }
     )
     with _closed(settings, pin) as (target, owner):
         with pytest.raises(PermissionError, match="enrollment"):
@@ -179,6 +193,7 @@ def test_closed_until_exact_grants(settings: Path, pin: Path) -> None:
                     "provisioner",
                     "serving",
                     "administrator",
+                    *(["postgres"] if creator else []),
                     "approver",
                     "admission",
                     "publication",

@@ -5,7 +5,7 @@ owner review. The separate restricted script changes databases only when
 called with administrator sessions. No deployment is authorized. Synthetic
 success says nothing about cloud access, spend authority or production.
 Production needs independent configuration and approval.
-**Cloud SQL bootstrap is blocked even for empty, closed databases.**
+**Cloud SQL bootstrap is unverified. Keep even empty setup on hold.**
 See the [role requirements](#restricted-database-script) before planning setup.
 
 ## Build the private plan
@@ -154,20 +154,57 @@ the keyless identity, `sql.administrator` against its IAM database login
 and `sql.roles` against the NOLOGIN inventory. Discard old plans and
 obtain new approval before any change.
 
-**Cloud SQL bootstrap is blocked.** [PostgreSQL 16](https://www.postgresql.org/docs/16/role-attributes.html)
-automatically grants a non-superuser creator ADMIN on each role it creates.
-The creator cannot remove that membership. Its [downstream grants](https://www.postgresql.org/docs/16/sql-grant.html)
-depend on keeping ADMIN. Our exact membership check rejects the extra
-member, even with SET and INHERIT disabled. A true superuser can create
-the required graph in disposable CI. [Cloud SQL](https://docs.cloud.google.com/sql/docs/postgres/users)
-does not give customers superuser access, including through `postgres`.
-No supported customer bootstrap has been verified. Stop before role or
-database creation, including closed setup. Require a separately approved
-and demonstrated provider solution before considering the steps below.
+### Choose the development bootstrap policy
 
-**Synthetic CI only.** The administrative login needs ordinary LOGIN only.
-It must own no database or application objects. A CI superuser establishes
-the following state after creating a synthetic login.
+**Strict by default.** Omit the top-level `allow_postgres_creator` field
+or leave it false. The plan includes `sql.allow_postgres_creator` in the
+approved digest. Each owner role has just one member, the administrator,
+with SET only. A bootstrap superuser grants these memberships in CI.
+Any extra creator membership stops the operation.
+
+**Development opt-in.** [PostgreSQL 16](https://www.postgresql.org/docs/16/role-attributes.html)
+automatically grants ADMIN on a new role to its non-superuser creator.
+The creator cannot remove that membership. The [grants it issues](https://www.postgresql.org/docs/16/sql-grant.html)
+depend on keeping ADMIN. For a separately approved development instance
+only, set `allow_postgres_creator = true` and
+`iam_marker = "cloudsqliamserviceaccount"` in the owner pin and obtain
+fresh plan approval. Never accept this setting from workload configuration.
+
+The only permitted creator is the verified built-in [Cloud SQL `postgres`
+login](https://docs.cloud.google.com/sql/docs/postgres/users). It must have
+LOGIN, CREATEROLE and CREATEDB and lack SUPERUSER, REPLICATION and BYPASSRLS.
+**This creator can regrant the roles, including to itself.** SET and INHERIT
+are initially disabled on its owner memberships. Anyone controlling this
+login can change that, so protect and audit it as a trusted DBA. Never give
+its credentials or session to the launcher, workloads or SDK. The owner
+may act as temporary development DBA only. No production, review, accounting
+or release exception follows.
+
+Verify every membership involving the creator, administrator or four
+owners as role, member or grantor. The opt-in expects exactly ten rows.
+
+| Role granted | Member | Grantor | ADMIN | SET | INHERIT |
+| --- | --- | --- | --- | --- | --- |
+| Each of four NOLOGIN owners | `postgres` | Bootstrap | Yes | No | No |
+| Each of four NOLOGIN owners | Keyless administrator login | `postgres` | No | Yes | No |
+| `cloudsqlsuperuser` | `postgres` | Bootstrap | No | Yes | Yes |
+| `cloudsqliamserviceaccount` | Keyless administrator login | Bootstrap | No | Yes | Yes |
+
+Bootstrap means the distinct superuser at [PostgreSQL 16 OID 10](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/include/catalog/pg_authid.dat)
+with its independently verified name. Assume both provider groups have
+NOLOGIN, no elevated role attributes and no onward memberships. Check
+the IAM marker restrictions above. These grantors, flags, provider roles
+and catalog visibility are **unverified Cloud SQL assumptions**. Hold on
+any discrepancy, missing record or inability to inspect. Never modify
+provider roles or infer actual grants from the configuration.
+
+**Synthetic illustration.** Only the provisioner has CREATEDB among
+the four owners. The administrative login and the working, protected and
+serving owners must all lack CREATEDB. Forbid SUPERUSER,
+CREATEROLE, REPLICATION and BYPASSRLS for all five. The administrator
+must own no application objects or databases. In CI a separate bootstrap
+superuser supplies the strict grants. The opt-in test instead uses a
+synthetic non-superuser named `postgres` to execute these statements.
 
 ```sql
 CREATE ROLE app_provisioner NOLOGIN CREATEDB;
@@ -178,15 +215,27 @@ GRANT app_provisioner, app_working, app_protected, app_serving
     TO "test-admin@example-test.iam" WITH INHERIT FALSE, SET TRUE, ADMIN FALSE;
 ```
 
-Only the provisioner may have CREATEDB. Forbid SUPERUSER, CREATEROLE,
-REPLICATION and BYPASSRLS for all five. Inspect both directions in
-`pg_auth_members`. Each NOLOGIN role has exactly one member and belongs
-to no other role. Hold if provider defaults require extra
-privileges or if the marker does not pass inspection. Never change provider
-roles or relax these checks. Neither the script nor infrastructure setup
-creates these PostgreSQL roles or manages their memberships.
+### Verify before database changes
 
-### Requirements if bootstrap becomes possible
+The script does not create roles or repair memberships. Before any real
+role creation, require separate authorization and verification of the
+instance, built-in identities, initial grants and audit trail. After
+creation, reconcile the creation events, role names, OIDs and grantors with
+the approved change record. Confirm the grants came from that built-in
+creator, with no role replacement or intervening regrant. Names and current
+catalog rows alone cannot prove this history. Keep authenticated evidence
+and independent signoffs outside the launcher and checkout.
+
+For the opt-in only, the trusted launcher supplies a fresh
+`verified_postgres` argument to `Target` on each call. Use
+`prima_cell_kg.provision.VerifiedPostgres` with the verified
+`connection_name`, `approved_digest`, `postgres_oid`, `bootstrap_name`,
+`administrator_oid` and `role_oids`. The latter maps exactly
+`provisioner`, `working`, `protected` and `serving` to integer OIDs in
+any order. Never populate these records from the session being checked.
+The object carries trusted inputs and cannot authenticate them. Omit
+it in strict mode. Evidence for another instance, digest or identity
+must never be reused.
 
 Approve and verify a dedicated
 [Cloud SQL Auth Proxy v2](https://docs.cloud.google.com/sql/docs/postgres/connect-auth-proxy)
@@ -235,7 +284,9 @@ step, target, time and result in restricted audit evidence.
 1. For the private database use the `working` step once. For each reader
    use its own step once. Only during creation may the bootstrap DBA grant
    `GRANT CONNECT ON DATABASE postgres TO "test-admin@example-test.iam"`.
-   Call `create_empty(admin)` on an idle autocommit connection to `postgres`.
+   From the keyless login on `postgres`, run the read-only
+   `target.verify_bootstrap(admin, maintenance=True)`. Close the session.
+   Call `create_empty(admin)` on a fresh idle autocommit connection to `postgres`.
    The provisioner owns the new database, removes PUBLIC access and gives
    the login plain CONNECT. Only the protected or serving owner can delegate
    CONNECT on its target. The creation itself cannot roll back. Close the
@@ -244,7 +295,10 @@ step, target, time and result in restricted audit evidence.
    even on failure. Verify effective CONNECT is false and test denial with
    a fresh session. Stop and reconcile any interruption. Never drop or
    adopt a target on retry.
-2. On the new database call `prepare(db)` to restrict `public` and permit
+2. On the new database run `target.verify_bootstrap(db, maintenance=False)`.
+   This rechecks the role graph and maintenance revocation. Every operation
+   repeats these checks before switching roles. Call `prepare(db)` on a
+   fresh connection to restrict `public` and permit
    the corresponding owners to install their objects. This and subsequent
    operations reject lingering maintenance access. **For empty closed setup,
    stop here.** Keep workloads out and end the access window as described
@@ -473,6 +527,8 @@ isolate the target, revoke bindings and drain sessions before investigating.
 
 Run `uv run --locked pytest tests/test_development.py -m 'not postgres'` for
 offline checks. Run the grant tests only on the fresh, disposable PostgreSQL
-16 CI cluster. They temporarily change the default maintenance database
+16 CI cluster. A separate disposable container uses the same pinned image
+with a different bootstrap name so a non-superuser can be named `postgres`.
+The tests temporarily change the default maintenance database
 ACL, create and drop test databases and remove the synthetic roles. Real cloud logins, network paths, token renewal,
 provider policies, accounting administration and deployment remain pending.
