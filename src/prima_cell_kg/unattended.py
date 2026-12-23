@@ -8,7 +8,7 @@ import json
 import re
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, astuple, dataclass
+from dataclasses import asdict, astuple, dataclass, replace
 from hashlib import sha256
 from typing import Any, Literal, Protocol, TypedDict, cast
 from uuid import UUID
@@ -27,7 +27,9 @@ from prima_cell_kg.checkpoint import (
     Exposure,
     Grant,
     Hold,
+    Inspector,
     Intent,
+    Lease,
     Manifest,
     Notes,
     Reservation,
@@ -35,7 +37,9 @@ from prima_cell_kg.checkpoint import (
     Route,
     Run,
     Work,
+    reconcile,
 )
+from prima_cell_kg.checkpoint_storage import Journal, Stored
 from prima_cell_kg.images import ContainerImage
 from prima_cell_kg.operations import IntegrityChecks, ReleaseProfile, compare_releases
 from prima_cell_kg.schema import verify_revision
@@ -423,7 +427,7 @@ class ScheduledAccounting:
         )
         return inspector
 
-    def _check_history(self, manifest: Manifest) -> dict[UUID, int]:
+    def _registered(self, manifest: Manifest) -> dict[UUID, tuple[object, ...]]:
         _require(
             not manifest.inspecting and manifest.preparing is None,
             "unfinished reconciliation",
@@ -439,12 +443,19 @@ class ScheduledAccounting:
             "incomplete history or closed session",
         )
         for attempt in attempts:
-            record = history[attempt.intent.attempt_id]
-            status = self._status(attempt.intent, record)
+            self._status(attempt.intent, history[attempt.intent.attempt_id])
             _require(
-                attempt.intent.work.route != "model"
-                and not attempt.terminal_conflict
-                and (status == "cancelled") == (attempt.state == "cancelled")
+                attempt.intent.work.route != "model" and not attempt.terminal_conflict,
+                "conflicting attempt or receipt",
+            )
+        return history
+
+    def _check_history(self, manifest: Manifest) -> dict[UUID, int]:
+        history = self._registered(manifest)
+        for attempt in manifest.attempts:
+            record = history[attempt.intent.attempt_id]
+            _require(
+                (record[4] is True) == (attempt.state == "cancelled")
                 and (
                     record[4] is not False or attempt.state in ("failed", "succeeded")
                 ),
@@ -507,17 +518,35 @@ class ScheduledAccounting:
             )
         return end
 
-    def _inspect(
-        self, manifest: Manifest, now: int, proposed: Work | None = None
-    ) -> Exposure:
-        _require(_positive(now), "invalid observation time")
-        reserved = self._check_history(manifest)
+    def _meter_deadline(self, run: Run, now: int) -> int:
         limits = self.schedule.controls.limits
         _require(
             len(self.meters) == len(limits)
             and {m.limit for m in self.meters} == set(limits),
             "missing enforcement",
         )
+        deadline = self.meters[0].enforced_until
+        for meter in self.meters:
+            _require(
+                meter.scope_id == run.scope_id
+                and _positive(meter.observed_at)
+                and _positive(meter.enforced_until)
+                and meter.observed_at <= now,
+                "invalid enforcement",
+            )
+            deadline = min(
+                deadline,
+                meter.enforced_until,
+                meter.observed_at + meter.limit.max_age_seconds,
+            )
+        return deadline
+
+    def _inspect(
+        self, manifest: Manifest, now: int, proposed: Work | None = None
+    ) -> Exposure:
+        _require(_positive(now), "invalid observation time")
+        reserved = self._check_history(manifest)
+        limits = self.schedule.controls.limits
         balances = []
         rows = self.db.execute(
             """SELECT e.route, e.unit, e.ceiling, e.gpu_seconds_ceiling, r.source_id,
@@ -540,22 +569,9 @@ class ScheduledAccounting:
             balances.append(Balance(limit.route, ceiling, charged, pending))
 
         scope_expiry, server_time = cast(tuple[int, int], rows[-1][9:])
-        deadline = scope_expiry
-        for meter in self.meters:
-            _require(
-                meter.scope_id == manifest.run.scope_id
-                and _positive(meter.observed_at)
-                and _positive(meter.enforced_until)
-                and meter.observed_at <= min(now, server_time),
-                "invalid enforcement",
-            )
-            deadline = min(
-                deadline,
-                meter.enforced_until,
-                meter.observed_at + meter.limit.max_age_seconds,
-            )
         deadline = min(
-            deadline,
+            scope_expiry,
+            self._meter_deadline(manifest.run, min(now, server_time)),
             self._coverage(
                 manifest, reserved, proposed, max(now, server_time), scope_expiry
             ),
@@ -565,6 +581,86 @@ class ScheduledAccounting:
             "expired authority or enforcement",
         )
         return Exposure(deadline, tuple(balances))
+
+    def recover_journal(
+        self,
+        journal: Journal,
+        lease: Lease,
+        evidence: Inspector,
+        *,
+        database: str,
+        accountant: str,
+    ) -> Stored:
+        """Refresh a broker-held checkpoint from independently collected records.
+
+        The broker supplies the authenticated connection and trusted pins, lease,
+        bucket and evidence. This never acquires a lease or authorizes dispatch.
+        """
+
+        def clock() -> int:
+            _require(
+                self.db.autocommit
+                and self.db.info.transaction_status == TransactionStatus.IDLE,
+                "dedicated idle accountant required",
+            )
+            row = self.db.execute(
+                """SELECT pg_catalog.current_database(), session_user, current_user,
+                          floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint"""
+            ).fetchone()
+            if row is None or row[:3] != (database, accountant, accountant):
+                raise Hold("unexpected accountant session")
+            now = row[3]
+            if type(now) is not int or now >= lease.expires_at:
+                raise Hold("expired recovery lease")
+            return now
+
+        try:
+            _require(journal.expected == self.run, "schedule mismatch")
+            clock()
+            saved = journal.read()
+            _require(saved.lease == lease, "stale recovery lease")
+            manifest = saved.manifest
+            # A receipt may already have arrived for a job still marked unknown.
+            # Bind every reservation first, then compare states after inspection.
+            with self._locked(manifest.run):
+                history = self._registered(manifest)
+                for attempt in manifest.attempts:
+                    _require(
+                        history[attempt.intent.attempt_id][4] is not True
+                        and attempt.state != "cancelled",
+                        "independent cancellation resolution required",
+                    )
+                    if attempt.intent.work.route == "batch":
+                        self._probe(attempt.intent.work)
+            now = clock()
+            _require(
+                now < self._meter_deadline(manifest.run, now), "expired enforcement"
+            )
+            marker = journal.write(
+                lease,
+                replace(manifest, inspecting=True),
+                if_generation_match=saved.generation,
+            )
+            # Journal IO and scheduler lookup run outside the scope lock.
+            # The accountant rechecks precollected Batch evidence under lock.
+            # Uncertain inspections leave the marker for independent recovery.
+            clock()
+            refreshed = replace(
+                manifest,
+                attempts=tuple(reconcile(item, evidence) for item in manifest.attempts),
+            )
+            exposure = self.check(refreshed, clock())
+            _require(clock() < exposure.valid_until, "expired exposure")
+            result = journal.write(
+                lease,
+                replace(refreshed, last_budget=exposure.balances),
+                if_generation_match=marker.generation,
+            )
+            _require(journal.read() == result, "checkpoint changed during recovery")
+            _require(clock() < exposure.valid_until, "expired exposure")
+            return result
+        except Exception:  # noqa: BLE001 - never forward provider diagnostics
+            raise Hold("Unconfirmed recovery. Reconcile independently") from None
 
     def check(self, manifest: Manifest, now: int) -> Exposure:
         with self._locked(manifest.run):

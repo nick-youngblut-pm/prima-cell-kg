@@ -21,11 +21,14 @@ from prima_cell_kg.checkpoint import (
     Checkpoint,
     Hold,
     Intent,
+    Lease,
     Manifest,
     MemoryBackend,
     MemoryStore,
     Notes,
 )
+from prima_cell_kg.checkpoint import Observation as JobRecord
+from prima_cell_kg.checkpoint_storage import Journal, Stored
 from prima_cell_kg.images import ContainerImage
 from prima_cell_kg.operations import IntegrityChecks, ReleaseProfile
 from prima_cell_kg.unattended import (
@@ -46,6 +49,7 @@ from tests.test_authority import (
     VERDICT,
     connect,
 )
+from tests.test_checkpoint_storage import Bucket
 from tests.test_operations import NEW, OLD, PASSED
 from tests.test_unattended import EXPORT, PUBLISH, SECOND
 from tools.batch_handoff import (
@@ -734,3 +738,198 @@ def test_authority_cannot_be_forged(
             owner.execute(
                 "UPDATE authority.principal SET enabled=true WHERE duty='approver'"
             )
+
+
+def test_journal_recovery(
+    ledger: ScheduledAccounting, fresh: Connection, logins: dict[str, Connection]
+) -> None:
+    run = ledger.run
+    lease = Lease(run.run_id, "broker", uuid4(), int(time()) + 60)
+    job = Intent(EXPORT, uuid4())
+    manifest = Manifest(run, Notes(), (Attempt(job, None),))
+    bucket = Bucket()
+    journal = Journal(bucket, run)
+    initial = journal.write(lease, manifest, if_generation_match=0)
+    backend = MemoryBackend()
+    backend.jobs.append(JobRecord(job, "42", "succeeded", DIGEST, OUTPUT))
+    resumed = replace(ledger, db=fresh)
+
+    def recover(
+        session: ScheduledAccounting = resumed,
+        current: Lease = lease,
+        database: str = fresh.info.dbname,
+        accountant: str = fresh.info.user,
+    ) -> Stored:
+        return session.recover_journal(
+            Journal(bucket, run),
+            current,
+            backend,
+            database=database,
+            accountant=accountant,
+        )
+
+    with pytest.raises(Hold):
+        recover()  # No session. Unexpected reservation must roll back.
+    ledger.start_session(int(time()))
+    with pytest.raises(Hold):
+        recover()  # No job reservation.
+    assert ledger.reserve(Manifest(run, Notes()), job, int(time()))
+    settle(ledger, job.attempt_id, 2, 1)
+    with pytest.raises(Hold):
+        recover(replace(ledger, db=logins["producer"]))
+    with pytest.raises(Hold):
+        recover(accountant="wrong")
+    with pytest.raises(Hold):
+        recover(database="wrong")
+    with pytest.raises(Hold):
+        recover(current=replace(lease, fence=uuid4()))
+    assert journal.read() == initial
+    saved = recover()
+    assert saved == journal.read()
+    assert saved.manifest.attempts == (
+        Attempt(job, "42", "succeeded", DIGEST, DIGEST, DIGEST),
+    )
+    balances = {b.route: b for b in saved.manifest.last_budget}
+    assert balances["slurm"].charged == Amount(2, 1)
+    assert balances["model"].outstanding == 1
+    assert recover().manifest == saved.manifest
+    assert len(backend.jobs) == 1
+
+    backend.jobs.append(replace(backend.jobs[0], job_id="43"))
+    with pytest.raises(Hold):
+        recover()
+    held = journal.read()
+    assert held.manifest == replace(saved.manifest, inspecting=True)
+    backend.jobs.pop()
+    with pytest.raises(Hold):
+        recover()
+    assert journal.read() == held
+
+
+def test_journal_takeover_during_inspection(ledger: ScheduledAccounting) -> None:
+    run = ledger.run
+    ledger.start_session(int(time()))
+    job = Intent(EXPORT, uuid4())
+    assert ledger.reserve(Manifest(run, Notes()), job, int(time()))
+    journal = Journal(Bucket(), run)
+    lease = Lease(run.run_id, "first", uuid4(), int(time()) + 60)
+    successor = replace(lease, holder="second", fence=uuid4())
+    journal.write(
+        lease, Manifest(run, Notes(), (Attempt(job, "42"),)), if_generation_match=0
+    )
+
+    class RacingInspector:
+        def lookup(self, intent: Intent, job_id: str | None) -> tuple[JobRecord, ...]:
+            marked = journal.read()
+            assert marked.manifest.inspecting
+            journal.write(
+                successor, marked.manifest, if_generation_match=marked.generation
+            )
+            return (JobRecord(job, "42", "running"),)
+
+    with pytest.raises(Hold):
+        ledger.recover_journal(
+            journal,
+            lease,
+            RacingInspector(),
+            database=ledger.db.info.dbname,
+            accountant=ledger.db.info.user,
+        )
+    held = journal.read()
+    assert held.lease == successor
+    assert held.manifest.inspecting
+
+
+@pytest.mark.parametrize(
+    "case", ["expired", "missing", "stale", "cancelled", "early", "marker", "final"]
+)
+def test_inspection_failure(ledger: ScheduledAccounting, case: str) -> None:
+    run = ledger.run
+    ledger.start_session(int(time()))
+    intent = Intent(EXPORT, uuid4())
+    assert ledger.reserve(Manifest(run, Notes()), intent, int(time()))
+    if case == "cancelled":
+        settle(ledger, intent.attempt_id, 0, cancelled=True)
+    if case == "early":
+        settle(ledger, intent.attempt_id, 2, 1)
+    if case == "missing":
+        ledger = replace(ledger, meters=())
+    if case == "stale":
+        ledger = replace(
+            ledger, meters=tuple(replace(m, observed_at=1) for m in ledger.meters)
+        )
+
+    bucket = Bucket()
+    journal = Journal(bucket, run)
+    lease = Lease(
+        run.run_id, "broker", uuid4(), 1 if case == "expired" else int(time()) + 60
+    )
+    manifest = Manifest(run, Notes(), (Attempt(intent, "42"),))
+    original = journal.write(lease, manifest, if_generation_match=0)
+    bucket.lose_ack = case == "marker"
+
+    class Inspector:
+        def lookup(self, intent: Intent, job_id: str | None) -> tuple[JobRecord, ...]:
+            bucket.lose_ack = case == "final"
+            return (JobRecord(intent, "42", "running"),)
+
+    def recover() -> Stored:
+        return ledger.recover_journal(
+            journal,
+            lease,
+            Inspector(),
+            database=ledger.db.info.dbname,
+            accountant=ledger.db.info.user,
+        )
+
+    with pytest.raises(Hold):
+        recover()
+    saved = journal.read()
+    if case in {"early", "marker"}:
+        assert saved.manifest == replace(manifest, inspecting=True)
+        bucket.lose_ack = False
+        with pytest.raises(Hold):
+            recover()
+        assert journal.read() == saved
+    elif case == "final":
+        assert not saved.manifest.inspecting
+        assert saved.manifest.attempts[0].state == "running"
+    else:
+        assert saved == original
+    expected = {"early": (2, 1, 0), "cancelled": (0, 0, 0)}.get(case, (6, 3, 1))
+    assert ledger.db.execute(BALANCE, (run.scope_id, "slurm")).fetchone() == expected
+
+
+def test_journal_batch(ledger: ScheduledAccounting, evidence: BatchEvidence) -> None:
+    ledger.start_session(int(time()))
+    run = ledger.run
+    job = Intent(ledger.schedule.tasks[-1].grant.work, uuid4())
+    assert ledger.reserve(Manifest(run, Notes()), job, int(time()))
+    attempt = Attempt(job, job.intended_id)
+    journal = Journal(Bucket(), run)
+    lease = Lease(run.run_id, "broker", uuid4(), int(time()) + 60)
+    initial = journal.write(
+        lease, Manifest(run, Notes(), (attempt,)), if_generation_match=0
+    )
+    backend = MemoryBackend()
+    backend.jobs.append(JobRecord(job, job.intended_id or "", "pending"))
+    bound = recorded(attempt, evidence.saved_container).bind(evidence.probe)
+    evidence.matches = (Observation(bound, "pending", "example-log"),)
+
+    def recover(account: ScheduledAccounting) -> Stored:
+        return account.recover_journal(
+            journal,
+            lease,
+            backend,
+            database=ledger.db.info.dbname,
+            accountant=ledger.db.info.user,
+        )
+
+    with pytest.raises(Hold):
+        recover(replace(ledger, inspect_batch=None))
+    assert journal.read() == initial
+    assert recover(ledger).manifest.attempts[0].state == "pending"
+    evidence.matches = (Observation(bound, "running", "example-log"),)
+    with pytest.raises(Hold):
+        recover(ledger)
+    assert journal.read().manifest.inspecting
