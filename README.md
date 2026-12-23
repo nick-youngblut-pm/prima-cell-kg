@@ -45,6 +45,9 @@ TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres uv run --locked 
 )
 ```
 
+See [restricted checkpoint storage](docs/checkpoint-storage.md) for conditional
+writes, recovery holds and synthetic readback tests.
+
 ## Public contributions
 
 Use synthetic examples only. Keep credentials, private paths, real datasets,
