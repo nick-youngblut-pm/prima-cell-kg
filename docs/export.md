@@ -93,3 +93,30 @@ omits original files, unrelated aliases, unbound annotations, sample identifiers
 controls and mutable serving locations. It supports the default synthetic
 fixture only. Object storage retention, workload identity tests, downstream
 reader verification, program fits and production publication remain separate.
+
+## Archive and retrieve a sealed export
+
+The [storage adapter](../src/prima_cell_kg/release_storage.py) works with
+injected bucket handles. Only use it with a trusted, privately restored
+`VerifiedRelease` from `export_release`. Keep the local directory exclusive.
+Independently verify the project, owner, approved bucket and release prefix
+including the trailing slash. Check retention, access separation and the
+[development holds](../development/README.md) before any deployment.
+
+1. The publisher calls `archive` with create-only access. The builder checks
+   each exact generation via `verify_object` using its own get-only identity
+   and independently approved destination and release ID. Supply this check
+   through the trusted `verify` callback. Authenticate the response against
+   the complete object pin. Never share credentials between the two roles.
+2. Keep the returned `ReleasePin` in protected storage with the approved
+   manifest digest. The pin records each path, generation, size and digest.
+   A failed create or lost acknowledgement may leave objects, even the final
+   manifest. Hold, preserve the namespace and reconcile independently.
+   Never overwrite, infer completion from a listing or reuse a reservation.
+3. The builder calls `fetch` with the trusted pin, independently approved
+   manifest digest and a fresh private root. Pass the returned directory and
+   digest to `restore_release`. Discard partial directories after a failure.
+   Recheck restore results before any catalog decision.
+
+The adapter assumes trusted clients and an immutable destination. It cannot
+establish IAM, enable retention, authenticate a callback or move a pointer.
