@@ -518,17 +518,35 @@ class ScheduledAccounting:
             )
         return end
 
-    def _inspect(
-        self, manifest: Manifest, now: int, proposed: Work | None = None
-    ) -> Exposure:
-        _require(_positive(now), "invalid observation time")
-        reserved = self._check_history(manifest)
+    def _meter_deadline(self, run: Run, now: int) -> int:
         limits = self.schedule.controls.limits
         _require(
             len(self.meters) == len(limits)
             and {m.limit for m in self.meters} == set(limits),
             "missing enforcement",
         )
+        deadline = self.meters[0].enforced_until
+        for meter in self.meters:
+            _require(
+                meter.scope_id == run.scope_id
+                and _positive(meter.observed_at)
+                and _positive(meter.enforced_until)
+                and meter.observed_at <= now,
+                "invalid enforcement",
+            )
+            deadline = min(
+                deadline,
+                meter.enforced_until,
+                meter.observed_at + meter.limit.max_age_seconds,
+            )
+        return deadline
+
+    def _inspect(
+        self, manifest: Manifest, now: int, proposed: Work | None = None
+    ) -> Exposure:
+        _require(_positive(now), "invalid observation time")
+        reserved = self._check_history(manifest)
+        limits = self.schedule.controls.limits
         balances = []
         rows = self.db.execute(
             """SELECT e.route, e.unit, e.ceiling, e.gpu_seconds_ceiling, r.source_id,
@@ -551,22 +569,9 @@ class ScheduledAccounting:
             balances.append(Balance(limit.route, ceiling, charged, pending))
 
         scope_expiry, server_time = cast(tuple[int, int], rows[-1][9:])
-        deadline = scope_expiry
-        for meter in self.meters:
-            _require(
-                meter.scope_id == manifest.run.scope_id
-                and _positive(meter.observed_at)
-                and _positive(meter.enforced_until)
-                and meter.observed_at <= min(now, server_time),
-                "invalid enforcement",
-            )
-            deadline = min(
-                deadline,
-                meter.enforced_until,
-                meter.observed_at + meter.limit.max_age_seconds,
-            )
         deadline = min(
-            deadline,
+            scope_expiry,
+            self._meter_deadline(manifest.run, min(now, server_time)),
             self._coverage(
                 manifest, reserved, proposed, max(now, server_time), scope_expiry
             ),
@@ -618,15 +623,27 @@ class ScheduledAccounting:
             # A receipt may already have arrived for a job still marked unknown.
             # Bind every reservation first, then compare states after inspection.
             with self._locked(manifest.run):
-                self._registered(manifest)
-            clock()
+                history = self._registered(manifest)
+                for attempt in manifest.attempts:
+                    _require(
+                        history[attempt.intent.attempt_id][4] is not True
+                        and attempt.state != "cancelled",
+                        "independent cancellation resolution required",
+                    )
+                    if attempt.intent.work.route == "batch":
+                        self._probe(attempt.intent.work)
+            now = clock()
+            _require(
+                now < self._meter_deadline(manifest.run, now), "expired enforcement"
+            )
             marker = journal.write(
                 lease,
                 replace(manifest, inspecting=True),
                 if_generation_match=saved.generation,
             )
-            # No database lock spans object IO or inspection. Never clear a
-            # marker on uncertain evidence, interrupted inspection or lost CAS.
+            # Journal IO and scheduler lookup run outside the scope lock.
+            # The accountant rechecks precollected Batch evidence under lock.
+            # Uncertain inspections leave the marker for independent recovery.
             clock()
             refreshed = replace(
                 manifest,
