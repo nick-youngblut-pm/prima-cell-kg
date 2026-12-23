@@ -79,13 +79,14 @@ def publisher(graph: Sessions) -> Iterator[Database]:
                     rehearsal.history TO {p};
                 GRANT EXECUTE ON FUNCTION kg.lock_snapshot_inputs, rehearsal.begin_change,
                     rehearsal.record TO {p};
-                GRANT USAGE ON SCHEMA rehearsal TO {a}, {approver};
-                GRANT EXECUTE ON FUNCTION rehearsal.authorize TO {approver};
+                GRANT USAGE ON SCHEMA rehearsal TO {a}, {approver}, {alternate};
+                GRANT EXECUTE ON FUNCTION rehearsal.authorize TO {approver}, {alternate};
                 GRANT EXECUTE ON FUNCTION rehearsal.confirm TO {a}
                 """).format(
                     p=name,
                     a=sql.Identifier(graph["accountant"].info.user),
                     approver=sql.Identifier(graph["approver"].info.user),
+                    alternate=sql.Identifier(graph["alternate"].info.user),
                 )
             )
             with ledger.connect(owner.info.dbname, role) as db:
@@ -96,7 +97,7 @@ def publisher(graph: Sessions) -> Iterator[Database]:
 
 
 def test_separated_roles(graph: Sessions, publisher: Database) -> None:
-    for duty in ("reviewer", "approver", "accountant", "producer"):
+    for duty in ("reviewer", "approver", "alternate", "accountant", "producer"):
         db = graph[duty]
         with pytest.raises(errors.InsufficientPrivilege):
             db.execute("SELECT rehearsal.record(%s,%s,now())", (HASH, HASH))
