@@ -1,0 +1,95 @@
+# Offline release rehearsal
+
+Use only small synthetic graphs. The writer and loader hold the candidate in
+memory and compare all rows. They use idle psycopg connections to existing
+databases. The caller supplies one exclusive, private local root for the
+release namespace. Store it outside the checkout.
+
+1. Reserve and freeze the default exploration snapshot in the working
+   database with the canonical policy and current scoring version. Commit
+   consensus built for that snapshot.
+2. Have a separate provisioner supply an empty database with public connection
+   privileges revoked. Only the trusted owner and loader should have access.
+   Close the provisioner session after `prepare(db)`. Skip `migrate(db)`
+   for this serving target. The loader applies the approved serving revision
+   and loads rows together. Use the default read-committed isolation level
+   for the loader. Verify role memberships, default grants and identity
+   separation independently.
+3. Call `export_release(working, target, root, snapshot_id)` from
+   `prima_cell_kg.export`. The writer reads one repeatable-read view and
+   checks the working revision, exact membership, current source eligibility,
+   dependencies and recomputed consensus. It reserves a new directory named
+   by the SHA-256 of the UTF-8 release ID. A collision stops the export.
+4. Keep the returned snapshot manifest digest in an independent trusted
+   record. After a fresh rights and authority check, reconstruct a separate
+   private copy with `restore_release(new_target, directory, manifest_sha256)`.
+   Never obtain the expected digest from the copy being restored.
+5. Before promotion the publisher must call
+   `verify_projection(working, target, release)` to compare the pinned files,
+   working selection and restored tables again. Hold the publication locks
+   through verification, the authority and rights decision and any pointer change.
+   Use trusted connections with full visibility, row security disabled, a
+   trusted search path and consistent transactions. The publisher separately
+   owns authorization, review, accounting and catalog checks.
+6. Before granting access a separate job must recheck the files and serving copy with
+   `verify_restore(target, directory, manifest_sha256)` without working
+   access. Hold the grant lock, disable row security in the transaction and
+   independently verify the expected objects and intended reader privileges.
+
+Both builds use the same transaction for the serving migration, PostgreSQL
+`COPY FROM STDIN`, integrity checks and readback. A failure rolls back the
+load. The local staging filesystem must support hard links and directory
+sync. A crash after commit can leave an unregistered copy. Keep it closed.
+An interrupted directory stays reserved. Retain it for private reconciliation
+and retry under a new reservation. The loader never creates databases,
+grants access, registers a generation or changes a publication pointer.
+
+## Format and compatibility
+
+The default format `default-parquet-v1` accepts working revision
+`w009_consensus`, serving revision `s001_projection` and scoring version
+`descriptive-v1`. The identity and context revisions define the synthetic
+vocabulary. Reader compatibility is separate. A reader needs permission to
+verify the serving revision in `public.alembic_serving` and can use only its
+approved views in `serving`. Keep the underlying `projection` tables private.
+
+The parent inventory in `release.json` pins the paths, sizes, row counts
+and SHA-256 digests of the typed Parquet files. Counts and ordinals use
+64-bit integers. Flags use booleans. Notices and publication identifiers use
+string lists. Unbounded decimal measurements of association uncertainty and
+experimental conditions use lossless decimal strings. The loader checks
+column names, order and types even on empty tables.
+
+The final `manifest.json` pins that inventory, scope, policy, source cutoff,
+versions and digests. It appears only after the private build succeeds.
+Logical hashes cover compact ASCII JSON with sorted object keys and rows
+ordered by their encoded bytes. The membership digest follows the builder's
+ordered fixed-width identifiers. The consensus digest covers headers and
+all inputs. Comparison-only inputs preserve the independence calculation
+without contributing votes or coverage. A separate digest covers sorted
+relationship, evidence and publication reads.
+
+Only entities referenced by eligible assertions and interventions are
+included. The relationship view pairs each endpoint ID and kind with
+`source_taxon` or `target_taxon`. The component view pairs `entity` with
+`entity_kind` and `entity_taxon`. Restoration checks the frozen context
+digest against the normalized terms and intervention components.
+
+The projection contains source versions, attribution notices, mapping,
+adapter and admission rule digests, dependencies, experiment and study
+references, and eligible reports and summaries. The reporting
+release and its upstream rights appear in `serving.reporting`. The observation
+and its dependencies appear in `serving.lineage`. Publication links come
+from the frozen snapshot. Multiple reporters for the same observation
+retain their distinct attributions and share the same independent vote.
+
+The evidence view preserves the report's experiment IDs, quality assessment
+and optional sample size. In the lineage view, `selected_experiment` marks
+only contributing experiments. Every traceable report must already have an
+explicit selection, even with one experiment in its ancestry. Reports with
+unknown independence or only a publication link select no experiments and
+cast no votes. Both still require verified source ancestry. The projection
+omits original files, unrelated aliases, unbound annotations, sample identifiers, protected
+controls and mutable serving locations. It supports the default synthetic
+fixture only. Object storage retention, workload identity tests, downstream
+reader verification, program fits and production publication remain separate.

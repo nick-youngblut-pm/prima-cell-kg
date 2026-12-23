@@ -88,3 +88,15 @@ def test_reject_before_loading(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subprocess, "check_output", files)
     with pytest.raises(SystemExit, match="file type"):
         public_check.check_index()
+
+
+def test_parquet_suffix_is_local_to_writer() -> None:
+    name = "src/prima_cell_kg/export.py"
+    suffix = b"." + b"parquet"
+    line = b'    return table.name + "' + suffix + b'"'
+    assert file_violation(name, line) is None
+    assert violation(line) == "artifact"
+    assert file_violation("example.py", line) == "artifact"
+    assert file_violation(name, line + b"\nfile" + suffix) == "artifact"
+    assert file_violation(name, line + b"\n\x00") == "binary"
+    assert file_violation("export" + suffix.decode() + ".py", b"") == "artifact"
