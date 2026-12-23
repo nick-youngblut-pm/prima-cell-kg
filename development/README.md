@@ -5,6 +5,8 @@ owner review. The separate restricted script changes databases only when
 called with administrator sessions. No deployment is authorized. Synthetic
 success says nothing about cloud access, spend authority or production.
 Production needs independent configuration and approval.
+**Cloud SQL bootstrap is blocked even for empty, closed databases.**
+See the [role requirements](#restricted-database-script) before planning setup.
 
 ## Build the private plan
 
@@ -152,12 +154,20 @@ the keyless identity, `sql.administrator` against its IAM database login
 and `sql.roles` against the NOLOGIN inventory. Discard old plans and
 obtain new approval before any change.
 
-**Bootstrap prerequisite.** A separately authorized database operator
-must establish this exact PostgreSQL 16 state before running the script.
-The administrative login needs ordinary LOGIN only. It must own no database
-or application objects. The following synthetic names illustrate the
-[role grants](https://www.postgresql.org/docs/16/sql-grant.html) after
-the IAM login exists.
+**Cloud SQL bootstrap is blocked.** [PostgreSQL 16](https://www.postgresql.org/docs/16/role-attributes.html)
+automatically grants a non-superuser creator ADMIN on each role it creates.
+The creator cannot remove that membership. Its [downstream grants](https://www.postgresql.org/docs/16/sql-grant.html)
+depend on keeping ADMIN. Our exact membership check rejects the extra
+member, even with SET and INHERIT disabled. A true superuser can create
+the required graph in disposable CI. [Cloud SQL](https://docs.cloud.google.com/sql/docs/postgres/users)
+does not give customers superuser access, including through `postgres`.
+No supported customer bootstrap has been verified. Stop before role or
+database creation, including closed setup. Require a separately approved
+and demonstrated provider solution before considering the steps below.
+
+**Synthetic CI only.** The administrative login needs ordinary LOGIN only.
+It must own no database or application objects. A CI superuser establishes
+the following state after creating a synthetic login.
 
 ```sql
 CREATE ROLE app_provisioner NOLOGIN CREATEDB;
@@ -171,13 +181,12 @@ GRANT app_provisioner, app_working, app_protected, app_serving
 Only the provisioner may have CREATEDB. Forbid SUPERUSER, CREATEROLE,
 REPLICATION and BYPASSRLS for all five. Inspect both directions in
 `pg_auth_members`. Each NOLOGIN role has exactly one member and belongs
-to no other role. PostgreSQL can give a non-superuser creator an automatic
-administrative membership. Removing a grant can invalidate dependent grants.
-Verify the final graph with the provider before proceeding. Hold if the
-bootstrap operator cannot establish it, if provider defaults require extra
+to no other role. Hold if provider defaults require extra
 privileges or if the marker does not pass inspection. Never change provider
 roles or relax these checks. Neither the script nor infrastructure setup
 creates these PostgreSQL roles or manages their memberships.
+
+### Requirements if bootstrap becomes possible
 
 Approve and verify a dedicated
 [Cloud SQL Auth Proxy v2](https://docs.cloud.google.com/sql/docs/postgres/connect-auth-proxy)
@@ -238,8 +247,8 @@ step, target, time and result in restricted audit evidence.
 2. On the new database call `prepare(db)` to restrict `public` and permit
    the corresponding owners to install their objects. This and subsequent
    operations reject lingering maintenance access. **For empty closed setup,
-   stop here.** Keep workloads out and withdraw temporary administrative
-   access. Later steps require separate approval.
+   stop here.** Keep workloads out and end the access window as described
+   below. Later steps require separate approval.
 3. For the private database call `migrate(db)` once per history.
    The working owner uses `working` through `w010_admission_lock` and owns
    `kg`, `snapshot_catalog` and the public rights ledger. The protected owner
@@ -277,6 +286,15 @@ step, target, time and result in restricted audit evidence.
    uncertain commits independently and use a new generation for a rebuild.
    Use a fresh reader or drain and revoke its previous access first.
    Explicit database grants outside the plan also block the new grant.
+
+**End every access window**, including after preparation alone, either
+grant step or any failure. Close administrator sessions and the proxy.
+Have the authorized operator withdraw temporary impersonation, instance
+connection and IAM database login permissions. Verify that new connections
+and impersonation fail. Preserve the target CONNECT and four PostgreSQL
+memberships required by later steps. Maintenance CONNECT must already be
+revoked. For another approved window, independently verify unchanged grants
+and restore only the temporary external permissions for that window.
 
 Record each committed revision and serving generation privately. Verify
 revision, key and index integrity, SDK parity and real identity denials

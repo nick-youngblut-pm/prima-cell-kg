@@ -481,6 +481,134 @@ def _database(
             yield target, db
 
 
+@pytest.mark.postgres
+@pytest.mark.skipif(os.getenv("GITHUB_ACTIONS") != "true", reason="CI cluster only")
+def test_non_superuser_bootstrap_stays_closed(settings: Path, pin: Path) -> None:
+    """An ordinary role creator retains ADMIN. Do not repair or accept the graph."""
+    dsn = os.environ["TEST_DATABASE_URL"]
+    pin.write_text(pin.read_text().replace("cloudsqliamserviceaccount", ""))
+    result = plan(settings, pin)
+    config = result["sql"]
+    target = Target(
+        settings,
+        pin,
+        plan_digest(result),
+        PROJECT,
+        PROJECT,
+        config["connection_name"],
+        "working",
+    )
+    login = config["administrator"]
+    creator = "test_creator"
+    account = sql.Identifier(login)
+    with psycopg.connect(dsn, autocommit=True) as root, ExitStack() as cleanup:
+        root.execute("CREATE ROLE test_creator LOGIN NOSUPERUSER CREATEROLE CREATEDB")
+        cleanup.callback(root.execute, "DROP ROLE test_creator")
+        root.execute(sql.SQL("CREATE ROLE {} LOGIN").format(account))
+        cleanup.callback(root.execute, sql.SQL("DROP ROLE {}").format(account))
+        with psycopg.connect(dsn, user=creator, autocommit=True) as bootstrap:
+            for duty, name in config["roles"].items():
+                role = sql.Identifier(name)
+                bootstrap.execute(
+                    sql.SQL("CREATE ROLE {} NOLOGIN {}").format(
+                        role,
+                        sql.SQL("CREATEDB" if duty == "provisioner" else "NOCREATEDB"),
+                    )
+                )
+                cleanup.callback(root.execute, sql.SQL("DROP ROLE {}").format(role))
+                bootstrap.execute(
+                    sql.SQL(
+                        "GRANT {} TO {} WITH INHERIT FALSE, SET TRUE, ADMIN FALSE"
+                    ).format(role, account)
+                )
+
+        root.execute("REVOKE ALL ON DATABASE postgres FROM PUBLIC")
+        cleanup.callback(
+            root.execute, "GRANT CONNECT, TEMP ON DATABASE postgres TO PUBLIC"
+        )
+        root.execute(
+            sql.SQL("GRANT CONNECT ON DATABASE postgres TO {}").format(account)
+        )
+        cleanup.callback(
+            root.execute,
+            sql.SQL("REVOKE CONNECT ON DATABASE postgres FROM {}").format(account),
+        )
+
+        memberships = """SELECT g.rolname, r.rolname, m.admin_option, m.inherit_option, m.set_option,
+                                pg_get_userbyid(m.grantor)
+                         FROM pg_auth_members m JOIN pg_roles g ON g.oid=m.roleid
+                         JOIN pg_roles r ON r.oid=m.member WHERE g.rolname=ANY(%s)"""
+        owners = list(config["roles"].values())
+        before = sorted(root.execute(memberships, (owners,)).fetchall())
+        assert before == sorted(
+            row
+            for role in owners
+            for row in (
+                (role, creator, True, False, False, root.info.user),
+                (role, login, False, False, True, creator),
+            )
+        )
+        with psycopg.connect(dsn, user=login, autocommit=True) as admin:
+            with pytest.raises(PermissionError, match="owner membership"):
+                target.create_empty(admin)
+            assert_reset(admin)
+        assert sorted(root.execute(memberships, (owners,)).fetchall()) == before
+        assert (
+            root.execute(
+                "SELECT FROM pg_database WHERE datname=%s",
+                (config["databases"]["private"],),
+            ).fetchone()
+            is None
+        )
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(os.getenv("GITHUB_ACTIONS") != "true", reason="CI cluster only")
+def test_admin_drift_and_unverifiable_reset(settings: Path, pin: Path) -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    with (
+        _database(settings, pin, "working", "working") as (target, db),
+        psycopg.connect(dsn, autocommit=True) as root,
+    ):
+        admin = sql.Identifier(db.info.user)
+        for role, flag, undo in (
+            (admin, "CREATEDB", "NOCREATEDB"),
+            (admin, "CREATEROLE", "NOCREATEROLE"),
+            (sql.Identifier("app_provisioner"), "NOCREATEDB", "CREATEDB"),
+        ):
+            root.execute(sql.SQL("ALTER ROLE {} {}").format(role, sql.SQL(flag)))
+            with pytest.raises(PermissionError, match="attributes"):
+                target.migrate(db)
+            root.execute(sql.SQL("ALTER ROLE {} {}").format(role, sql.SQL(undo)))
+        database = sql.Identifier(db.info.dbname)
+        root.execute(sql.SQL("GRANT TEMP ON DATABASE {} TO {}").format(database, admin))
+        with pytest.raises(PermissionError, match="privileges"):
+            target.migrate(db)
+        root.execute(
+            sql.SQL("REVOKE TEMP ON DATABASE {} FROM {}").format(database, admin)
+        )
+        other = sql.Identifier("test_" + uuid4().hex)
+        root.execute(sql.SQL("CREATE DATABASE {} OWNER {}").format(other, admin))
+        try:
+            with pytest.raises(PermissionError, match="privileges"):
+                target.migrate(db)
+        finally:
+            root.execute(sql.SQL("DROP DATABASE {}").format(other))
+
+        for fail in (True, False):
+            with psycopg.connect(
+                dsn, dbname=db.info.dbname, user=db.info.user
+            ) as selected:
+                with (
+                    pytest.raises(ValueError, match="Idle"),
+                    target._selected(selected, across_transactions=True),
+                ):
+                    selected.execute("SELECT 1")
+                    if fail:
+                        raise RuntimeError("interrupted load")
+                assert selected.closed
+
+
 def assert_reset(db: Database) -> None:
     assert db.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
     with db.transaction():
