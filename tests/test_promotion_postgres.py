@@ -197,7 +197,36 @@ def test_independent_bounds(graph: Sessions, publisher: Database) -> None:
         owner.execute(check, (expired, HASH))
 
 
-def test_retrospective_reservation(graph: Sessions) -> None:
+def test_shared_enforcement_deadline(graph: Sessions, publisher: Database) -> None:
+    owner, approver = graph["owner"], graph["approver"]
+    scope = uuid4().hex
+    other = "b" * 64
+    approver.execute(ledger.APPROVE, (scope,))
+    approver.execute(ledger.ALLOW, (scope, "model", 10, 0))
+    for request in (HASH, other):
+        approver.execute(ledger.PROMOTE, (scope, request))
+    reserve(graph, scope, "v1", 10)
+    confirm(graph, scope, HASH)
+    check = "SELECT rehearsal.check_budget(%s,%s,false)"
+    owner.execute(check, (scope, HASH))
+    graph["accountant"].execute(
+        """SELECT rehearsal.confirm(scope_id, %s, revision, clock_timestamp(),
+                                       clock_timestamp()+interval '200 ms', %s)
+           FROM authority.scope WHERE scope_id = %s""",
+        (other, HASH, scope),
+    )
+    owner.execute(
+        "SELECT pg_sleep_until(enforced_until) FROM rehearsal.accounting WHERE scope_id=%s AND request=%s",
+        (scope, other),
+    )
+    assert owner.execute(ledger.BALANCE, (scope, "model")).fetchone() == (10, 0, 1)
+    with pytest.raises(errors.RaiseException, match="accounting"):
+        owner.execute(check, (scope, HASH))
+    confirm(graph, scope, HASH)
+    owner.execute(check, (scope, HASH))
+
+
+def test_retrospective_reservation(graph: Sessions, publisher: Database) -> None:
     owner, approver = graph["owner"], graph["approver"]
     scope = uuid4().hex
     approver.execute(ledger.APPROVE, (scope,))
@@ -747,18 +776,35 @@ def test_publication_and_recovery(
             problem=Problem(None, "systematic", "Disputed mapping", "mapping"),
         )
     assert systematic.batch.mapping_sha256 != pair.evidence.batch.mapping_sha256
-    added = ((systematic, subset.adapter),)
-    disputed_records = tuple(
-        replace(
-            r,
-            manifest=admission._link(r.manifest, added),
-            other_denials=(*linked, *added),
+    added: admission.Denials = ((systematic, subset.adapter),)
+    # Keep every previous denial. Check the newest one first and require
+    # its specific reason so earlier blockers cannot mask a missing gate.
+    for reason, overlap in (
+        ("after systematic rejection", None),
+        ("for disputed record", dict(SECOND, record="a")),
+        ("for disputed locator", dict(FIRST, record="renamed")),
+    ):
+        if overlap is not None:
+            attempt, _, _, named = admission.prepare(
+                graph,
+                staged(overlap),
+                denials=linked,
+                problem=Problem(str(overlap["record"]), "invalid", "Disputed evidence"),
+            )
+            added = ((named, attempt.adapter), *added)
+        disputed_records = tuple(
+            replace(
+                r,
+                manifest=admission._link(r.manifest, added),
+                other_denials=(*added, *linked),
+            )
+            for r in current
         )
-        for r in current
-    )
-    for candidate, proof in ((second, denied), (third, forward)):
-        with pytest.raises(PermissionError, match="Missing individual"):
-            publish(publisher, candidate, proof, disputed_records)
+        for candidate, proof in ((second, denied), (third, forward)):
+            with pytest.raises(
+                PermissionError, match="Missing individual review " + reason
+            ):
+                publish(publisher, candidate, proof, disputed_records)
     owner.execute("""INSERT INTO terms_observation
         (artifact_id, terms_version, terms_sha256, terms_url, terms_retrieved_at)
         VALUES ('atlas',2,repeat('b',64),'https://example.org/change',now())""")

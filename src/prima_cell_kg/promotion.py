@@ -190,12 +190,21 @@ def _check_history(db: Database, record: Reviews) -> None:
             compared = {
                 c.row_id for c in record.evidence.comparisons if not c.differences
             }
-            if any(
-                (systematic or r.row_id in disputed or r.locator in locators)
-                and r.row_id not in compared
-                for r in batch.rows
-            ):
-                raise PermissionError("Missing individual review for disputed evidence")
+            for row in batch.rows:
+                if row.row_id in compared:
+                    continue
+                if systematic:
+                    raise PermissionError(
+                        "Missing individual review after systematic rejection"
+                    )
+                if row.row_id in disputed:
+                    raise PermissionError(
+                        "Missing individual review for disputed record"
+                    )
+                if row.locator in locators:
+                    raise PermissionError(
+                        "Missing individual review for disputed locator"
+                    )
             if prior.digest not in record.manifest.notes.reviews:
                 raise PermissionError("Missing linked rejection")
             if prior.digest in original:

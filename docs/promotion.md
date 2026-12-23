@@ -123,7 +123,9 @@ The accountant independently verifies actual dispatch times.
   with the inspected scope revision, actual observation time and earliest
   verified enforcement deadline across routes. A new
   reservation, settlement or verdict invalidates the confirmation. Its age
-  must fit every route. The earliest age or enforcement deadline across all
+  must fit every route. A subsequent observation for another request in
+  the same scope can shorten the bound. Only a fresh confirmation for
+  this request can extend it. The earliest age or enforcement deadline across all
   scopes must still be in the future after the final check. A delayed final
   receipt leaves the full reservation
   charged and requires fresh confirmation that its bound is still enforced.

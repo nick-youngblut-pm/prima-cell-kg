@@ -190,7 +190,13 @@ BEGIN
     SELECT * INTO confirmation FROM rehearsal.accounting c
     WHERE c.scope_id = scope_key AND c.request = request_hash AND c.revision = budget.revision
     ORDER BY c.observed_at DESC LIMIT 1;
-    SELECT least(confirmation.enforced_until, budget.expires_at,
+    -- Reservations belong to the scope. A later observation, including
+    -- one for a different request, can shorten this request's bound but
+    -- cannot extend it. Include tied observations conservatively.
+    SELECT least((SELECT min(c.enforced_until) FROM rehearsal.accounting c
+                  WHERE c.scope_id = scope_key AND c.revision = budget.revision
+                    AND c.observed_at >= confirmation.observed_at),
+                 budget.expires_at,
                  confirmation.observed_at + make_interval(secs => min(max_age_seconds)))
     INTO deadline FROM authority.route WHERE scope_id = scope_key;
     IF deadline <= clock_timestamp() OR NOT EXISTS (
