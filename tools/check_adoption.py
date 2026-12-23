@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -20,9 +21,13 @@ DATABASE = "google_sql_database_instance.development"
 REPOSITORY = "google_artifact_registry_repository.images"
 
 
-def require(ok: bool) -> None:
+class Refusal(ValueError):
+    """Only fixed diagnostic categories can leave the private workspace."""
+
+
+def require(ok: bool, category: str = "plan or inventory") -> None:
     if not ok:
-        raise ValueError("Unexpected adoption input")
+        raise Refusal(category)
 
 
 def inventory(pins: dict[str, str]) -> dict[str, dict[str, str]]:
@@ -82,8 +87,8 @@ def check(plan: dict[str, Any], pins: dict[str, str], *, clean: bool) -> None:
     require(plan["terraform_version"] == "1.17.3" and plan["format_version"] == "1.2")
     require(plan["complete"] is True and plan["errored"] is False)
     require(plan["applyable"] is (not clean))
+    require(not plan.get("resource_drift"), "resource drift")
     for key in (
-        "resource_drift",
         "deferred_changes",
         "action_invocations",
         "output_changes",
@@ -130,7 +135,10 @@ def check(plan: dict[str, Any], pins: dict[str, str], *, clean: bool) -> None:
             )
         )
         change = record["change"]
-        require(change["actions"] == ["no-op"] and not change["after_unknown"])
+        require(
+            change["actions"] == ["no-op"] and not change["after_unknown"],
+            "planned action",
+        )
         require(
             change["before"] == change["after"]
             and change.get("before_identity") == change.get("after_identity")
@@ -138,7 +146,7 @@ def check(plan: dict[str, Any], pins: dict[str, str], *, clean: bool) -> None:
         state = change["after"]
         require(all(s[address] == state for s in snapshots))
         for key, value in expected[address].items():
-            require(str(state[key]) == value)
+            require(str(state[key]) == value, "resource identity")
         if address == PEERING:
             require(state["reserved_peering_ranges"] == [pins["reservation"]])
         if address == DATABASE:
@@ -172,12 +180,13 @@ def verify_source(saved: Path) -> None:
             "tfstate-prev",
             "tfconfig/modules.json",
         }
-        require(sorted(archive.namelist()) == sorted(expected))
+        require(sorted(archive.namelist()) == sorted(expected), "archive layout")
         for member, name in files.items():
             require(
                 archive.read(member)
                 == (source / name).read_bytes()
-                == Path(name).read_bytes()
+                == Path(name).read_bytes(),
+                "reviewed source",
             )
 
 
@@ -195,7 +204,7 @@ def run() -> None:
         help="write only the verified imports to state",
     )
     args = parser.parse_args()
-    require(not any(k.startswith("TF_CLI_ARGS") for k in os.environ))
+    require(not any(k.startswith("TF_CLI_ARGS") for k in os.environ), "environment")
     require(
         not any(
             k in os.environ
@@ -207,10 +216,14 @@ def run() -> None:
                 "TF_CLI_CONFIG_FILE",
                 "TF_REATTACH_PROVIDERS",
             )
-        )
+        ),
+        "environment",
     )
     workspace = Path(".terraform/environment")
-    require(not workspace.exists() or workspace.read_text().strip() == "default")
+    require(
+        not workspace.exists() or workspace.read_text().strip() == "default",
+        "workspace",
+    )
     env = dict(os.environ, TF_CLI_CONFIG_FILE=os.devnull)
     cwd = Path.cwd()
     folder = cwd.parent / "state"
@@ -218,18 +231,23 @@ def run() -> None:
         require(
             not path.is_symlink()
             and path.stat().st_uid == os.getuid()
-            and path.stat().st_mode & 0o077 == 0
+            and path.stat().st_mode & 0o077 == 0,
+            "permissions",
         )
     state = folder / "development.tfstate"
     backend = json.loads(Path(".terraform/terraform.tfstate").read_text())["backend"]
-    require(backend["type"] == "local" and backend["config"]["path"] == str(state))
-    require(not state.is_symlink() and state.exists() == args.clean)
+    require(
+        backend["type"] == "local" and backend["config"]["path"] == str(state),
+        "backend",
+    )
+    require(not state.is_symlink() and state.exists() == args.clean, "state presence")
     for path in (args.inventory, args.plan, *([state] if args.clean else [])):
         require(
             path.is_file()
             and not path.is_symlink()
             and path.stat().st_uid == os.getuid()
-            and path.stat().st_mode & 0o077 == 0
+            and path.stat().st_mode & 0o077 == 0,
+            "permissions",
         )
     payload = args.plan.read_bytes()
     digest = hashlib.sha256(payload).hexdigest()
@@ -246,7 +264,7 @@ def run() -> None:
             json.loads(data), json.loads(args.inventory.read_text()), clean=args.clean
         )
         if args.adopt is not None:
-            require(digest == args.adopt)
+            require(digest == args.adopt, "binary digest")
             with tempfile.NamedTemporaryFile(
                 dir=cwd.parent, prefix="adoption-", suffix=".log", delete=False
             ) as log:
@@ -255,6 +273,8 @@ def run() -> None:
                     Path(log.name).name,
                     flush=True,
                 )
+                # Let the foreground child handle SIGINT and flush state itself.
+                previous = signal.signal(signal.SIGINT, lambda *_: None)
                 try:
                     subprocess.run(
                         [
@@ -273,6 +293,8 @@ def run() -> None:
                     raise SystemExit(
                         "Import interrupted. State may be partial. Follow recovery."
                     ) from None
+                finally:
+                    signal.signal(signal.SIGINT, previous)
                 print("Imported to state", digest)
         else:
             print(
@@ -284,6 +306,10 @@ if __name__ == "__main__":
     os.umask(0o077)
     try:
         run()
+    except Refusal as reason:
+        raise SystemExit(f"Refused at check for {reason}.") from None
+    except subprocess.CalledProcessError:
+        raise SystemExit("Terraform could not inspect the saved plan.") from None
     except (
         BadZipFile,
         OSError,
@@ -291,7 +317,6 @@ if __name__ == "__main__":
         TypeError,
         KeyError,
         IndexError,
-        subprocess.CalledProcessError,
     ):
         raise SystemExit(
             "Verification or cleanup failed. If import started, reconcile state before proceeding."

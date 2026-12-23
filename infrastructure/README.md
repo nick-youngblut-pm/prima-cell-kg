@@ -52,15 +52,17 @@ peering, as a separate reviewed change. Do not bypass the guard to fix drift.
    can embed backend settings which the JSON interface cannot authenticate.
 
 ```bash
-set -eu
-umask 077
-mkdir -m 700 "$ROOT/work" "$ROOT/state"
-cd "$ROOT/work"
-cp "$CODE"/infrastructure/{main.tf,imports.tf,versions.tf,.terraform.lock.hcl} .
-terraform init -input=false -lockfile=readonly \
-  -backend-config="path=$ROOT/state/development.tfstate"
-terraform fmt -check
-terraform validate
+(
+  set -eu
+  umask 077
+  mkdir -m 700 "$ROOT/work" "$ROOT/state"
+  cd "$ROOT/work"
+  cp "$CODE"/infrastructure/{main.tf,imports.tf,versions.tf,.terraform.lock.hcl} .
+  terraform init -input=false -lockfile=readonly \
+    -backend-config="path=$ROOT/state/development.tfstate"
+  terraform fmt -check
+  terraform validate
+)
 ```
 
 Supply owner-only files with mode 0600. In `inputs.tfvars.json`, provide
@@ -83,12 +85,14 @@ setting missing from code calls for a reviewed correction, never ignoring
 the field. Compare all six identities with the independent allowlist.
 
 ```bash
-set -eu
-umask 077
-cd "$ROOT/work"
-terraform plan -input=false -lock-timeout=30s \
-  -var-file="$ROOT/inputs.tfvars.json" -out="$ROOT/import.tfplan"
-python3 "$CODE/tools/check_adoption.py" "$ROOT/inventory.json" "$ROOT/import.tfplan"
+(
+  set -eu
+  umask 077
+  cd "$ROOT/work"
+  terraform plan -input=false -lock-timeout=30s \
+    -var-file="$ROOT/inputs.tfvars.json" -out="$ROOT/import.tfplan"
+  python3 "$CODE/tools/check_adoption.py" "$ROOT/inventory.json" "$ROOT/import.tfplan"
+)
 ```
 
 Record the resulting binary SHA-256 with the reviewed commit, inventory,
@@ -101,8 +105,13 @@ establish provenance, authority, absence of other managers or current
 cloud state. Use it only with locally generated, trusted plans.
 
 ```bash
-python3 "$CODE/tools/check_adoption.py" "$ROOT/inventory.json" \
-  "$ROOT/import.tfplan" --adopt "${REVIEWED_SHA256:?}"
+(
+  set -eu
+  umask 077
+  cd "$ROOT/work"
+  python3 "$CODE/tools/check_adoption.py" "$ROOT/inventory.json" \
+    "$ROOT/import.tfplan" --adopt "${REVIEWED_SHA256:?}"
+)
 ```
 
 ## Verify, recover and monitor
@@ -115,18 +124,24 @@ Also repeat the live checks above for attributes and resources outside
 the provider's drift detection.
 
 ```bash
-set -eu
-umask 077
-cd "$ROOT/work"
-check=$(mktemp -d "$ROOT/check.XXXXXXXX")
-terraform plan -input=false -lock-timeout=30s -detailed-exitcode \
-  -var-file="$ROOT/inputs.tfvars.json" -out="$check/check.tfplan"
-python3 "$CODE/tools/check_adoption.py" "$ROOT/inventory.json" "$check/check.tfplan" --clean
+(
+  set -eu
+  umask 077
+  cd "$ROOT/work"
+  check=$(mktemp -d "$ROOT/check.XXXXXXXX")
+  echo "Private check directory $check"
+  status=0
+  terraform plan -input=false -lock-timeout=30s -detailed-exitcode \
+    -var-file="$ROOT/inputs.tfvars.json" -out="$check/check.tfplan" || status=$?
+  echo "Plan exit $status"
+  [ "$status" -eq 0 ] || exit "$status"
+  python3 "$CODE/tools/check_adoption.py" "$ROOT/inventory.json" "$check/check.tfplan" --clean
+)
 ```
 
 ### Computed drift
 
-Exit 0 with guard refusal can indicate drift in a computed field, such as
+Exit 0 with a `resource drift` refusal can indicate drift in a computed field, such as
 the list of available maintenance versions. Do not ignore it. Compare
 the protected backup, provider schema, current inventory and full plan.
 Stop if any identity, dependency, access, configuration or managed setting
@@ -139,6 +154,38 @@ metadata delta to the decision. Have the state custodian verify the digest
 and apply only that saved refresh under exclusive lock, outside the
 one-time import command. Back up the result and repeat both clean checks.
 This procedure never authorizes a normal update.
+
+The adoption guard deliberately rejects refresh-only reconciliation.
+Use a separately reviewed state-only procedure. Keep the saved binary and
+JSON in the protected workspace, and record the path outside this shell.
+
+```bash
+(
+  set -eu
+  umask 077
+  cd "$ROOT/work"
+  refresh=$(mktemp -d "$ROOT/refresh.XXXXXXXX")
+  terraform plan -refresh-only -input=false -lock-timeout=30s -var-file="$ROOT/inputs.tfvars.json" -out="$refresh/state.tfplan"
+  terraform show -json "$refresh/state.tfplan" > "$refresh/inspection.json"
+  sha256sum "$refresh/state.tfplan"
+)
+```
+
+Only after the custodian inspects the full JSON and approves the exact
+refresh-only binary, set `REFRESH_DIR` to that recorded private directory
+and `REFRESH_SHA256` to the recorded lowercase digest. Verify both before
+applying it in the same exclusive workspace.
+
+```bash
+(
+  set -eu
+  umask 077
+  cd "$ROOT/work"
+  [[ ${REFRESH_SHA256:?} =~ ^[0-9a-f]{64}$ ]]
+  [[ $(sha256sum < "$REFRESH_DIR/state.tfplan") == "$REFRESH_SHA256  -" ]]
+  terraform apply -input=false -lock-timeout=30s "$REFRESH_DIR/state.tfplan"
+)
+```
 
 ### Interrupted adoption
 

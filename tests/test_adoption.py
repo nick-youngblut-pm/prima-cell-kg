@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -226,8 +227,11 @@ def test_guard_before_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     binary.chmod(0o600)
     monkeypatch.chdir(work)
     calls = []
+    initial = signal.getsignal(signal.SIGINT)
 
     def mock_apply(args: list[str], **kwargs: Any) -> None:
+        assert callable(signal.getsignal(signal.SIGINT))
+        signal.raise_signal(signal.SIGINT)
         calls.append(Path(args[-1]).read_bytes())
 
     monkeypatch.setattr(subprocess, "run", mock_apply)
@@ -281,7 +285,9 @@ def test_guard_before_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         scoped.setattr(subprocess, "run", interrupted)
         with pytest.raises(SystemExit, match="State may be partial"):
             gate.run()
+    assert signal.getsignal(signal.SIGINT) == initial
     gate.run()
+    assert signal.getsignal(signal.SIGINT) == initial
     assert calls == [binary.read_bytes()]
     (work / "main.tf").write_text("different")
     with pytest.raises(ValueError):
