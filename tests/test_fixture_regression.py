@@ -1,15 +1,29 @@
-"""Review and replay the two-context fixture with separate disposable logins."""
+"""One isolated synthetic release, two restores and two restricted reads."""
 
+import os
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from decimal import Decimal
+from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
+from uuid import uuid4
+
+import psycopg
+import pytest
+from psycopg import errors, sql
 
 from prima_cell_kg.admission import cutoff
+from prima_cell_kg.consensus import SCORING_VERSION, build_consensus
+from prima_cell_kg.export import export_release, restore_release
 from prima_cell_kg.lineage import trace_artifacts
 from prima_cell_kg.rights import Artifact, Operation, Use, assess_rights
 from prima_cell_kg.schema import Database
+from prima_cell_kg.snapshot import default_policy, freeze_default
 from tests import test_authority
 from tests.fixture_ingest import Receipt, ingest, prepare, stage_report
+from tests.fixture_reader import RELEASE, SNAPSHOT, Origin, Result, lineage, lookup
 from tests.test_batch_handoff import verified_probe
 from tests.test_evidence_fixture import DATA, EXPECTED
 from tests.test_evidence_review_postgres import Sessions
@@ -17,6 +31,248 @@ from tests.test_evidence_review_postgres import Sessions
 pytestmark = test_authority.pytestmark
 database = test_authority.database
 logins = test_authority.logins
+
+
+@contextmanager
+def _target() -> Iterator[tuple[Database, str]]:
+    database = "projection_" + uuid4().hex
+    role = database + "_reader"
+    loader = database + "_loader"
+    db_name = sql.Identifier(database)
+    with (
+        psycopg.connect(os.environ["TEST_DATABASE_URL"], autocommit=True) as admin,
+        ExitStack() as cleanup,
+    ):
+        for actor in (loader, role):
+            name = sql.Identifier(actor)
+            admin.execute(sql.SQL("CREATE ROLE {} LOGIN").format(name))
+            cleanup.callback(admin.execute, sql.SQL("DROP ROLE {}").format(name))
+        admin.execute(
+            sql.SQL("CREATE DATABASE {} OWNER {}").format(
+                db_name, sql.Identifier(loader)
+            )
+        )
+        cleanup.callback(admin.execute, sql.SQL("DROP DATABASE {}").format(db_name))
+        admin.execute(sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(db_name))
+        with test_authority.connect(database, loader) as owner:
+            yield owner, role
+
+
+def _grant(db: Database, role: str) -> None:
+    login = sql.Identifier(role)
+    db.execute(sql.SQL("GRANT USAGE ON SCHEMA serving TO {}").format(login))
+    db.execute(
+        sql.SQL("""
+        GRANT SELECT ON public.alembic_serving, serving.snapshot, serving.context,
+           serving.relationship, serving.evidence, serving.lineage, serving.reporting TO {}
+    """).format(login)
+    )
+    db.execute(
+        sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+            sql.Identifier(db.info.dbname),
+            login,
+        )
+    )
+
+
+type Answers = tuple[tuple[Result, tuple[Origin, ...]], ...]
+
+
+def _restricted_read(
+    target: Database, role: str, working_name: str, pins: dict[str, str]
+) -> Answers:
+    _grant(target, role)
+    assert target.execute(
+        "SELECT has_database_privilege(%s, %s, 'CONNECT')",
+        (role, working_name),
+    ).fetchone() == (False,)
+    with pytest.raises(psycopg.OperationalError):
+        test_authority.connect(working_name, role).close()
+    with test_authority.connect(target.info.dbname, role) as reader:
+        return _read(reader, pins)
+
+
+def _expected_interval(locator: str) -> tuple[Decimal | None, ...]:
+    report = DATA["reports"][locator]
+    if "null_ci95" not in report:
+        return (None,) * 4
+    return tuple(
+        Decimal(str(value))
+        for value in report["null_ci95"] + DATA["predicate"]["equivalence"]
+    )
+
+
+def _read(reader: Database, pins: dict[str, str]) -> Answers:
+    with pytest.raises(errors.InsufficientPrivilege):
+        reader.execute("SELECT * FROM projection.membership")
+    with pytest.raises(errors.InsufficientPrivilege):
+        reader.execute("UPDATE public.alembic_serving SET version_num='other'")
+    with pytest.raises(LookupError):
+        lookup(reader, "alpha", "absent")
+    assert lookup(reader, "absent", "rest") == ()
+    assert reader.execute("""
+        SELECT DISTINCT locator FROM serving.evidence ORDER BY locator
+    """).fetchall() == [
+        (name,) for name in sorted(EXPECTED["snapshots"]["default"]["authorized"])
+    ]
+    assert (
+        reader.execute("""
+        SELECT artifact_id FROM serving.lineage
+        WHERE artifact_id IN ('x','analysis','mixed','report-blocked','report-derived')
+    """).fetchall()
+        == []
+    )
+    assert (
+        reader.execute("""
+        SELECT artifact_id FROM serving.reporting
+        WHERE artifact_id IN ('report-blocked','report-derived')
+    """).fetchall()
+        == []
+    )
+    records = []
+    observed = set()
+    for source, scope in (("alpha", "rest"), ("alpha", "pulse"), ("beta", "rest")):
+        results = lookup(reader, source, scope)
+        assert results == tuple(
+            sorted(results, key=lambda x: (x.target_id, x.sign, x.assertion_id))
+        )
+        for result in results:
+            assert (result.source_id, result.scope_id) == (source, scope)
+            original = DATA["claims"][result.assertion_id]
+            assert result.source_kind == result.target_kind == "protein"
+            assert result.source_taxon == result.target_taxon == 1
+            assert result.target_id == original["target"]
+            assert result.source_id == original["regulator"]
+            assert result.scope_id == original["context"]
+            assert result.sign == {"activate": 1, "inhibit": -1}[original["sign"]]
+            assert result.status == "descriptive"
+            assert (
+                result.captures_opposition
+                == result.captures_qualified_null
+                == "unknown"
+            )
+            assert result.replication == (
+                "unassessed" if result.informative < 2 else "multiple_estimates"
+            )
+            items = lineage(reader, result)
+            assert items
+            records.append((result, items))
+            for item in items:
+                observed.add(item.locator)
+                if item.outcome in {"unknown_origin", "comparison_only"}:
+                    assert item.group_id is None and item.relative_stance is None
+                else:
+                    assert (
+                        item.group_id is not None and item.relative_stance is not None
+                    )
+                assert item.artifact_id not in {
+                    "x",
+                    "analysis",
+                    "mixed",
+                    "report-blocked",
+                    "report-derived",
+                }
+    default = EXPECTED["snapshots"]["default"]
+    assert observed == set(default["authorized"])
+    by_claim = {record.assertion_id: (record, items) for record, items in records}
+    assert len(records) == len(by_claim)
+    assert set(by_claim) == {"up", "down", "reverse", "other", "next"}
+    # Check the two opposite signed queries as well as the hand-counted
+    # fixture answers. Inconclusive-only observations add no unresolved vote.
+    assert lineage(reader, replace(by_claim["up"][0], target_taxon=2)) == ()
+    for claim in ("up", "down"):
+        mirrors = {
+            item.locator: item.group_id
+            for item in by_claim[claim][1]
+            if item.locator in {"original", "repeat"}
+        }
+        assert mirrors["original"] == mirrors["repeat"] is not None
+    assert by_claim["down"][0].counts == (1, 2, 0, 0)
+    assert by_claim["other"][0].counts == (0, 1, 0, 1)
+    assert {
+        (record.assertion_id, item.locator)
+        for record, items in records
+        for item in items
+        if item.outcome == "comparison_only"
+    } == {("down", "weak"), ("down", "precise")}
+    assert {
+        (record.assertion_id, item.locator)
+        for record, items in records
+        for item in items
+        if item.outcome == "unknown_origin"
+    } == {("up", "mention"), ("next", "citation")}
+    for query in default["answers"]:
+        expected = EXPECTED["answers"][query]
+        record, items = by_claim[expected["claim"]]
+        assert list(record.counts) == expected["counts"]
+        assert record.fractions == tuple(
+            Fraction(value) for value in expected["fractions"]
+        )
+        assert sum(record.counts) == record.voting == expected["voting"]
+        assert sum(record.counts[:3]) == record.informative == expected["informative"]
+        assert (
+            record.voting + record.inconclusive
+            == record.eligible
+            == expected["eligible"]
+        )
+        assert record.inconclusive == len(expected["inconclusive"])
+        assert record.unknown_origin == len(expected["publication_only"])
+        for outcome in (
+            "support",
+            "opposition",
+            "qualified_null",
+            "unresolved",
+            "inconclusive",
+        ):
+            experiments = {
+                item.experiment_id
+                for item in items
+                if item.outcome == outcome and item.selected_experiment
+            }
+            assert experiments == set(expected[outcome])
+    for _, items in records:
+        for locator in {item.locator for item in items}:
+            paths = [item for item in items if item.locator == locator]
+            assert {item.reporting_id for item in paths} == {"report-" + locator}
+            source = DATA["reports"][locator]["source"]
+            assert {item.resource for item in paths} == {source}
+            assert {item.release_version for item in paths} == {
+                DATA["sources"][source]["release"]
+            }
+            expected_path = EXPECTED["lineage"][locator]
+            assert all(item.quality_assessment == "pass" for item in paths)
+            assert {item.file_sha256 for item in paths} == {"a" * 64}
+            assert {item.reporting_sha256 for item in paths} == {pins[locator]}
+            for item in paths:
+                assert (
+                    item.ci_low,
+                    item.ci_high,
+                    item.margin_low,
+                    item.margin_high,
+                ) == _expected_interval(locator)
+                if item.experiment_id is not None:
+                    assert (
+                        item.study_id
+                        == DATA["experiments"][item.experiment_id]["study"]
+                    )
+            if paths[0].publication is not None:
+                paper = paths[0].publication
+                assert {item.experiment_id for item in paths if item.experiment_id} == {
+                    key
+                    for key, row in DATA["experiments"].items()
+                    if row["paper"] == paper
+                }
+                assert not any(item.selected_experiment for item in paths)
+                assert all(item.sample_size is None for item in paths)
+                assert [paths[0].publication] == expected_path
+                assert all(item.outcome == "unknown_origin" for item in paths)
+            else:
+                assert [item.artifact_id for item in paths] == expected_path
+                assert [
+                    item.experiment_id for item in paths if item.selected_experiment
+                ] == [expected_path[-1]]
+                assert all(item.sample_size == 1 for item in paths)
+    return tuple(records)
 
 
 def _check_sources(db: Database, receipts: dict[str, Receipt]) -> None:
@@ -54,16 +310,11 @@ def _check_sources(db: Database, receipts: dict[str, Receipt]) -> None:
             experiments = []
             assert path == [report["paper"]]
         stance = "support"  # Relative to its own signed claim.
-        bounds: tuple[Decimal | None, ...] = (None,) * 4
         if "null_ci95" in report:
             (stance,) = (
                 label
                 for label in ("qualified_null", "inconclusive")
                 if origin in baseline[label]
-            )
-            bounds = tuple(
-                Decimal(str(value))
-                for value in report["null_ci95"] + DATA["predicate"]["equivalence"]
             )
         assert db.execute(
             """
@@ -85,7 +336,7 @@ def _check_sources(db: Database, receipts: dict[str, Receipt]) -> None:
                 DATA["sources"][resource]["release"],
                 review.batch.source.file_sha256,
                 stance,
-                *bounds,
+                *_expected_interval(name),
                 report.get("paper"),
                 experiments,
                 len(experiments) or None,
@@ -164,10 +415,47 @@ def admitted_fixture(logins: Sessions, tmp_path: Path) -> dict[str, Receipt]:
     return receipts
 
 
-def test_fixture_admission(logins: Sessions, tmp_path: Path) -> None:
+def test_sealed_fixture(logins: Sessions, tmp_path: Path) -> None:
+    working = logins["owner"]
     receipts = admitted_fixture(logins, tmp_path)
     assert len({manifest.run.run_id for manifest, _, _ in receipts.values()}) == 14
     assert (
         len({manifest.run.require_container() for manifest, _, _ in receipts.values()})
         == 1
     )
+    selection = freeze_default(
+        working,
+        release_id=RELEASE,
+        snapshot_id=SNAPSHOT,
+        audience="team",
+        policy_sha256=sha256(default_policy("team")).hexdigest(),
+        scoring_version=SCORING_VERSION,
+    )
+    assert len(selection.evidence_ids) == len(
+        EXPECTED["snapshots"]["default"]["authorized"]
+    )
+    locators = {
+        str(row[0])
+        for row in working.execute(
+            """SELECT e.locator FROM kg.snapshot_membership m
+               JOIN kg.evidence e ON e.stable_id = m.evidence_id
+               WHERE m.snapshot_id = %s""",
+            (SNAPSHOT,),
+        )
+    }
+    assert locators == set(EXPECTED["snapshots"]["default"]["authorized"])
+    results = build_consensus(working, SNAPSHOT)
+    assert results == build_consensus(working, SNAPSHOT)
+    working.execute(
+        sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(
+            sql.Identifier(working.info.dbname)
+        )
+    )
+    pins = {name: receipts[name][2].batch.source.file_sha256 for name in locators}
+    with _target() as (target, role):
+        sealed = export_release(working, target, tmp_path, SNAPSHOT)
+        answers = _restricted_read(target, role, working.info.dbname, pins)
+    with _target() as (target, role):
+        restored = restore_release(target, sealed.directory, sealed.manifest_sha256)
+        assert sealed == restored
+        assert _restricted_read(target, role, working.info.dbname, pins) == answers

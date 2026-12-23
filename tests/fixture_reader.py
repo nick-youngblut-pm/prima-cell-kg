@@ -1,0 +1,162 @@
+"""Small Python reader for the isolated two-context regression database only.
+
+The test harness supplies a dedicated PostgreSQL login with a fixed set of
+view grants. Snapshot identifiers pin expected test data and grant no access.
+"""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
+
+from psycopg.pq import TransactionStatus
+from psycopg.rows import class_row
+
+from prima_cell_kg.schema import Database, verify_revision
+
+RELEASE = "two-context-release"
+SNAPSHOT = "two-context-default"
+
+
+@dataclass(frozen=True)
+class Result:
+    assertion_id: str
+    source_id: str
+    source_kind: str
+    source_taxon: int | None
+    target_id: str
+    target_kind: str
+    target_taxon: int | None
+    scope_id: str
+    sign: int
+    support: int
+    opposition: int
+    qualified_null: int
+    unresolved: int
+    inconclusive: int
+    unknown_origin: int
+    eligible: int
+    informative: int
+    voting: int
+    status: str
+    replication: str
+    captures_opposition: str
+    captures_qualified_null: str
+
+    @property
+    def counts(self) -> tuple[int, ...]:
+        return self.support, self.opposition, self.qualified_null, self.unresolved
+
+    @property
+    def fractions(self) -> tuple[Fraction | None, ...]:
+        total = sum(self.counts)
+        return tuple(Fraction(value, total) if total else None for value in self.counts)
+
+
+@dataclass(frozen=True)
+class Origin:
+    locator: str
+    outcome: str
+    group_id: str | None
+    relative_stance: str | None
+    artifact_id: str
+    publication: str | None
+    experiment_id: str | None
+    selected_experiment: bool
+    ci_low: Decimal | None
+    ci_high: Decimal | None
+    margin_low: Decimal | None
+    margin_high: Decimal | None
+    quality_assessment: str
+    sample_size: int | None
+    study_id: str | None
+    file_sha256: str
+    reporting_id: str
+    resource: str
+    release_version: str
+    reporting_sha256: str
+
+
+@contextmanager
+def _snapshot(db: Database) -> Iterator[None]:
+    if db.info.transaction_status != TransactionStatus.IDLE:
+        raise RuntimeError("The test reader requires an idle connection")
+    with db.transaction():
+        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        db.execute("SET LOCAL statement_timeout = '5s'")
+        verify_revision(db, "serving", "s001_projection")
+        if db.execute(
+            """SELECT snapshot_id, release_id, serving_revision, audience
+               FROM serving.snapshot"""
+        ).fetchall() != [(SNAPSHOT, RELEASE, "s001_projection", "team")]:
+            raise LookupError("Unexpected fixture snapshot")
+        yield
+
+
+def lookup(db: Database, source: str, scope: str) -> tuple[Result, ...]:
+    """Return signed, directed relationships for one exact synthetic context."""
+    with _snapshot(db), db.cursor(row_factory=class_row(Result)) as cursor:
+        if (
+            db.execute(
+                "SELECT 1 FROM serving.context WHERE scope_id = %s", (scope,)
+            ).fetchone()
+            is None
+        ):
+            raise LookupError("Unknown fixture context")
+        cursor.execute(
+            """
+            SELECT assertion_id, source_id, source_kind, source_taxon, target_id,
+                   target_kind, target_taxon, scope_id, sign, support,
+                   opposition, qualified_null, unresolved, inconclusive, unknown_origin,
+                   eligible, informative, voting, status, replication,
+                   captures_opposition, captures_qualified_null
+            FROM serving.relationship
+            WHERE snapshot_id = %s AND source_id = %s AND scope_id = %s
+              AND predicate = 'regulates'
+            ORDER BY target_id COLLATE "C", sign, assertion_id COLLATE "C"
+            """,
+            (SNAPSHOT, source, scope),
+        )
+        return tuple(cursor)
+
+
+def lineage(db: Database, claim: Result) -> tuple[Origin, ...]:
+    """Return the input artifacts for a claim, with the direct source first."""
+    with _snapshot(db), db.cursor(row_factory=class_row(Origin)) as cursor:
+        cursor.execute(
+            """
+            SELECT e.locator, e.outcome, e.group_id, e.relative_stance,
+                   l.artifact_id, e.publication,
+                   l.experiment_id, l.selected_experiment,
+                   e.ci_low::numeric, e.ci_high::numeric,
+                   e.margin_low::numeric, e.margin_high::numeric,
+                   e.quality_assessment, e.sample_size,
+                   l.study_id, l.file_sha256, e.reporting_id,
+                   f.resource, f.release_version, f.file_sha256 AS reporting_sha256
+            FROM serving.relationship r
+            JOIN serving.evidence e ON (r.snapshot_id,r.assertion_id) = (e.snapshot_id,e.claim_id)
+            JOIN serving.lineage l ON l.evidence_id = e.evidence_id
+            JOIN serving.reporting f ON f.evidence_id=e.evidence_id AND f.artifact_id=e.reporting_id
+            WHERE r.snapshot_id = %s AND r.assertion_id = %s AND r.scope_id = %s
+              AND r.source_id = %s AND r.target_id = %s AND r.sign = %s
+              AND r.source_kind = %s AND r.target_kind = %s
+              AND r.source_taxon IS NOT DISTINCT FROM %s::bigint
+              AND r.target_taxon IS NOT DISTINCT FROM %s::bigint
+            ORDER BY e.locator COLLATE "C", (e.artifact_id = l.artifact_id) DESC,
+                     l.artifact_id COLLATE "C", l.experiment_id COLLATE "C"
+            """,
+            (
+                SNAPSHOT,
+                claim.assertion_id,
+                claim.scope_id,
+                claim.source_id,
+                claim.target_id,
+                claim.sign,
+                claim.source_kind,
+                claim.target_kind,
+                claim.source_taxon,
+                claim.target_taxon,
+            ),
+        )
+        return tuple(cursor)
