@@ -112,12 +112,6 @@ def populate(db: Database, *, omit_publication_for: str | None = None) -> Databa
                WHERE a.stable_id = %s""",
             (name,),
         )
-    db.execute("""
-        INSERT INTO kg.publication(stable_id,identifier) VALUES ('extra','extra');
-        INSERT INTO kg.experiment_publication
-        SELECT e.id,p.id FROM kg.experiment e, kg.publication p
-        WHERE e.stable_id = 'b' AND p.stable_id = 'extra'
-    """)
     for name, parents in DATA["derivations"].items():
         release(db, name, *parents)
         derived(db, name)
@@ -193,6 +187,12 @@ def test_trace_assertion_and_exclude_study(graph: Database) -> None:
     """).fetchall() == [
         ("up", "mirror", "batch", "a", "one", "s1", "repeat", "digest", "2", "a" * 64)
     ]
+    graph.execute("""
+        INSERT INTO kg.publication(stable_id,identifier) VALUES ('extra','extra');
+        INSERT INTO kg.experiment_publication
+        SELECT e.id,p.id FROM kg.experiment e, kg.publication p
+        WHERE e.stable_id = 'b' AND p.stable_id = 'extra'
+    """)
     assert graph.execute("""
         SELECT e.stable_id,p.stable_id FROM kg.experiment_publication l
         JOIN kg.experiment e ON e.id=l.experiment_id

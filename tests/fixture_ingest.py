@@ -6,6 +6,7 @@ from decimal import Decimal
 from hashlib import sha256
 
 import pytest
+from psycopg.errors import CheckViolation
 
 from prima_cell_kg.adapter_validation import (
     CodeReview,
@@ -228,9 +229,33 @@ def _identities(db: Database) -> None:
             design="observational",
         )
     for key, claim in DATA["claims"].items():
-        if claim["regulator"] not in DATA["proteins"] or "sign" not in claim:
+        if claim["regulator"] not in DATA["proteins"]:
+            alias = claim["regulator"]
+            candidates = [
+                entity
+                for entity, item in DATA["proteins"].items()
+                if alias in item["aliases"]
+            ]
+            row = db.execute(
+                """INSERT INTO kg.identifier(namespace, accession, source_release, kind, taxon)
+                   VALUES ('alias',%s,'r1','protein',1) RETURNING id""",
+                (alias,),
+            ).fetchone()
+            assert row is not None
+            db.execute("INSERT INTO kg.identifier_revision VALUES (%s,1,false)", row)
+            db.execute(
+                """INSERT INTO kg.entity_mapping VALUES
+                   (%s,'protein',NULL,1,'v1','crosswalk','r1','ambiguous',%s,NULL,1)""",
+                (row[0], len(candidates)),
+            )
+            db.execute(
+                """INSERT INTO kg.mapping_candidate
+                   (identifier_id,mapping_release,kind,taxon_key,entity_id,candidate_taxon_key)
+                   SELECT %s,'v1','protein',1,id,1 FROM kg.entity WHERE stable_id=ANY(%s)""",
+                (row[0], candidates),
+            )
             continue
-        db.execute(
+        assertion = (
             """INSERT INTO kg.assertion
                (stable_id,predicate,source_id,source_kind,target_id,target_kind,scope_id,
                 is_symmetric,sign_rule,sign,mechanism,source_state,target_state)
@@ -240,7 +265,7 @@ def _identities(db: Database) -> None:
             (
                 key,
                 claim["context"],
-                int(adapt(claim["sign"].encode())),
+                int(adapt(claim["sign"].encode())) if "sign" in claim else None,
                 DATA["predicate"]["mechanism"],
                 DATA["proteins"][claim["regulator"]]["state"],
                 DATA["proteins"][claim["target"]]["state"],
@@ -248,6 +273,11 @@ def _identities(db: Database) -> None:
                 claim["target"],
             ),
         )
+        if "sign" not in claim:
+            with pytest.raises(CheckViolation), db.transaction():
+                db.execute(*assertion)
+        else:
+            db.execute(*assertion)
 
 
 def prepare(db: Database) -> None:
@@ -267,6 +297,8 @@ def prepare(db: Database) -> None:
                 ]
                 release(db, origin.artifact_id, *parents)
                 derived(db, origin.artifact_id)
+            # Model the reporting file as a separate original so its own
+            # export permission can never stand in for the observation's.
             db.execute(
                 """INSERT INTO public.source_release
                    (artifact_id,resource,release_version,file_sha256,file_url,file_retrieved_at,
