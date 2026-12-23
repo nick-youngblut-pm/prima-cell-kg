@@ -149,6 +149,9 @@ def graph(empty_db: Database) -> Database:
     release(db, "review", "b", "c")
     derived(db, "review")
     release(db, "synthesis", "atlas", "a")
+    release(db, "incomplete", complete=False)
+    release(db, " legacy ")
+    release(db, "archive", " legacy ")
     upgrade(db, "working")
     for name, context in DATA["contexts"].items():
         store_context(
@@ -205,7 +208,6 @@ def graph(empty_db: Database) -> Database:
     seed_report(db, "partial", "b", "up", paper="p2")
     seed_report(db, "unlinked", "b", "up", paper="missing")
     seed_report(db, "unadmitted", "b", "up", admitted=False)
-    seed_report(db, "unknown", "a", "up", independence="unknown")
     seed_report(db, "wrong-scope", "a", "up", audience="other")
     db.commit()
     return db
@@ -574,3 +576,118 @@ def test_standing_exclusion_spans_scopes_and_both_lineages(graph: Database) -> N
     db.execute("SET LOCAL row_security = off")
     with pytest.raises(PermissionError):
         verify_origins(db, "before")
+
+
+def test_unknown_independence_preserves_only_authorized_coverage(
+    graph: Database,
+) -> None:
+    db = graph
+    with db.transaction():
+        seed_report(db, "unknown", "a", "up", independence="unknown")
+        seed_report(
+            db, "unresolved", "a", "up", independence="unknown", reporter="incomplete"
+        )
+        seed_report(db, "denied", "x", "up", independence="unknown")
+        seed_report(db, "legacy", "b", "up", reporter="archive")
+    candidate = freeze(db, "coverage")
+    assert version("unknown") in candidate.evidence_ids
+    assert not {version("unresolved"), version("denied")} & candidate.evidence_ids
+    assert not load_reports(db, candidate.evidence_ids)[version("unknown")].units
+    db.execute("SET LOCAL row_security = off")
+    assert (version("legacy"), " legacy ", 1, 1) in verify_reporting(db, "coverage")
+
+
+def test_crossed_rights_windows_abort_even_for_omitted_inputs(
+    graph: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = graph
+
+    def cross_windows(connection: Database) -> int:
+        # Put both boundaries strictly inside the transaction, with overlapping
+        # validity. An exclusion removes a and b has expired by assessment.
+        at = cutoff(connection)
+        connection.execute("""INSERT INTO kg.artifact_exclusion (policy_sha256,artifact_id,reason)
+            SELECT repeat('8',64),id,'excluded' FROM kg.artifact WHERE stable_id='a'""")
+        connection.execute("""INSERT INTO license_decision
+              (artifact_id,terms_version,decision_version,evaluator,status,audience,effective_at,
+               expires_at,cost,permissions,providers,notices,required_controls)
+            SELECT artifact_id,1,2,evaluator,status,audience,
+                   CASE WHEN artifact_id='a' THEN
+                     transaction_timestamp() + (statement_timestamp()-transaction_timestamp())/2
+                   ELSE effective_at END,
+                   CASE WHEN artifact_id='b' THEN statement_timestamp() END,
+                   cost,permissions,providers,notices,required_controls
+            FROM license_decision WHERE artifact_id IN ('a','b')""")
+        return at
+
+    monkeypatch.setattr(snapshot, "cutoff", cross_windows)
+    with pytest.raises(PermissionError, match="Rights boundary"):
+        freeze(db, "crossed")
+    assert not db.execute("SELECT FROM kg.release").fetchall()
+
+
+def test_publisher_locks_current_inputs(graph: Database) -> None:
+    db = graph
+    freeze(db, "checked")
+    with (
+        db.transaction(),
+        psycopg.connect(
+            os.environ["TEST_DATABASE_URL"], dbname=db.info.dbname
+        ) as other,
+    ):
+        db.execute("SET LOCAL row_security = off")
+        verify_origins(db, "checked")
+        other.execute("SET LOCAL lock_timeout = '100ms'")
+        for query in (
+            "LOCK TABLE kg.admission_batch IN ROW EXCLUSIVE MODE",
+            "LOCK TABLE kg.admission_change IN ROW EXCLUSIVE MODE",
+            "LOCK TABLE public.license_decision IN ROW EXCLUSIVE MODE",
+            """INSERT INTO kg.artifact_exclusion (policy_sha256,artifact_id,reason)
+               SELECT repeat('8',64),id,'blocked' FROM kg.artifact WHERE stable_id='a'""",
+        ):
+            with pytest.raises(errors.LockNotAvailable), other.transaction():
+                other.execute(query)
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_successors_hold_promotion_without_changing_history(
+    graph: Database, withdraw: bool
+) -> None:
+    db = graph
+    first = freeze(db, "original")
+    with db.transaction():
+        if not withdraw:
+            seed_report(db, "correction", "a", "up", admitted=False)
+        db.execute(
+            """WITH next_batch AS (
+                INSERT INTO kg.admission_batch
+                  (batch_sha256, staged_sha256, adapter_sha256, mapping_sha256, diff_sha256,
+                   code_review_sha256, evidence_review_sha256, policy_sha256, rules_sha256,
+                   scope_id,run_id,audience,artifact_id,resource,reporting_id)
+                SELECT %s,staged_sha256,adapter_sha256,mapping_sha256,diff_sha256,
+                       code_review_sha256,evidence_review_sha256,policy_sha256,rules_sha256,
+                       scope_id,run_id,audience,artifact_id,resource,reporting_id
+                FROM kg.admission_batch WHERE batch_sha256=%s RETURNING id
+            )
+            INSERT INTO kg.admission_change
+              (version_sha256,content_sha256,resource,record_id,batch_id,artifact_id,
+               assertion_id,locator,evidence_id,coverage,reporting_id,previous_sha256)
+            SELECT %s,content_sha256,resource,record_id,n.id,artifact_id,
+                   assertion_id,%s,%s,coverage,reporting_id,version_sha256
+            FROM kg.admission_change CROSS JOIN next_batch n WHERE record_id='original'""",
+            (
+                version("next-batch"),
+                version("batch-original"),
+                version("correction"),
+                "original" if withdraw else "correction",
+                None if withdraw else version("correction"),
+            ),
+        )
+    with db.transaction():
+        db.execute("SET LOCAL row_security = off")
+        with pytest.raises(PermissionError, match="corrected or withdrawn"):
+            verify_origins(db, "original")
+        assert load_snapshot(db, "original") == first
+    fresh = freeze(db, "fresh")
+    assert version("original") not in fresh.evidence_ids
+    assert (version("correction") in fresh.evidence_ids) != withdraw

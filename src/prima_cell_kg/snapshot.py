@@ -120,6 +120,7 @@ class _Report:
     rules_sha256: str
     artifact_id: str
     reporting_id: str
+    independence: str
     experiment_ids: list[str]
     cited: list[str] | None
 
@@ -133,7 +134,7 @@ def _reports(db: Database, at: int, audience: str) -> list[_Report]:
             """
             SELECT e.stable_id AS evidence_id, b.policy_sha256, b.rules_sha256,
                    a.stable_id AS artifact_id, e.reporting_id,
-                   e.experiment_ids,
+                   e.independence, e.experiment_ids,
                    CASE WHEN e.independence = 'publication_only' THEN ARRAY(
                        SELECT x.stable_id::text FROM kg.experiment_publication p
                        JOIN kg.experiment x ON x.id = p.experiment_id
@@ -144,7 +145,7 @@ def _reports(db: Database, at: int, audience: str) -> list[_Report]:
             JOIN kg.admission_batch b ON b.id = c.batch_id
             JOIN kg.artifact a ON a.id = e.artifact_id
             WHERE b.audience = %s AND (
-                (e.independence = 'traceable' AND e.publication_id IS NULL)
+                (e.independence IN ('traceable','unknown') AND e.publication_id IS NULL)
                 OR e.independence = 'publication_only'
             )
             """,
@@ -164,6 +165,7 @@ type Pins = frozenset[_Row]
 class _Population:
     origins: Pins
     reporting: Pins
+    assessed: frozenset[_Pin]
 
     @property
     def ids(self) -> frozenset[str]:
@@ -171,9 +173,16 @@ class _Population:
 
 
 def _clearance(
-    db: Database, root: Artifact, use: Use, *, observation: bool
+    db: Database, root: Artifact, use: Use, assessed: set[_Pin], *, observation: bool
 ) -> set[_Pin]:
     assessment = assess_rights(db, root, use)
+    # Include denied sources and inherited terms. Missing decisions cannot
+    # become eligible through the passage of time alone.
+    assessed.update(
+        (item.artifact.artifact_id, item.terms_version, item.decision_version)
+        for item in assessment.findings
+        if item.terms_version is not None and item.decision_version is not None
+    )
     if not assessment.allowed:
         return set()
     if observation:
@@ -204,6 +213,7 @@ def _population(
     reports = [
         r for r in _reports(db, at, audience) if only is None or r.evidence_id in only
     ]
+    assessed: set[_Pin] = set()
     observations = {r.artifact_id for r in reports}
     roots = observations | {r.reporting_id for r in reports}
     with db.cursor(row_factory=class_row(Artifact)) as cursor:
@@ -214,7 +224,7 @@ def _population(
         )
         cleared = {
             p.artifact_id: _clearance(
-                db, p, use, observation=p.artifact_id in observations
+                db, p, use, assessed, observation=p.artifact_id in observations
             )
             for p in cursor.fetchall()
         }
@@ -253,14 +263,18 @@ def _population(
         if not pins or not reporters:
             continue
         covered = {exp for name, _, _ in pins for exp in experiments.get(name, set())}
-        if report.cited is None:
+        if report.independence == "traceable":
             # Selection determines votes, never a smaller rights closure.
             if not report.experiment_ids or not covered.issuperset(
                 report.experiment_ids
             ):
                 raise ValueError("Invalid traceable experiment selection")
-        elif not report.cited or not covered.issuperset(report.cited):
+        elif report.independence == "publication_only" and (
+            not report.cited or not covered.issuperset(report.cited)
+        ):
             continue
+        # Unknown independence is authorized coverage without a voting unit.
+        # It never waives either complete, eligible source closure.
         if not any(
             (name, policy) in blocked
             for name, _, _ in pins | reporters
@@ -273,7 +287,7 @@ def _population(
         ):
             origins.update((report.evidence_id, *pin) for pin in pins)
             reporting.update((report.evidence_id, *pin) for pin in reporters)
-    return _Population(frozenset(origins), frozenset(reporting))
+    return _Population(frozenset(origins), frozenset(reporting), frozenset(assessed))
 
 
 def _publications(db: Database, origins: Pins) -> list[tuple[object, ...]]:
@@ -357,33 +371,30 @@ def freeze_default(
                SELECT %s, * FROM unnest(%s::bigint[], %s::bigint[])""",
             (snapshot_id, [p[0] for p in publications], [p[1] for p in publications]),
         )
-        _check_interval(db, snapshot_id)
+        _check_interval(db, members.assessed)
         return load_snapshot(db, snapshot_id)
 
 
-def _check_interval(db: Database, snapshot_id: str) -> None:
-    # Per-source assessments use statement timestamps. Require a common
-    # validity interval across all chosen pins in this MVCC snapshot.
-    if (
-        db.execute(
-            """
-        SELECT FROM (
-            SELECT * FROM kg.snapshot_origin
-            UNION ALL
-            SELECT * FROM kg.snapshot_reporting
-        ) o
+def _check_interval(db: Database, assessed: frozenset[_Pin]) -> None:
+    # Each rights call uses statement time. Reject any transition in the
+    # interval, including on excluded inputs, so all assessments also hold
+    # at transaction start. Keep one stable iteration order for the arrays.
+    crossed = db.execute(
+        """
+        SELECT FROM unnest(%s::text[], %s::integer[], %s::integer[])
+            AS pins(artifact_id, terms_version, decision_version)
         JOIN public.source_release s USING (artifact_id)
         JOIN public.terms_observation t USING (artifact_id, terms_version)
         JOIN public.license_decision d USING (artifact_id, terms_version, decision_version)
-        WHERE o.snapshot_id = %s AND (
-            greatest(s.file_retrieved_at, t.terms_retrieved_at, d.effective_at)
-                > transaction_timestamp() OR d.expires_at <= statement_timestamp()
-        )""",
-            (snapshot_id,),
-        ).fetchone()
-        is not None
-    ):
-        raise PermissionError("Rights boundary crossed during freeze")
+        CROSS JOIN LATERAL unnest(ARRAY[s.file_retrieved_at, t.terms_retrieved_at,
+                                       d.effective_at, d.expires_at]) AS boundary(at_time)
+        WHERE at_time > transaction_timestamp() AND at_time <= statement_timestamp()
+        LIMIT 1
+        """,
+        tuple([row[i] for row in assessed] for i in range(3)),
+    ).fetchone()
+    if crossed is not None:
+        raise PermissionError("Rights boundary crossed during assessment")
 
 
 def verify_lineage(db: Database, snapshot_id: str) -> tuple[Pins, Pins]:
@@ -402,6 +413,14 @@ def verify_lineage(db: Database, snapshot_id: str) -> tuple[Pins, Pins]:
     elif isolation not in (("repeatable read",), ("serializable",)):
         raise RuntimeError("Unsupported snapshot isolation")
     frozen = load_snapshot(db, snapshot_id)
+    successor = db.execute(
+        """SELECT FROM kg.snapshot_membership m
+           JOIN kg.admission_change c ON c.previous_sha256 = m.evidence_id
+           WHERE m.snapshot_id = %s LIMIT 1""",
+        (snapshot_id,),
+    ).fetchone()
+    if successor is not None:
+        raise PermissionError("Frozen evidence corrected or withdrawn")
     members = _population(
         db,
         frozen.source_cutoff,
@@ -424,7 +443,7 @@ def verify_lineage(db: Database, snapshot_id: str) -> tuple[Pins, Pins]:
         )
         if pins != frozenset(stored):
             raise PermissionError("Changed rights, exclusions or source lineage")
-    _check_interval(db, snapshot_id)
+    _check_interval(db, members.assessed)
     return members.origins, members.reporting
 
 

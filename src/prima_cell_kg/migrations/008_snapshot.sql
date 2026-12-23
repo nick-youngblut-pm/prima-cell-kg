@@ -50,7 +50,7 @@ CREATE INDEX origin_snapshots ON kg.snapshot_origin (artifact_id, snapshot_id);
 CREATE TABLE kg.snapshot_reporting (
     snapshot_id kg.label,
     evidence_id public.rights_digest,
-    artifact_id kg.label,
+    artifact_id public.rights_text,
     terms_version integer NOT NULL,
     decision_version integer NOT NULL,
     PRIMARY KEY (snapshot_id, evidence_id, artifact_id),
@@ -160,7 +160,8 @@ CREATE TRIGGER origin_history BEFORE UPDATE OR DELETE OR TRUNCATE ON kg.snapshot
 CREATE FUNCTION kg.lock_snapshot_inputs() RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-    LOCK TABLE public.terms_observation, public.license_decision,
+    LOCK TABLE kg.admission_batch, kg.admission_change,
+        public.terms_observation, public.license_decision,
         kg.experiment_publication, kg.artifact_exclusion, kg.artifact_supersession,
         kg.artifact_experiment IN SHARE MODE;
 END;

@@ -10,8 +10,9 @@ Apply the working Alembic history through the package head, including
 `w008_snapshot`. Give only the trusted builder insert access to the six
 working tables below and full read visibility over their inputs. Deny
 untrusted writes to admission receipts, evidence, lineage and rights.
-Grant each checking role `SELECT` on `public.alembic_working` with no active
-row filtering. Use an idle connection to the working database.
+The builder, exporter and publisher need `USAGE` on schema `kg`, `EXECUTE`
+on `kg.admitted_at(bigint)` and `SELECT` on `public.alembic_working` with
+no active row filtering. Use an idle connection to the working database.
 
 ```python
 from hashlib import sha256
@@ -65,10 +66,14 @@ The policy digest does not grant access.
 - **Publication** must independently recheck current rights, authorizations,
   reviewer verdicts, costs, contents and restoration. For a fresh read-committed
   transaction with row security set to fail on filtering, `verify_origins`
-  takes share locks on mutable eligibility inputs through
+  also rejects any correction or withdrawal of a member since the frozen
+  cutoff. It takes share locks on the admission batch and change tables,
+  rights decisions, terms and other eligibility inputs through
   `kg.lock_snapshot_inputs()`. Grant execute only to the restricted publisher.
-  Hold locks through the decision. A repeatable-read export check alone
-  cannot establish current rights at promotion.
+  Hold locks through the decision. Build a fresh candidate after a
+  correction or withdrawal. Historical membership stays unchanged.
+  A repeatable-read export check alone cannot establish current rights
+  at promotion.
 
 ## Eligibility and history
 
@@ -79,17 +84,23 @@ those receipts. Follow the source artifact and all inputs to their immutable
 datasets and analysis runs. Require agreement between graph and rights
 lineage. Independently follow the reporting release in `kg.evidence.reporting_id`
 through its source releases. A denied reporter cannot contribute even when
-the observation is permitted. Reporter identities do not create extra votes. A publication-only report must also clear every linked experiment
+the observation is permitted. Reporter identities do not create extra votes.
+A publication-only report must also clear every linked experiment
 and its sources. Keep it for coverage without an independent vote. Exclude
 unresolved origins and mixed derivatives with any ineligible input.
+An authorized report with known ancestry but unknown independence stays
+in coverage with no vote. Selecting one experiment for a report never
+reduces the set of sources subject to eligibility checks.
 
 The default builder accepts only public sources with free commercial,
 storage, retention, adaptation and export permissions for the exact audience.
 It claims no controls or notices, so unmet obligations exclude the source.
 Apply supersessions and exclusions on both lineages. Check the snapshot
 policy, the admission access policy and the adapter rules digest shared
-across review scopes. Changed rights or dependencies can block further use of a frozen
-set. Create a fresh candidate to change membership. This in-memory builder
+across review scopes. If a rights boundary for any assessed source crosses
+the transaction interval, the builder aborts. This includes denied inputs.
+Retry in a fresh transaction. Changed rights or dependencies can block
+further use of a frozen set. Create a fresh candidate to change membership. This in-memory builder
 targets small synthetic fixtures. Arbitrary exclusions, proprietary inputs
 and formal evaluation isolation require additional policy and checks.
 
