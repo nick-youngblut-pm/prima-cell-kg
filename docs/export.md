@@ -24,8 +24,10 @@ release namespace. Store it outside the checkout.
    dependencies and recomputed consensus. It reserves a new directory named
    by the SHA-256 of the UTF-8 release ID. A collision stops the export.
 4. Keep the returned snapshot manifest digest in an independent trusted
-   record. After a fresh rights and authority check, reconstruct a separate
-   private copy with `restore_release(new_target, directory, manifest_sha256)`.
+   record. Provision `new_target` as a second empty database with the loader
+   and grants from step 2. After a fresh rights and authority check, call
+   `restore_release(new_target, directory, manifest_sha256)` for that private
+   copy. Use `restore_and_grant` for development reader copies.
    Never obtain the expected digest from the copy being restored.
 5. Before promotion the publisher must call
    `verify_projection(working, target, release)` to compare the pinned files,
