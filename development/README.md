@@ -258,8 +258,12 @@ process. Admission can insert directly and the publication function relies
 on external verification by trusted code. Neither is a general SQL endpoint.
 The working lock calls a protected owner function that takes only ledger
 locks. Publication serializes history and locks controls before verification.
-An earlier reviewer revocation blocks the operation and invalidates the
-review. A later one waits for commit. Restore to a separate closed database
+Disabling the enrolled reviewer in `authority.principal` first invalidates
+the review. If the service holds the locks first, the update waits for commit.
+These locks cover application records only. For a database login or IAM
+revocation, also disable the protected principal or independently block new
+traffic and drain in-flight sessions before relying on the change.
+Restore to a separate closed database
 can leave a private copy after failure and never grants availability.
 [Disposable checks](../tests/test_private_database.py) verify both orders.
 Keep deployment on hold for real identity, network, denial, accounting and
@@ -293,9 +297,15 @@ manifest last. The proposed retention period must respect the
 and withdrawal policy. Require separate approval for an irreversible
 retention lock. Hold publication until the lock and compatibility are
 verified.
-Never reuse a published name. Only the publisher can change the active pointer
-after rechecking eligibility, scope, approvals, independent verdicts, receipts
-and commitments. Hold on any missing or stale evidence. Deployment requires a separately reviewed publication service. This plan grants the publisher no direct authority access.
+
+Never reuse a published name. The storage `publisher` reads approved staging
+objects and creates release objects. It has no database access. Only the
+`publication` service login can record a synthetic generation after checking
+eligibility, scope, approvals, independent verdicts, receipts and commitments.
+Hold on missing or stale evidence. Deployment requires a separately approved
+handoff of verified files from the storage reader and a closed restore session
+from the isolated loader. Neither handoff is configured here. Keep service
+credentials separate. Production pointer authority remains unassigned.
 
 ## Verify before opening access
 
