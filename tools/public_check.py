@@ -83,5 +83,58 @@ if __name__ == "__main__":
         if reason := violation(result.stdout):
             sys.exit(f"Output withheld. Check for {reason} locally.")
         if result.returncode:
+            for path in (
+                b"tests/test_private_database",
+                b"tests/test_development",
+                b"tests/test_admission_postgres",
+                b"tests/test_promotion_postgres",
+                b"tests/test_consensus_postgres",
+                b"tests/test_export",
+                b"prima_cell_kg/provision",
+                b"prima_cell_kg/promotion",
+                b"prima_cell_kg/admission",
+                b"prima_cell_kg/export",
+                b"prima_cell_kg/snapshot",
+                b"prima_cell_kg/evidence_review",
+                b"prima_cell_kg/adapter_validation",
+                b"prima_cell_kg/schema",
+            ):
+                for line in set(re.findall(path + rb"[.]py:(\d{1,4}):", result.stdout)):
+                    print("Synthetic check", path.decode(), int(line))
+            for pattern in (
+                b"InsufficientPrivilege",
+                b"Unexpected ownership",
+                b"Unexpected private database",
+                b"Unexpected schema",
+                b"Unexpected database role",
+                b"Sealed migration",
+                b"SyntaxError",
+                b"PermissionError",
+                b"UndefinedColumn",
+                b"UndefinedTable",
+                b"UndefinedFunction",
+                b"Ambiguous",
+                b"TypeError",
+                b"CheckViolation",
+                b"ValueError",
+                b"RuntimeError",
+                b"AssertionError",
+                b"Timeout",
+                b"Fixture",
+                b"ProgrammingError",
+                b"InvalidTextRepresentation",
+                b"Did not raise",
+                b"UndefinedObject",
+                b"Review access unavailable",
+                b"DuplicateObject",
+                b"OperationalError",
+                b"ActiveSqlTransaction",
+                b"InvalidGrantOperation",
+                b"DuplicateDatabase",
+                b"DependentObjectsStillExist",
+                b"RaiseException",
+            ):
+                if pattern in result.stdout:
+                    print("Synthetic category", pattern.decode())
             sys.exit("Validation failed. Reproduce the check locally.")
         print("Validation and output scan passed.")
