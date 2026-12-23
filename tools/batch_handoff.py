@@ -9,9 +9,11 @@ import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from hashlib import sha256
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
+from prima_cell_kg.checkpoint import Amount, Attempt, BatchTarget, Hold, Intent, State
+from prima_cell_kg.checkpoint import Observation as JobRecord
 from prima_cell_kg.images import ContainerImage
 
 _CHECKPOINT = b"v1 10\n"
@@ -85,6 +87,7 @@ def plan_probe(
     project = development["project"]
     region = development["region"]
     registry = development["registry"]
+    gar = development.get("gar")
     network = development["network"]
     accounts = development["service_accounts"]
     route = development["proposed_routes"]["batch"]
@@ -106,7 +109,10 @@ def plan_probe(
     _require(
         _matches("[1-9][0-9]*", slurm_job_id)
         and isinstance(conversion, ContainerImage)
-        and conversion.reference == approved_reference
+        and isinstance(gar, Mapping)
+        and gar.get("format") == "DOCKER"
+        and gar.get("private") is True
+        and conversion.reference == approved_reference == gar.get("image")
         and approved_reference.startswith(f"{registry}/"),
         "conversion mismatch",
     )
@@ -266,3 +272,79 @@ def inspect(
         "accounting mismatch",
     )
     return Inspection(state, digest, receipt.billed_usd_micros, False)
+
+
+def recorded(attempt: Attempt, container: ContainerImage) -> Recorded:
+    """Project an existing attempt without inferring an ID from backend data."""
+    work = attempt.intent.work
+    if work.batch is None:
+        raise ValueError("missing Batch target")
+    return Recorded(
+        work.batch.project,
+        work.batch.region,
+        attempt.intent.attempt_id,
+        attempt.job_id,
+        work.request_digest,
+        work.route,
+        attempt.state,
+        attempt.output_digest,
+        container,
+    )
+
+
+@dataclass(frozen=True)
+class ProbeEvidence:
+    """One trusted snapshot for the checkpoint inspector and protected accountant."""
+
+    probe: Probe
+    saved_container: ContainerImage
+    max_seconds: int
+    matches: tuple[Observation, ...] = ()
+    slurm: SlurmResult | None = None
+    nonexecution: Job | None = None
+
+    def binding(self) -> tuple[BatchTarget, ContainerImage, str, Amount, int]:
+        probe = self.probe
+        _require(
+            probe.container == self.saved_container
+            and type(self.max_seconds) is int
+            and self.max_seconds >= 300,
+            "invalid probe binding",
+        )
+        return (
+            BatchTarget(probe.project, probe.region),
+            probe.container,
+            probe.request_digest,
+            Amount(probe.maximum_usd_micros),
+            self.max_seconds,
+        )
+
+    def __call__(self, attempt: Attempt) -> tuple[str, str | None]:
+        saved = recorded(attempt, self.saved_container)
+        if attempt.state == "cancelled":
+            expected = saved.bind(self.probe)
+            _require(
+                not self.matches and self.nonexecution == expected,
+                "unverified Batch cancellation",
+            )
+            return "cancelled", None
+        _require(
+            self.nonexecution is None, "execution conflicts with nonexecution evidence"
+        )
+        result = inspect(self.probe, saved, self.matches, slurm=self.slurm)
+        return result.state, result.output_digest
+
+    def lookup(self, intent: Intent, job_id: str | None) -> tuple[JobRecord, ...]:
+        """Validate one Batch record. The checkpoint checks prior state separately."""
+        try:
+            if job_id is None:
+                raise ValueError("missing intended ID")
+            state, digest = self(Attempt(intent, job_id))
+            observed = self.matches[0]
+            if state not in ("pending", "running", "succeeded", "failed"):
+                raise ValueError("unknown job state")
+            return (
+                JobRecord(intent, job_id, cast(State, state), digest, observed.staged),
+            )
+        except ValueError:
+            raise Hold("unverified Batch record") from None

@@ -52,10 +52,11 @@ from tools.batch_handoff import (
     Job,
     Observation,
     Probe,
+    ProbeEvidence,
     Receipt,
-    Recorded,
     SlurmResult,
     inspect,
+    recorded,
 )
 
 database = test_authority.database
@@ -74,22 +75,6 @@ OUTPUT = b"synthetic release manifest"
 DIGEST = sha256(OUTPUT).hexdigest()
 
 
-def recorded(attempt: Attempt, container: ContainerImage) -> Recorded:
-    work = attempt.intent.work
-    assert work.batch is not None
-    return Recorded(
-        work.batch.project,
-        work.batch.region,
-        attempt.intent.attempt_id,
-        attempt.job_id,
-        work.request_digest,
-        work.route,
-        attempt.state,
-        attempt.output_digest,
-        container,
-    )
-
-
 @dataclass
 class BatchEvidence:
     probe: Probe
@@ -98,31 +83,21 @@ class BatchEvidence:
     slurm: SlurmResult | None = None
     nonexecution: Job | None = None
 
-    def binding(self) -> tuple[BatchTarget, ContainerImage, str, Amount, int]:
-        probe = self.probe
-        return (
-            BatchTarget(probe.project, probe.region),
-            probe.container,
-            probe.request_digest,
-            Amount(probe.maximum_usd_micros),
-            330,  # Independently modeled 300 seconds plus startup.
+    def snapshot(self) -> ProbeEvidence:
+        return ProbeEvidence(
+            self.probe,
+            self.saved_container,
+            330,
+            self.matches,
+            self.slurm,
+            self.nonexecution,
         )
 
+    def binding(self) -> tuple[BatchTarget, ContainerImage, str, Amount, int]:
+        return self.snapshot().binding()
+
     def __call__(self, attempt: Attempt) -> tuple[str, str | None]:
-        if attempt.state == "cancelled":
-            expected = recorded(attempt, self.saved_container).bind(self.probe)
-            if self.matches or self.nonexecution != expected:
-                raise ValueError("unverified Batch cancellation")
-            return "cancelled", None
-        if self.nonexecution is not None:
-            raise ValueError("execution conflicts with nonexecution evidence")
-        result = inspect(
-            self.probe,
-            recorded(attempt, self.saved_container),
-            self.matches,
-            slurm=self.slurm,
-        )
-        return result.state, result.output_digest
+        return self.snapshot()(attempt)
 
 
 @pytest.fixture

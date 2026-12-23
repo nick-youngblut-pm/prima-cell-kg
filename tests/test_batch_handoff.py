@@ -12,12 +12,14 @@ from uuid import UUID, uuid4
 import pytest
 
 from containers.provenance import Conversion, digest
+from prima_cell_kg.checkpoint import Attempt, BatchTarget, Hold, Intent, Work, reconcile
 from prima_cell_kg.images import ContainerImage
 from tools.batch_handoff import (
     Inspection,
     Job,
     Observation,
     Probe,
+    ProbeEvidence,
     Receipt,
     Recorded,
     SlurmResult,
@@ -32,12 +34,18 @@ OCI = "sha256:" + "a" * 64
 SQUASHFS = "sha256:" + "b" * 64
 
 
-def development() -> dict[str, Any]:
+def development(registry: str = "test-registry", digest: str = OCI) -> dict[str, Any]:
+    repository = f"{REGION}-docker.pkg.dev/{PROJECT}/{registry}"
     return {
         "environment": "development",
         "project": PROJECT,
         "region": REGION,
-        "registry": f"{REGION}-docker.pkg.dev/{PROJECT}/test-registry",
+        "registry": repository,
+        "gar": {
+            "format": "DOCKER",
+            "private": True,
+            "image": f"{repository}/probe@{digest}",
+        },
         "network": f"projects/{PROJECT}/global/networks/test-network",
         "service_accounts": {"reader": WORKER.replace("worker", "reader")},
         "proposed_routes": {"batch": {"unit": "usd_micros", "ceiling": 100}},
@@ -268,14 +276,12 @@ def test_v1_request_digest() -> None:
             development=development()
             | {"network": f"projects/{PROJECT}/global/networks/other-network"}
         ),
-        plan(
-            development=development()
-            | {"registry": f"{REGION}-docker.pkg.dev/{PROJECT}/other-registry"}
-        ),
+        plan(development=development(registry="other-registry")),
         plan(worker=WORKER.replace("worker", "second")),
         plan(conversion=replace(PROBE.container, recipe="sha256:" + "d" * 64)),
         plan(conversion=replace(PROBE.container, squashfs="sha256:" + "e" * 64)),
         plan(
+            development=development(digest=SQUASHFS),
             approved_reference=JOB.image.replace(OCI, SQUASHFS),
             conversion=replace(
                 PROBE.container, reference=JOB.image.replace(OCI, SQUASHFS)
@@ -343,7 +349,11 @@ def verified_probe(tmp_path: Path) -> tuple[Probe, Recorded, Observation, SlurmR
         recipe=recipe,
         squashfs=squashfs,
     )
-    probe = plan(approved_reference=reference, conversion=checked)
+    probe = plan(
+        development=development(digest=digest(manifest)),
+        approved_reference=reference,
+        conversion=checked,
+    )
     checkpoint = replace(SAVED, request_digest=probe.request_digest, container=checked)
     job = checkpoint.bind(probe)
     assert job.image == reference
@@ -391,3 +401,46 @@ def test_conversion_to_job_and_resume(tmp_path: Path) -> None:
 def test_unpinned_or_ambiguous_image(reference: str) -> None:
     with pytest.raises(ValueError):
         replace(PROBE.container, reference=reference)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"gar": None},
+        {"gar": {}},
+        {"gar": development()["gar"] | {"private": False}},
+        {"gar": development()["gar"] | {"format": "other"}},
+        {
+            "gar": development()["gar"]
+            | {"image": JOB.image.replace("probe@", "other@")}
+        },
+        {"gar": development()["gar"] | {"image": JOB.image.replace(OCI, SQUASHFS)}},
+    ],
+)
+def test_require_planned_platform_image(change: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="conversion"):
+        plan(development=development() | change)
+
+
+def test_checkpoint_and_accountant_share_one_probe_snapshot() -> None:
+    target = BatchTarget(PROJECT, REGION)
+    work = Work("probe", "batch", PROBE.request_digest, target)
+    intent = Intent(work, ATTEMPT)
+    attempt = Attempt(intent, SAVED.job_id)
+    evidence = ProbeEvidence(PROBE, PROBE.container, 330, (DONE,), SLURM)
+    checked = reconcile(attempt, evidence)
+    assert evidence(checked) == ("succeeded", sha256(b"sum=55").hexdigest())
+    assert evidence.binding()[-1] == 330
+    with pytest.raises(ValueError):
+        replace(evidence, max_seconds=299).binding()
+    with pytest.raises(Hold):
+        reconcile(replace(attempt, job_id=None), evidence)
+    for conflict in (
+        replace(evidence, matches=()),
+        replace(evidence, matches=(DONE, DONE)),
+        replace(evidence, slurm=None),
+        replace(evidence, nonexecution=JOB),
+        replace(evidence, saved_container=replace(PROBE.container, squashfs=OCI)),
+    ):
+        with pytest.raises(Hold):
+            reconcile(attempt, conflict)

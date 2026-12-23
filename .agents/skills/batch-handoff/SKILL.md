@@ -31,7 +31,8 @@ capability. Stop at a proposal for any live action.
 3. Require a verified Linux amd64 conversion. Pass the independently
    approved full Google Artifact Registry (GAR) platform reference as
    `approved_reference` and the [verified conversion](../../../containers/README.md)
-   as `conversion`. Check the actual Batch job image against the exact GAR
+   as `conversion`. The development plan must identify that same image by
+   digest in a private Docker repository. Check the actual Batch job image against the exact GAR
    reference on submission and recovery. Pin the successful
    second-phase Slurm job ID. Use its verified input `v1 10\n` (one LF)
    as `/work/checkpoint` on a fresh isolated volume. Run the same image
@@ -69,6 +70,13 @@ capability. Stop at a proposal for any live action.
   `ContainerImage`, checkpoint and return bytes as `SlurmResult`. Require
   the full image and conversion record to match even when two conversions
   yield identical SquashFS bytes. Require both results to equal `sum=55`.
+- For a Batch-only checkpoint, build one immutable `ProbeEvidence` from the
+  trusted probe, saved container, independently bounded billable seconds
+  (including startup and grace), complete matches and verified Slurm result.
+  Use that same snapshot for checkpoint lookup and as the accountant's
+  `inspect_batch` adapter. Supply new evidence on every refresh. The adapter
+  cannot authenticate the records or settle billing. A cancellation requires
+  a separate independent nonexecution record and accountant reconciliation.
 - Reconnect to active work, reuse verified success and record failures.
   Hold on any exception, uncertainty, missing or conflicting evidence.
   Preserve partial output. Never resubmit. Save the verified state and
