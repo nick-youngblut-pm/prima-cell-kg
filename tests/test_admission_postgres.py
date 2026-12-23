@@ -106,7 +106,12 @@ def decision(
 def graph(logins: Sessions) -> Sessions:
     db = logins["owner"]
     upgrade(db, "protected", protected_admin=db.info.user)
-    upgrade(db, "working", "w004_context")
+    upgrade(db, "working")
+    seed_admission(db)
+    return logins
+
+
+def seed_admission(db: Database) -> None:
     store_context(db, "rest", terms={"taxon": "toy"}, design="observational")
     store_context(
         db,
@@ -115,7 +120,6 @@ def graph(logins: Sessions) -> Sessions:
         missing={"cell_line": "unknown"},
         design="observational",
     )
-    upgrade(db, "working")
     for pin in (SOURCE, OTHER, ORIGIN):
         db.execute(
             """
@@ -168,7 +172,6 @@ def graph(logins: Sessions) -> Sessions:
                (2,1,'retired','atlas'),(1,1,'mention','atlas'),(3,1,'site','atlas'),
                (1,1,'beta','digest');
     """)
-    return logins
 
 
 def reconstruct(source: Artifact, locator: str) -> Claim:
@@ -244,11 +247,12 @@ def prepare(
     denials: Denials = (),
     problem: Problem | None = None,
     lifetime: str = "1 day",
+    producer_login: str | None = None,
 ) -> Attempt:
     db, reviewer = graph["owner"], graph["reviewer"]
     access = Access(
         uuid4().hex,
-        Agent(graph["producer"].info.user, "original", "1", "a" * 64),
+        Agent(producer_login or graph["producer"].info.user, "original", "1", "a" * 64),
         Agent(reviewer.info.user, "independent", "1", "b" * 64),
         "team",
         "offline",

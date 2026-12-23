@@ -183,6 +183,39 @@ def test_restore_without_upstream(graph: Database, tmp_path: Path) -> None:
                 export.verify_restore(restored, path, result.manifest_sha256)
 
 
+def test_prior_sealed_revision(graph: Database, tmp_path: Path) -> None:
+    """The lock-only upgrade leaves the sealed projection format unchanged."""
+    _freeze(graph)
+    build_consensus(graph, "example")
+    with graph.transaction():
+        graph.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        graph.execute("SET LOCAL row_security = off")
+        rows = export._working(graph, "example")
+        answers = export._answers(graph, "example", working=True)
+    graph.close()
+    # Construct synthetic prior bytes without altering any migration table.
+    header = list(rows["snapshot"][0])
+    index = TABLES[0].columns.split().index("working_revision")
+    header[index] = "w008_snapshot"
+    rows["snapshot"] = [tuple(header)]
+    with pytest.raises(ValueError, match="Incompatible"):
+        export._stage(tmp_path / "older", rows, answers)
+    header[index] = "w009_consensus"
+    rows["snapshot"] = [tuple(header)]
+    path = tmp_path / "prior"
+    manifest = export._stage(path, rows, answers)
+    assert json.loads(manifest)["working_revision"] == "w009_consensus"
+    (path / "manifest.json").write_bytes(manifest)
+    digest = sha256(manifest).hexdigest()
+    with _closed_database() as db:
+        release = restore_release(db, path, digest)
+        with db.transaction():
+            db.execute("SET LOCAL row_security = off")
+            assert export.verify_restore(db, path, digest) == release
+            assert export._answers(db, "example", working=False) == answers
+            _queries(db)
+
+
 def _still_empty(db: Database) -> None:
     with db.transaction():
         assert db.execute("""SELECT to_regnamespace('serving'), to_regnamespace('projection'),
@@ -206,7 +239,13 @@ def test_refuse_damaged_or_incompatible_release(
             restore_release(db, path, "0" * 64)
         manifest = path / "manifest.json"
         original = manifest.read_bytes()
-        for key in ("format", "schema_sha256", "serving_revision", "logical_sha256"):
+        for key in (
+            "format",
+            "schema_sha256",
+            "working_revision",
+            "serving_revision",
+            "logical_sha256",
+        ):
             changed = export._canonical({**json.loads(original), key: "future"})
             manifest.write_bytes(changed)
             with pytest.raises(ValueError):

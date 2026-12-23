@@ -13,10 +13,10 @@ administrator login pinned in private configuration.
 ```python
 from prima_cell_kg.schema import upgrade, verify_revision
 
-upgrade(owner, "protected", "p002_promotion", protected_admin=configured_login)
+upgrade(owner, "protected", "p003_control_lock", protected_admin=configured_login)
 owner.commit()
 with fresh_owner.transaction():
-    verify_revision(fresh_owner, "protected", "p002_promotion")
+    verify_revision(fresh_owner, "protected", "p003_control_lock")
 ```
 
 The migration preserves the [authority ledger](authority.md) and installs an
@@ -26,21 +26,22 @@ disposable database and a separate empty, closed restore database. Keep
 administrative access, staging files, protected reports and all login
 configuration private.
 
-The [development plan](../development/README.md) puts protected records
-in a separate database. This rehearsal relies on a single transaction
-across the working and protected schemas. Hold cross-database deployment
-until an independent review verifies a transaction boundary and access
-path that preserve these checks. Never grant ownership to a publisher or
-reader to bridge this gap.
+The [development plan](../development/README.md) keeps both histories
+in a fresh private database. The protected administrator grants the
+`publication` login permission to serialize and record a change. The
+storage publisher and serving loader use separate identities. Service
+logins cannot change the protected inputs or grant access to readers.
+Existing split installations require separate reconciliation.
 
-Follow the role setup in [the disposable test](../tests/test_promotion_postgres.py).
+The [disposable rehearsal](../tests/test_promotion_postgres.py) also tests unattended controls.
 The administrator registers a separate login by name and role OID in
 `rehearsal.publisher`. Audit direct and inherited grants, default privileges
 and role assumption. Only the publisher process holds this login. Give it
 read access to the working inputs, both revision tables, snapshot manifest,
 review and scope records, validation, requirements and history. Grant only
-the locking and recording functions shown in the fixture. The approver gets
-`rehearsal.authorize` and the accountant gets `rehearsal.confirm`.
+the required verification, locking and recording functions. The accountant
+gets `rehearsal.confirm`. Development withholds `rehearsal.authorize` even
+from the approver. That separate authorization is only exercised in the fixture.
 Never share these credentials, pool across identities or expose a general
 SQL interface. The publisher code is trusted to verify external files,
 the restore, the working graph and the retained reviews. The protected

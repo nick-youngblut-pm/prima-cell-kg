@@ -28,7 +28,7 @@ from prima_cell_kg.snapshot import (
 )
 
 SERVING = "s001_projection"
-WORKING = "w009_consensus"
+WORKING = "w010_admission_lock"
 VOCABULARY = "w003_identity+w004_context"
 FORMAT = "default-parquet-v1"
 
@@ -142,7 +142,7 @@ def _summary(rows: Rows, answers: str) -> dict[str, Any]:
     header = dict(zip(TABLES[0].columns.split(), rows["snapshot"][0], strict=True))
     policy = default_policy(str(header["audience"]))
     if (
-        header["working_revision"] != WORKING
+        header["working_revision"] not in ("w009_consensus", WORKING)
         or header["serving_revision"] != SERVING
         or header["vocabulary_version"] != VOCABULARY
         or header["scoring_version"] != SCORING_VERSION

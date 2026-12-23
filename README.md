@@ -88,8 +88,10 @@ verify_revision(connection, "working", revision)
 
 - Select `working`, `protected` or `serving` explicitly. Each has a separate
   revision table in `public` by default. A custom rights ledger tracks its own
-  working revision in its selected namespace. For live accounting, use a
-  [separate protected database](docs/authority.md) under independent control.
+  working revision in its selected namespace. For [development](development/README.md),
+  co-locate working and [protected](docs/authority.md) histories in one fresh
+  private database under separate owners and independent administration.
+  Live accounting still requires independent authorization and verification.
   Use an empty, separate database for serving. Its reader only
   checks compatibility. Never run migrations from a reader.
 - Only a designated administrator runs the protected history. Supply

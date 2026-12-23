@@ -116,7 +116,7 @@ contents, service keys or static database passwords in configuration or logs.
   Keep deployment on hold if the provider requires incompatible access.
   Never modify a system role. Audit effective rights independently, including
   PUBLIC access on all databases. The script cannot repair existing grants.
-- In the separate authority database, an independent administrator installs
+- In the private database, an independent administrator installs
   only approved protected Alembic revisions using the dedicated migration
   role. Check the target database and verify the applied revision before use.
   Create the producer IAM database user solely to bind a login name and
@@ -147,9 +147,12 @@ local access denials. Stop if instance or session binding cannot be proven.
 All transport setup and verification remain pending.
 
 The owner pins distinct provisioner and migration account IDs and approved
-Alembic revision IDs in the independent pin. Select the working history for
-the working database, protected for authority, and serving only for both
-snapshot databases. Use explicit packaged revision IDs. Verify they include
+Alembic revision IDs in the independent pin. Use three distinct physical names.
+The `working` and `authority` steps both target `databases.private`.
+Only `snapshot` and `sibling` use the serving history, one fresh database
+per reader. Split configurations are rejected. Do not copy records,
+rename, combine, stamp or adopt existing installations. Reconcile them
+under a separate approved plan. Use explicit packaged revision IDs. Verify they include
 the required objects before approval. Baselines alone are test inputs.
 Review the exact plan including grants, compute `plan_digest(plan)`, and
 record that SHA-256 separately under change control. Never derive the
@@ -168,32 +171,33 @@ database grants across the entire instance through the final grant commit.
 The migration lock covers only its own database. Keep external login gates
 closed throughout.
 
-1. As the restricted provisioner with CREATEDB on the instance, call
-   `create_empty(admin)` on an idle autocommit connection to `postgres`.
-   It creates a database closed to connections, removes PUBLIC access and
-   grants the selected migration administrator CREATE inside that database
-   and CONNECT with grant option before enabling connections. Creation
-   cannot roll back. After interruption inspect state independently and hold
-   for reconciliation. Never retry by dropping or adopting an existing target.
-2. Connect to the new database as provisioner and call `prepare(db)` to
-   restrict the public schema and allow the selected migration administrator
-   to manage objects. Close this session before loading. Remove provisioner
-   access outside approved windows.
-3. For **working and authority only**, call `migrate(db)` as the pinned
-   migration administrator without CREATEDB. This applies the selected
-   Alembic history at READ COMMITTED and verifies the exact revision.
-   Upgrade under change approval with traffic drained. Keep working closed.
-4. For **authority**, follow [owner enrollment](../docs/authority.md).
-   Pin canonical model names and versions in the owner file. Reconcile
-   aliases independently. Under separate approval call `grant_authority(db)`
-   as the protected administrator after enrollment. It checks the protected
-   revision, login names, role IDs, enabled duties and pinned models.
-   It adds only CONNECT and public schema USAGE for the three operational
-   roles. Enrollment controls revision reads and duty-specific access.
-   This initial grant checks enrollment privileges at `p001_authority`
-   or `p002_promotion`. No rehearsal grants are allowed. Rotation, including
-   a model change, is unsupported here. Hold for a separately approved
-   drain, revocation and new enrollment procedure.
+1. Use the `working` step once for the private database and each reader
+   step once for its own database. As the independent provisioner with
+   CREATEDB call `create_empty(admin)` on an idle autocommit connection to
+   `postgres`. This creates a closed database, removes PUBLIC access and
+   grants CONNECT and temporary creation rights to its migration owners.
+   Only the protected owner or a serving owner can delegate CONNECT on
+   its target. Creation cannot roll back. After interruption hold for
+   independent reconciliation. Never retry by dropping or adopting a target.
+2. On the new database call `prepare(db)` as provisioner to restrict
+   `public` and permit the corresponding owners to install their objects.
+   Close each administrative session before connecting as the next login.
+3. For the private database call `migrate(db)` twice under separate logins.
+   The working owner uses `working` through `w010_admission_lock` and owns
+   `kg`, `snapshot_catalog` and the public rights ledger. The protected owner
+   uses `authority` through `p003_control_lock` and owns `authority` and
+   `rehearsal`. Each owns only its own revision table. As provisioner use
+   `working.seal_private(db)` to revoke both CREATE grants from both owners.
+   Keep the provisioner outside application operations.
+4. As working owner call `stage_working(db)` to grant the private services
+   named working rights and the protected owner revision visibility.
+   As protected owner complete [enrollment](../docs/authority.md) with
+   independently reconciled model names and versions. Call `grant_authority(db)`
+   under separate approval. This verifies both histories, enrollment and
+   isolation, registers the publication login, checks object ownership and
+   grants and opens CONNECT in one transaction. Withhold external login
+   on any failure. Changes and rotation require a separately approved
+   drain, audit, revocation and re-enrollment procedure.
 5. For **snapshot or sibling**, leave the prepared database empty.
    Never call `migrate` on serving targets. The private export check uses
    `export_release` on its own fresh, prepared target with no readers.
@@ -238,21 +242,32 @@ on revision metadata.
 | Batch pull identity | Repository reader for direct pulls only. No database access. |
 | External worker | Use the private converted image and create unique staging objects. No registry or database access. |
 | Ingestion | Read the dedicated managed credential and approved staging objects. No database access. |
+| Admission service | Read working inputs and review controls. Lock both histories and append batches, evidence, changes and rejections. |
+| Publication service | Verify working inputs, validation and review controls. Serialize and record a synthetic generation through protected functions. |
 | Independent reviewer | Record verdicts through the authority interface using separately scoped review material. |
 | Designated approver | Approve scope, routes and candidate digest through authority functions only. |
-| Accountant | Read authority exposure, scope, route, reservation and receipt. Reserve and settle only through authority functions. |
+| Accountant | Read authority exposure, scope, route, reservation and receipt. Reserve and settle through authority functions. Confirm rehearsal accounting separately. |
 | Publisher | Read approved staging objects and create release objects after checks. No database access. |
 | Builder | Read authorized frozen objects. No database access. |
 | Reader and sibling reader | Each connects only to its own database and reads the `serving` views for snapshot, relationship, evidence, reporting, lineage, dependency, context, term and component. No access to `projection` tables. |
 | Provisioner | Approved creation, temporary maintenance CONNECT and initial database setup. No standing application data access. |
 
-**Deployment holds.** The disposable admission tests combine working and
-protected histories for one atomic transaction. This plan separates those
-databases. Hold admission until an independently verified transaction
-boundary and a restricted service access path exist. The protected
-promotion rehearsal also requires separate job identities and grants.
-Neither route exposes a workload SQL entry point here. Never substitute
-owner credentials or grant private table access to bridge these gaps.
+**Transaction boundary.** Each trusted service owns a single READ COMMITTED
+transaction in the private database. Restrict its credentials to the approved
+process. Admission can insert directly and the publication function relies
+on external verification by trusted code. Neither is a general SQL endpoint.
+The working lock calls a protected owner function that takes only ledger
+locks. Publication serializes history and locks controls before verification.
+Disabling the enrolled reviewer in `authority.principal` first invalidates
+the review. If the service holds the locks first, the update waits for commit.
+These locks cover application records only. For a database login or IAM
+revocation, also disable the protected principal or independently block new
+traffic and drain in-flight sessions before relying on the change.
+Restore to a separate closed database
+can leave a private copy after failure and never grants availability.
+[Disposable checks](../tests/test_private_database.py) verify both orders.
+Keep deployment on hold for real identity, network, denial, accounting and
+operator evidence. No unattended authorization is granted.
 
 Batch limits are proposals only. The [handoff tool](../tools/batch_handoff.py)
 requires a runtime worker outside the plan's accounts. It rejects the
@@ -282,9 +297,15 @@ manifest last. The proposed retention period must respect the
 and withdrawal policy. Require separate approval for an irreversible
 retention lock. Hold publication until the lock and compatibility are
 verified.
-Never reuse a published name. Only the publisher can change the active pointer
-after rechecking eligibility, scope, approvals, independent verdicts, receipts
-and commitments. Hold on any missing or stale evidence. Deployment requires a separately reviewed publication service. This plan grants the publisher no direct authority access.
+
+Never reuse a published name. The storage `publisher` reads approved staging
+objects and creates release objects. It has no database access. Only the
+`publication` service login can record a synthetic generation after checking
+eligibility, scope, approvals, independent verdicts, receipts and commitments.
+Hold on missing or stale evidence. Deployment requires a separately approved
+handoff of verified files from the storage reader and a closed restore session
+from the isolated loader. Neither handoff is configured here. Keep service
+credentials separate. Production pointer authority remains unassigned.
 
 ## Verify before opening access
 
@@ -354,8 +375,8 @@ isolate the target, revoke bindings and drain sessions before investigating.
    same process. Verify automatic renewal without manually supplied credentials
    and confirm a revoked login fails. Test every allow and denial above with
    actual workload identities. Require privilege errors on disallowed writes
-   and failed reader connections to all other databases, including working,
-   authority, sibling, maintenance (`postgres`) and templates. A timeout or
+   and failed reader connections to all other databases, including private,
+   sibling, maintenance (`postgres`) and templates. A timeout or
    missing object proves no denial.
 5. **Serving.** Keep generation, audience, purpose, identity and status in a
    restricted catalog outside immutable manifests. Separate evaluation and

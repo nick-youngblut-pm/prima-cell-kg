@@ -43,7 +43,7 @@ def settings(tmp_path: Path) -> Path:
                 name = "probe"
             if key == "image_sha256":
                 name = "a" * 64
-            if key in {"working", "authority", "snapshot", "sibling"}:
+            if key in {"private", "snapshot", "sibling"}:
                 name = key
             line = f'{key} = "{name}"'
         lines.append(line.replace(" = 0", " = 10"))
@@ -128,6 +128,10 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         )
     database = result["sql"]
     assert database["restores"] == {}
+    assert set(database["databases"]) == {"private", "snapshot", "sibling"}
+    assert database["services"] == {
+        d: expected_logins(settings)[d] for d in ("admission", "publication")
+    }
     assert database["principals"] == {
         duty: expected_logins(settings)[duty]
         for duty in ("reviewer", "approver", "producer", "accountant")
@@ -227,10 +231,14 @@ def test_no_plan_on_mismatch(
         ('"test-sibling-reader"', '"test-reader"'),
         ('"test-release-bucket"', '"test-staging-bucket"'),
         ('"sibling"', '"snapshot"'),
+        ('"private"', '"snapshot"'),
+        ('private = "private"', 'working = "working"\nauthority = "authority"'),
+        ('"test-admission"', '"test-ingestion"'),
+        ('"test-publication"', '"test-admission"'),
         ('"snapshot"', '"postgres"'),
         ('"snapshot"', '"cloudsqladmin"'),
-        ('"working"', '"template0"'),
-        ('"authority"', '"template1"'),
+        ('"private"', '"template0"'),
+        ('"private"', '"template1"'),
         ('"snapshot"', '"a/b"'),
         ('"test-instance"', '"other-project:region:instance"'),
         ('"test-release-prefix"', '""'),
@@ -298,7 +306,8 @@ def _database(
     if not dsn:
         pytest.fail("Set TEST_DATABASE_URL or select -m 'not postgres'")
     name = "test_" + uuid4().hex
-    old = tomllib.loads(settings.read_text())["databases"][tier]
+    physical = tier if history == "serving" else "private"
+    old = tomllib.loads(settings.read_text())["databases"][physical]
     settings.write_text(settings.read_text().replace(f'"{old}"', f'"{name}"'))
     result = plan(settings, pin)
     target = Target(
@@ -314,12 +323,15 @@ def _database(
     admins = expected_logins(pin, "administrators")
     creator = admins["provisioner"]
     owner = admins[history]
+    owners = (
+        [owner] if history == "serving" else [admins["working"], admins["protected"]]
+    )
     with psycopg.connect(dsn, autocommit=True) as root, ExitStack() as cleanup:
         marker = result["sql"]["iam_marker"]
         if marker:
             root.execute("CREATE ROLE cloudsqliamserviceaccount NOLOGIN")
             cleanup.callback(root.execute, "DROP ROLE cloudsqliamserviceaccount")
-        for login in [*logins.values(), creator, owner]:
+        for login in [*logins.values(), creator, *owners]:
             privileges = (
                 sql.SQL("CREATEDB") if login == creator else sql.SQL("NOCREATEDB")
             )
@@ -347,7 +359,7 @@ def _database(
                     sql.Identifier(creator)
                 )
             )
-            for login in [*logins.values(), creator, owner]:
+            for login in [*logins.values(), creator, *owners]:
                 assert root.execute(
                     "SELECT has_database_privilege(%s::name, 'postgres', 'CONNECT')",
                     (login,),
@@ -372,14 +384,17 @@ def _database(
             with pytest.raises(ValueError, match="packaged history"):
                 target.create_empty(admin)
             pin.write_text(original)
-            target.create_empty(admin)
+            creator_target = (
+                replace(target, tier="working") if tier == "authority" else target
+            )
+            creator_target.create_empty(admin)
             cleanup.callback(
                 root.execute, sql.SQL("DROP DATABASE {}").format(sql.Identifier(name))
             )
         with psycopg.connect(dsn, dbname=name, user=creator) as db:
             with db.transaction(), pytest.raises(ValueError, match="Idle"):
                 target.prepare(db)
-            target.prepare(db)
+            creator_target.prepare(db)
             with pytest.raises(PermissionError):
                 target.migrate(db)
         with psycopg.connect(dsn, dbname=name, user=owner) as db:
@@ -432,53 +447,10 @@ def test_migration_grants(settings: Path, pin: Path, tier: str, revision: str) -
     with _database(settings, pin, tier, history) as (target, db):
         assert target.migrate(db) == revision
         assert target.migrate(db) == revision
-        if tier == "working":
-            with pytest.raises(ValueError, match="authority"):
-                target.grant_authority(db)
-            assert_closed(db, logins)
-            check_access(db, logins, history, revision, set())
-            return
-        with pytest.raises(PermissionError, match="enrollment"):
-            target.grant_authority(db)
-        with db.transaction():
-            for duty, model, version in (
-                ("approver", None, None),
-                ("accountant", None, None),
-                ("reviewer", "model-b", "v2"),
-                ("producer", "model-a", "v1"),
-            ):
-                db.execute(
-                    "SELECT authority.enroll(%s,%s,%s,%s)",
-                    (logins[duty], duty, model, version),
-                )
-            db.execute(
-                "UPDATE authority.principal SET model_version='wrong' WHERE duty='producer'"
-            )
-        with pytest.raises(PermissionError, match="enrollment"):
+        with pytest.raises(ValueError, match="authority"):
             target.grant_authority(db)
         assert_closed(db, logins)
-        with db.transaction():
-            db.execute(
-                "UPDATE authority.principal SET model_version='v1' WHERE duty='producer'"
-            )
-            db.execute(
-                sql.SQL("GRANT EXECUTE ON FUNCTION authority.reserve TO {}").format(
-                    sql.Identifier(logins["reviewer"])
-                )
-            )
-        with pytest.raises(PermissionError, match="privileges"):
-            target.grant_authority(db)
-        assert_closed(db, logins)
-        with db.transaction():
-            db.execute(
-                sql.SQL("REVOKE EXECUTE ON FUNCTION authority.reserve FROM {}").format(
-                    sql.Identifier(logins["reviewer"])
-                )
-            )
-        assert target.grant_authority(db) == revision
-        check_access(
-            db, logins, history, revision, {"approver", "reviewer", "accountant"}
-        )
+        check_access(db, logins, history, revision, set())
 
 
 def check_access(
@@ -508,11 +480,13 @@ def check_access(
                 f"DELETE FROM public.alembic_{history}",
             ]
             if history == "protected":
-                if revision == "p002_promotion":
+                if revision == "p003_control_lock":
                     assert reader.execute("""
                         SELECT bool_or(has_function_privilege(p.oid, 'EXECUTE'))
                         FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-                        WHERE n.nspname='rehearsal'""").fetchone() == (False,)
+                        WHERE n.nspname='rehearsal'""").fetchone() == (
+                        duty == "accountant",
+                    )
                     denied.append("SELECT * FROM rehearsal.active")
                 for function, actor in (
                     ("approve_scope", "approver"),

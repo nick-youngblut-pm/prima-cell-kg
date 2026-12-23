@@ -10,8 +10,10 @@ from prima_cell_kg.schema import _history
 
 _READERS = {"snapshot": "reader", "sibling": "sibling_reader"}
 _AUTHORITY = ("approver", "accountant", "reviewer", "producer")
+_SERVICES = ("admission", "publication")
 _ACCOUNTS = {
     *_AUTHORITY,
+    *_SERVICES,
     *_READERS.values(),
     "ingestion",
     "publisher",
@@ -154,7 +156,9 @@ def development_plan(
         raise ValueError("Retention exceeds storage limit")
     if config["staging_bucket"] == config["release_bucket"]:
         raise ValueError("Separate buckets required")
-    databases = _distinct(config["databases"], set(HISTORIES), r"[a-z][a-z0-9_]{0,62}")
+    databases = _distinct(
+        config["databases"], {"private", *_READERS}, r"[a-z][a-z0-9_]{0,62}"
+    )
     if {"postgres", "template0", "template1", "cloudsqladmin"} & set(
         databases.values()
     ):
@@ -222,6 +226,7 @@ def development_plan(
             "administrators": {duty: logins[duty] for duty in admins},
             "iam_marker": pin["iam_marker"],
             "principals": {duty: logins[duty] for duty in _AUTHORITY},
+            "services": {duty: logins[duty] for duty in _SERVICES},
             "models": models,
             "restores": {
                 tier: {
