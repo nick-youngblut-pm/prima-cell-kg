@@ -2,6 +2,7 @@
 
 import os
 from hashlib import sha256
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -21,11 +22,15 @@ from prima_cell_kg.snapshot import (
     verify_origins,
     verify_reporting,
 )
-from tests import test_schema
+from tests import test_authority, test_schema
 from tests.test_evidence_fixture import DATA, EXPECTED
+from tests.test_evidence_review_postgres import Sessions
+from tests.test_fixture_regression import admitted_fixture
 from tests.test_lineage import derived, populate, release
 
 empty_db = test_schema.empty_db
+database = test_authority.database
+logins = test_authority.logins
 
 pytestmark = pytest.mark.postgres
 POLICY = sha256(default_policy("team")).hexdigest()
@@ -403,7 +408,14 @@ def test_catalog_is_separate_and_retirement_final(
     with pytest.raises(errors.CheckViolation), db.transaction():
         db.execute("UPDATE snapshot_catalog.generation SET status='ready'")
     db.execute("""UPDATE snapshot_catalog.generation
-                  SET status='ready', verified_at=clock_timestamp()""")
+                  SET status='ready', verified_at=clock_timestamp()-interval '1 minute'""")
+    db.execute("UPDATE snapshot_catalog.generation SET verified_at=clock_timestamp()")
+    for query in (
+        "UPDATE snapshot_catalog.generation SET verified_at=verified_at-interval '1 second'",
+        "UPDATE snapshot_catalog.generation SET verified_at=clock_timestamp()+interval '1 day'",
+    ):
+        with pytest.raises(errors.CheckViolation), db.transaction():
+            db.execute(query)
     db.commit()
 
     # Abort after all writes but before commit. No reservation or inventory change.
@@ -427,8 +439,15 @@ def test_catalog_is_separate_and_retirement_final(
         "UPDATE snapshot_catalog.generation SET status='retired' WHERE generation=1"
     )
     assert not db.execute(ready).fetchall()
+    for terminal in (1, 2):
+        with pytest.raises(errors.CheckViolation), db.transaction():
+            db.execute(
+                """UPDATE snapshot_catalog.generation SET status='ready',
+                verified_at=clock_timestamp() WHERE generation=%s""",
+                (terminal,),
+            )
+        assert not db.execute(ready).fetchall()
     for query in (
-        "UPDATE snapshot_catalog.generation SET status='ready', verified_at=now()",
         "DELETE FROM snapshot_catalog.generation",
         "UPDATE snapshot_catalog.manifest SET logical_sha256=repeat('a',64)",
     ):
@@ -636,7 +655,9 @@ def test_publisher_locks_current_inputs(graph: Database) -> None:
         ) as other,
     ):
         db.execute("SET LOCAL row_security = off")
+        db.execute("SET LOCAL statement_timeout = 0")
         verify_origins(db, "checked")
+        assert db.execute("SHOW statement_timeout").fetchone() == ("30s",)
         other.execute("SET LOCAL lock_timeout = '100ms'")
         for query in (
             "LOCK TABLE kg.admission_batch IN ROW EXCLUSIVE MODE",
@@ -691,3 +712,35 @@ def test_successors_hold_promotion_without_changing_history(
     fresh = freeze(db, "fresh")
     assert version("original") not in fresh.evidence_ids
     assert (version("correction") in fresh.evidence_ids) != withdraw
+
+
+def test_publisher_lock_wait_honors_short_timeout(graph: Database) -> None:
+    db = graph
+    freeze(db, "checked")
+    with psycopg.connect(
+        os.environ["TEST_DATABASE_URL"], dbname=db.info.dbname
+    ) as other:
+        other.execute("LOCK TABLE kg.admission_batch IN ROW EXCLUSIVE MODE")
+        with pytest.raises(errors.QueryCanceled), db.transaction():
+            db.execute("SET LOCAL row_security = off")
+            db.execute("SET LOCAL statement_timeout = '100ms'")
+            verify_origins(db, "checked")
+
+
+@pytest.mark.skipif(os.getenv("GITHUB_ACTIONS") != "true", reason="CI cluster only")
+def test_freeze_reviewed_admissions(logins: Sessions, tmp_path: Path) -> None:
+    admitted_fixture(logins, tmp_path)
+    db = logins["owner"]
+    first = freeze(db, "reviewed")
+    assert first.membership_sha256 == freeze(db, "replayed").membership_sha256
+    assert {
+        row[0]
+        for row in db.execute(
+            """SELECT e.locator FROM kg.snapshot_membership m
+               JOIN kg.evidence e ON e.stable_id = m.evidence_id
+               WHERE m.snapshot_id='reviewed'"""
+        )
+    } == set(EXPECTED["snapshots"]["default"]["authorized"])
+    with db.transaction():
+        db.execute("SET LOCAL row_security = off")
+        assert {pin[0] for pin in verify_origins(db, "reviewed")} == first.evidence_ids

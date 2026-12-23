@@ -407,6 +407,8 @@ def verify_lineage(db: Database, snapshot_id: str) -> tuple[Pins, Pins]:
         "SHOW row_security"
     ).fetchone() != ("off",):
         raise RuntimeError("Use an explicit transaction with row_security off")
+    if db.execute("SHOW statement_timeout").fetchone() == ("0",):
+        db.execute("SET LOCAL statement_timeout = '30s'")
     isolation = db.execute("SHOW transaction_isolation").fetchone()
     if isolation == ("read committed",):
         db.execute("SELECT kg.lock_snapshot_inputs()")

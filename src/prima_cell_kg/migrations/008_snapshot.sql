@@ -207,6 +207,9 @@ BEGIN
         IF OLD.status = 'building' AND NEW.status IN ('ready','failed')
             AND (NEW.verified_at IS NULL OR NEW.verified_at <= clock_timestamp()) THEN
             RETURN NEW;
+        ELSIF OLD.status = 'ready' AND NEW.status = 'ready'
+            AND NEW.verified_at > OLD.verified_at AND NEW.verified_at <= clock_timestamp() THEN
+            RETURN NEW;
         ELSIF OLD.status = 'ready' AND NEW.status = 'retired'
             AND NEW.verified_at = OLD.verified_at THEN
             RETURN NEW;

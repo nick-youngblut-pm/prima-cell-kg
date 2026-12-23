@@ -7,9 +7,10 @@ transition or active release pointer. Production use remains out of scope.
 ## Build and consume
 
 Apply the working Alembic history through the package head, including
-`w008_snapshot`. Give only the trusted builder insert access to the six
-working tables below and full read visibility over their inputs. Deny
-untrusted writes to admission receipts, evidence, lineage and rights.
+`w008_snapshot`. Give only the trusted builder `SELECT` and `INSERT` on all
+six working tables below. Give downstream jobs read-only access to the
+frozen tables they check. Both need full visibility over their inputs.
+Deny untrusted writes to admission receipts, evidence, lineage and rights.
 The builder, exporter and publisher need `USAGE` on schema `kg`, `EXECUTE`
 on `kg.admitted_at(bigint)` and `SELECT` on `public.alembic_working` with
 no active row filtering. Use an idle connection to the working database.
@@ -75,6 +76,10 @@ The policy digest does not grant access.
   A repeatable-read export check alone cannot establish current rights
   at promotion.
 
+Set a finite transaction-local statement timeout before checking lineage,
+including when waiting on locks. If the timeout is disabled, the helper
+sets a 30-second limit for the rest of the transaction.
+
 ## Eligibility and history
 
 Start from `kg.admitted_at(source_cutoff)`. Each version links through
@@ -97,10 +102,11 @@ storage, retention, adaptation and export permissions for the exact audience.
 It claims no controls or notices, so unmet obligations exclude the source.
 Apply supersessions and exclusions on both lineages. Check the snapshot
 policy, the admission access policy and the adapter rules digest shared
-across review scopes. If a rights boundary for any assessed source crosses
-the transaction interval, the builder aborts. This includes denied inputs.
-Retry in a fresh transaction. Changed rights or dependencies can block
-further use of a frozen set. Create a fresh candidate to change membership. This in-memory builder
+across review scopes. The builder checks for rights changes from transaction
+start through the start of the final assessment statement. If a time boundary
+falls in that interval, even on denied inputs, retry in a fresh transaction.
+Expiry after that check requires fresh verification before use. Create a
+fresh candidate to change membership. This in-memory builder
 targets small synthetic fixtures. Arbitrary exclusions, proprietary inputs
 and formal evaluation isolation require additional policy and checks.
 
@@ -115,7 +121,9 @@ copy ready. Record the applied revision and workload binding on the
 generation. The inventory stores assertions by this trusted job. It makes
 no connection to the serving target.
 
-A generation starts in `building`. A failed attempt is terminal and leaves
+A generation starts in `building`. Rechecking a ready copy may advance
+`verified_at` without changing its bindings. The timestamp cannot move
+backward or into the future. A failed attempt is terminal and leaves
 the previous ready copy intact. Retire a ready generation and mark its
 verified replacement ready in one transaction. At most one is ready per
 snapshot. Retired rows stay in history and cannot reappear in
