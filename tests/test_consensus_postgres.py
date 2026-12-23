@@ -223,3 +223,28 @@ def test_incomplete_or_inconsistent_results_cannot_pass_verification(
         with pytest.raises(ValueError, match="inconsistent"):
             verify_consensus(db, "candidate")
     assert build_consensus(db, "candidate") == verify_consensus(db, "candidate")
+
+
+def test_committed_subset_is_never_repaired_by_replay(graph: Database) -> None:
+    db = graph
+    _freeze(db, "full")
+    build_consensus(db, "full")
+    _freeze(db, "partial")
+    with db.transaction():
+        db.execute("""INSERT INTO kg.consensus
+              (snapshot_id, assertion_id, scoring_version, input_sha256, input_count,
+               support, opposition, qualified_null, unresolved, inconclusive,
+               unknown_origin, overlapping, excluded)
+            SELECT 'partial', assertion_id, scoring_version, input_sha256, input_count,
+                   support, opposition, qualified_null, unresolved, inconclusive,
+                   unknown_origin, overlapping, excluded
+            FROM kg.consensus WHERE snapshot_id='full' AND assertion_id='up'""")
+        db.execute("""INSERT INTO kg.consensus_input
+            SELECT 'partial', assertion_id, scoring_version, evidence_id, group_id, stance, outcome
+            FROM kg.consensus_input WHERE snapshot_id='full' AND assertion_id='up'""")
+    for operation in (verify_consensus, build_consensus):
+        with pytest.raises(ValueError, match="inconsistent"):
+            operation(db, "partial")
+    assert db.execute(
+        "SELECT assertion_id FROM kg.consensus WHERE snapshot_id='partial'"
+    ).fetchall() == [("up",)]

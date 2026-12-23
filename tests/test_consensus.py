@@ -29,6 +29,7 @@ def _metadata(key: str) -> _Metadata:
         DATA["proteins"][claim["target"]]["state"],
         DATA["contexts"][claim["context"]]["condition"],
         DATA["predicate"]["readout"],
+        "observed",
         "assay-v1",
         "pass",
         Decimal("-0.1") if "null_ci95" in report else None,
@@ -170,7 +171,7 @@ def test_unknown_scope_and_unknown_origins_cannot_authorize_comparisons() -> Non
     assert up.unknown_origin == 1 and not up.voting
 
 
-def test_unresolved_overlap_cannot_enable_an_opposite_sign_vote() -> None:
+def test_unresolved_overlap_cannot_cast_an_opposite_sign_vote() -> None:
     reports = _reports("original", "repeat", "contrary")
     reports["original"] = replace(reports["original"], units=frozenset({"a", "d"}))
     reports["repeat"] = replace(reports["repeat"], units=frozenset({"a", "b"}))
@@ -180,8 +181,8 @@ def test_unresolved_overlap_cannot_enable_an_opposite_sign_vote() -> None:
         _metadata("contrary"),
     ]
     down, up = _score(selected, reports)
-    assert up.overlapping == 2 and not up.voting
-    assert down.support == down.voting == 1
+    assert up.overlapping == down.overlapping == 2
+    assert up.opposition == up.voting == down.support == down.voting == 1
 
 
 def test_replay_binds_both_sources_without_counting_reporters() -> None:
@@ -224,3 +225,53 @@ def test_one_assertion_cannot_mix_assays(second: _Metadata) -> None:
     for metadata in ([_metadata("original"), second], [second, _metadata("original")]):
         with pytest.raises(ValueError, match="Mixed readouts or conditions"):
             _score(metadata, reports)
+
+
+def test_inconclusive_query_can_still_have_independent_opposition() -> None:
+    reports = _reports("weak", "contrary")
+    selected = [_metadata(k) for k in reports]
+    down, up = _score(selected, reports)
+    assert up.inconclusive == up.opposition == up.voting == 1
+    assert down.support == down.voting == 1
+    assert _score(selected[::-1], reports) == (down, up)
+
+
+@pytest.mark.parametrize("status", ["inferred", "hypothesis"])
+def test_only_observed_effects_vote_on_regulation(status: str) -> None:
+    reports = _reports("original", "contrary")
+    if status == "hypothesis":
+        reports["original"] = replace(reports["original"], stance=Stance.INCONCLUSIVE)
+    selected = [
+        replace(_metadata("original"), epistemic_status=status),
+        _metadata("contrary"),
+    ]
+    down, up = _score(selected, reports)
+    assert up.excluded == 1 and not up.eligible
+    assert down.support == down.voting == 1 and not down.opposition
+
+
+def test_comparable_signs_share_one_observation_partition() -> None:
+    reports = _reports("original", "repeat", "second", "contrary")
+    for report, units in zip(reports.values(), ("ab", "bc", "d", "a"), strict=True):
+        reports[report.stable_id] = replace(report, units=frozenset(units))
+    selected = [_metadata(k) for k in reports]
+    down, up = _score(selected, reports)
+    assert _score(selected[::-1], reports) == (down, up)
+    assert up.support == down.opposition == 2
+    assert down.support == up.opposition == 1
+    assert down.overlapping == up.overlapping == 1
+    assert {r.group_id for r in up.inputs} == {r.group_id for r in down.inputs}
+    assert [r.evidence_id for r in up.inputs if r.outcome == "overlapping"] == [
+        "original"
+    ]
+
+
+def test_conflicting_support_does_not_transfer_as_clean_opposition() -> None:
+    reports = _reports("original", "precise", "contrary")
+    reports["precise"] = replace(reports["precise"], units=reports["original"].units)
+    selected = [_metadata(k) for k in reports]
+    down, up = _score(selected, reports)
+    assert _score(selected[::-1], reports) == (down, up)
+    assert up.unresolved == up.opposition == 1
+    assert down.support == down.voting == 1 and not down.opposition
+    assert down.excluded == 1

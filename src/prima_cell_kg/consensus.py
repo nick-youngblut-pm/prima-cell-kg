@@ -1,6 +1,6 @@
 """Descriptive agreement over immutable working snapshots.
 
-Only an authorized builder may run this code. Export uses verify_consensus in
+See docs/consensus.md for grants and scoring rules. Export uses verify_consensus in
 its own repeatable-read transaction. Counts describe selected reports only.
 An exclusion here is a failed scoring rule inside that selection. Never infer
 or expose counts for studies outside the snapshot.
@@ -92,6 +92,7 @@ class _Metadata:
     target_state: str | None
     conditions: str
     readout: str
+    epistemic_status: str
     quality_rule: str
     quality_assessment: str
     margin_low: Decimal | None
@@ -109,6 +110,7 @@ class _Metadata:
                 self.scope_state == "independent"
                 or (self.scope_state == "specified" and self.exact_scope)
             )
+            and self.epistemic_status == "observed"
             and self.quality_rule == "assay-v1"
             and self.quality_assessment == "pass"
             and self.readout == "activity"
@@ -157,6 +159,7 @@ def _summarize(
     assertion_id: str,
     reports: list[Report],
     excluded: list[str],
+    overlaps: list[str],
     sources: dict[str, _Metadata],
 ) -> Consensus:
     result = group_reports(reports)
@@ -169,7 +172,7 @@ def _summarize(
             rows.append(Input(key, group_id, stances[key].value, group.stance.value))
     for ids, reason in (
         (result.unknown, "unknown_origin"),
-        (result.overlapping, "overlapping"),
+        (overlaps, "overlapping"),
         (excluded, "excluded"),
     ):
         rows.extend(Input(key, None, None, reason) for key in ids)
@@ -189,7 +192,7 @@ def _summarize(
         counts[Stance.CONFLICT],
         counts[Stance.INCONCLUSIVE],
         len(result.unknown),
-        len(result.overlapping),
+        len(overlaps),
         len(excluded),
         inputs,
     )
@@ -217,36 +220,56 @@ def _score(
             continue
         items.append(report)
 
-    # A citation or ambiguous pool cannot supply a missing condition or
-    # vote against another claim. Re-group after adding comparable reports
-    # so a shared sample across signs still contributes at most one vote.
-    resolved = {
-        key
-        for items in selected.values()
-        for group in group_reports(items).groups
-        for key in group.reports
-    }
-    by_scope: dict[Scope, list[tuple[Claim, Report]]] = defaultdict(list)
-    comparisons: dict[str, Claim] = {}
-    for m in metadata:
-        if m.evidence_id not in resolved:
-            continue
-        report = reports[m.evidence_id]
-        claim = m.exclusive_claim()
-        if claim and report.stance != Stance.INCONCLUSIVE:
-            comparisons[m.assertion_id] = claim
-            if report.stance == Stance.SUPPORT:
-                by_scope[claim.scope].append((claim, report))
+    # Resolve footprints jointly across matched signs, before converting
+    # either sign to opposition. A smaller estimate on one side can resolve
+    # ambiguous pools on the other. Only attributable reports define queries.
+    claims: dict[str, Claim] = {}
+    owners: dict[Claim, str] = {}
+    for key, items in selected.items():
+        for report in items:
+            if report.units and (claim := sources[report.stable_id].exclusive_claim()):
+                claims[key] = claim
+                owners[claim] = key
+                break
 
     summaries = []
     for key in sorted(selected):
-        items = selected[key]
-        if query := comparisons.get(key):
-            for observation, report in by_scope[query.scope]:
-                stance = classify(query, observation, exclusive=True)
-                if stance == Stance.OPPOSITION:
-                    items.append(replace(report, stance=stance))
-        summaries.append(_summarize(key, items, excluded[key], sources))
+        own = selected[key]
+        opposite: list[Report] = []
+        if query := claims.get(key):
+            other = replace(query, sign=-query.sign)
+            if (
+                other in owners
+                and classify(query, other, exclusive=True) == Stance.OPPOSITION
+            ):
+                opposite = selected[owners[other]]
+
+        # Only the sample partition matters here. Stances on different
+        # assertions are not yet comparable.
+        partition = group_reports(own + opposite)
+        withheld = set(partition.overlapping)
+        overlaps = [r.stable_id for r in own if r.stable_id in withheld]
+        items = [r for r in own if r.stable_id not in withheld]
+        if opposite:
+            overlaps.extend(
+                r.stable_id
+                for r in opposite
+                if r.stable_id in withheld and r.stance == Stance.SUPPORT
+            )
+            # A support disputed by another report of the same experiment
+            # stays unresolved on its own claim. Withhold it on this claim
+            # instead of turning just one side of the dispute into opposition.
+            independent = [r for r in opposite if r.stable_id not in withheld]
+            for group in group_reports(independent).groups:
+                for evidence_id in group.reports:
+                    report = reports[evidence_id]
+                    if report.stance != Stance.SUPPORT:
+                        continue
+                    if group.stance == Stance.CONFLICT:
+                        excluded[key].append(evidence_id)
+                    else:
+                        items.append(replace(report, stance=Stance.OPPOSITION))
+        summaries.append(_summarize(key, items, excluded[key], overlaps, sources))
     return tuple(summaries)
 
 
@@ -269,7 +292,8 @@ def _compute(db: Database, snapshot_id: str) -> tuple[Consensus, ...]:
                    kg.match_context(a.scope_id, a.scope_id) = 'exact' AS exact_scope,
                    a.sign, a.mechanism,
                    a.source_state, a.target_state, e.conditions, e.readout,
-                   e.quality_rule, e.quality_assessment, e.margin_low, e.margin_high,
+                   e.epistemic_status, e.quality_rule, e.quality_assessment,
+                   e.margin_low, e.margin_high,
                    o.artifact_id AS origin_id, r.artifact_id AS reporting_id
             FROM kg.snapshot_membership m
             JOIN kg.evidence e ON e.stable_id = m.evidence_id
@@ -347,7 +371,11 @@ def _check(
 
 
 def verify_consensus(db: Database, snapshot_id: str) -> tuple[Consensus, ...]:
-    """Reconstruct and compare the entire selection without repairing any rows."""
+    """Check all frozen scores and inputs without repairing rows or granting access.
+
+    Export must also call snapshot.verify_lineage in the same repeatable-read
+    transaction to validate both full closures and current rights.
+    """
     with db.transaction():
         results = _compute(db, snapshot_id)
         _check(db, snapshot_id, *_rows(snapshot_id, results))
@@ -359,7 +387,20 @@ def build_consensus(db: Database, snapshot_id: str) -> tuple[Consensus, ...]:
     with db.transaction():
         results = _compute(db, snapshot_id)
         headers, inputs = _rows(snapshot_id, results)
-        if not headers:
+        # Serialize first writes for this snapshot. Any existing header
+        # means replay, including an incomplete or corrupt prior build.
+        db.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 9009))",
+            (snapshot_id,),
+        )
+        if (
+            not headers
+            or db.execute(
+                "SELECT FROM kg.consensus WHERE snapshot_id = %s LIMIT 1",
+                (snapshot_id,),
+            ).fetchone()
+            is not None
+        ):
             _check(db, snapshot_id, headers, inputs)
             return results
         with db.cursor() as cursor:
@@ -370,7 +411,6 @@ def build_consensus(db: Database, snapshot_id: str) -> tuple[Consensus, ...]:
                      support, opposition, qualified_null, unresolved, inconclusive,
                      unknown_origin, overlapping, excluded)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                ON CONFLICT DO NOTHING
                 """,
                 headers,
             )
@@ -380,7 +420,6 @@ def build_consensus(db: Database, snapshot_id: str) -> tuple[Consensus, ...]:
                     (snapshot_id, assertion_id, scoring_version, evidence_id, group_id, stance, outcome)
                 SELECT * FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[],
                                      %s::text[], %s::text[], %s::text[])
-                ON CONFLICT DO NOTHING
                 """,
                 tuple([row[i] for row in inputs] for i in range(7)),
             )
