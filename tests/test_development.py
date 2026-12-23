@@ -37,8 +37,10 @@ def settings(tmp_path: Path) -> Path:
         key, _, value = line.partition(" = ")
         if value.startswith('""'):
             name = PROJECT if key == "project" else "test-" + key.replace("_", "-")
+            if key == "image":
+                name = "probe"
             if key == "image_sha256":
-                name = "e" * 64
+                name = "a" * 64
             if key in {"working", "authority", "snapshot", "sibling"}:
                 name = key
             line = f'{key} = "{name}"'
@@ -98,16 +100,16 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert result["managed_credential"]["consumer"] == "ingestion"
     assert result["network"].startswith(f"projects/{PROJECT}/")
     repository = f"test-region-docker.pkg.dev/{PROJECT}/test-registry"
-    assert result["registry"] == {
-        "repository": repository,
+    assert result["registry"] == repository
+    assert result["gar"] == {
         "format": "DOCKER",
         "private": True,
-        "image": f"{repository}/test-image@sha256:" + "e" * 64,
+        "image": f"{repository}/probe@sha256:" + "a" * 64,
         "writer": "image_publisher",
         "readers": ["converter", "batch_pull"],
     }
     image = ContainerImage(
-        result["registry"]["image"], "sha256:" + "a" * 64, "sha256:" + "b" * 64
+        result["gar"]["image"], "sha256:" + "c" * 64, "sha256:" + "b" * 64
     )
     assert image.matches_target(PROJECT, result["region"])
     database = result["sql"]
@@ -203,8 +205,8 @@ def test_no_plan_on_mismatch(
         ('"development"', '"production"'),
         ('"test-ingestion"', '"test-producer"'),
         ('"test-registry"', '"other-project/repository"'),
-        ('"test-image"', '"image:latest"'),
-        ("e" * 64, "invalid"),
+        ('"probe"', '"image:latest"'),
+        ("a" * 64, "invalid"),
         ('"test-image-publisher"', '"test-publisher"'),
         ('"test-converter"', '"test-image-publisher"'),
         ('"test-batch-pull"', '"test-image-publisher"'),

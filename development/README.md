@@ -23,8 +23,9 @@ Production needs independent configuration and approval.
    the external worker region separately. Supply the private Docker
    repository ID, a single image name and the approved SHA-256 digest
    of the Linux amd64 platform manifest from the [build record](../containers/README.md).
-   Review the resulting full image reference against the independent build
-   record. This plan assumes a pinned image. Initial repository creation
+   Compare `gar.image` to the independently approved full image reference
+   for conversion and Batch. The `registry` field is only the repository
+   path. Hold on any mismatch. This plan assumes a pinned image. Initial repository creation
    and the first upload need a separate infrastructure change.
 3. In the trusted controller, pass the explicit effective target of the
    provisioner, command or client and the independently verified project of

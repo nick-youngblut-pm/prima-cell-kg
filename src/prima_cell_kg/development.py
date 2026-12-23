@@ -190,8 +190,8 @@ def development_plan(
         "region": region,
         "worker_region": config["worker_region"],
         "network": f"projects/{project}/global/networks/{config['network']}",
-        "registry": {
-            "repository": repository,
+        "registry": repository,
+        "gar": {
             "format": "DOCKER",
             "private": True,
             "image": f"{repository}/{config['image']}@sha256:{config['image_sha256']}",
