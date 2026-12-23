@@ -33,8 +33,11 @@ Code verdicts use distinct routeless rules scopes and their own retry policy.
 
 A null report withdraws a specific record and previous version. Use
 withdrawal_strength with the independently verified predecessor locator.
-A changed withdrawal locator or artifact requires an independently registered
-kg.withdrawal_target link before projection. Only a trusted registrar may add it.
+For corrections, wrap the new caveats with correction_caveats using the old
+record, version, locator and assertion. A change of locator, assertion or artifact
+requires a trusted registrar to bind kg.replacement_record and authorize the
+exact version in kg.replacement_target before projection. A renumbered report
+with changed content still requires independent reconstruction.
 Inputs are deltas. Omitting a record leaves its last version in force.
 Use one reporting release (source and source_bytes) and one pinned observation
 artifact (origin) per batch. Pre-register their joint assertion links and locators.
@@ -81,7 +84,7 @@ from prima_cell_kg.evidence_review import (
     _require_correction,
 )
 from prima_cell_kg.lineage import trace_artifacts
-from prima_cell_kg.rights import Artifact, Operation, Use, assess_rights
+from prima_cell_kg.rights import Artifact, Finding, Operation, Use, assess_rights
 from prima_cell_kg.schema import verify_revision
 
 
@@ -116,6 +119,16 @@ def review_strength(report: Observation) -> str:
 
     return json.dumps(
         asdict(report), sort_keys=True, separators=(",", ":"), default=fixed
+    )
+
+
+def correction_caveats(
+    caveats: str, record: str, previous: str, locator: str, assertion: str
+) -> str:
+    """Bind the corrected claim to its independently resolved predecessor."""
+    return json.dumps(
+        ["correction", record, previous, locator, assertion, caveats],
+        separators=(",", ":"),
     )
 
 
@@ -336,6 +349,8 @@ class _Identity:
     publication_id: int | None
     experiments: list[str]
     prior_locator: str | None
+    prior_assertion: str | None
+    prior_content: str | None
 
 
 @dataclass(frozen=True)
@@ -365,6 +380,18 @@ class _Entry:
                     raise ValueError("Unknown or unlinked publication")
                 caveats += f"/{report.independence}/{report.publication}"
             strength = review_strength(report)
+            if row.previous is not None:
+                if key.prior_locator is None or key.prior_assertion is None:
+                    raise ValueError(
+                        "Stale predecessor or unregistered correction target"
+                    )
+                caveats = correction_caveats(
+                    caveats,
+                    row.record,
+                    row.previous,
+                    key.prior_locator,
+                    key.prior_assertion,
+                )
         claim = Claim(
             key.source,
             key.target,
@@ -391,7 +418,9 @@ class _Entry:
             # Only canonical assertions with resolved endpoints reach this path.
             ambiguous=False,
             missing_context=key.missing,
-            exception=disputed or row.previous is not None,
+            exception=disputed
+            or row.previous is not None
+            or (key.prior_content is not None and key.prior_content != self.content),
             interpreted=report is not None and report.method == "interpretation",
         )
 
@@ -421,6 +450,20 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
                    a.mechanism, a.source_state, a.target_state,
                    a.sequence_ref, a.residue, a.site, a.after_state,
                    p.id AS publication_id, prior.locator AS prior_locator,
+                   old.stable_id AS prior_assertion,
+                   -- Look strictly before this record's first version so that
+                   -- later renumberings cannot change the review on replay.
+                   (SELECT c.content_sha256 FROM kg.admission_change c
+                    WHERE i.predecessor IS NULL AND c.resource = s.resource
+                      AND c.assertion_id = a.id AND c.artifact_id = f.id
+                      AND c.locator = i.locator AND c.evidence_id IS NOT NULL
+                      AND NOT EXISTS (
+                          SELECT FROM kg.admission_change first_change
+                          WHERE first_change.resource = s.resource
+                            AND first_change.record_id = i.record
+                            AND first_change.batch_id <= c.batch_id
+                      )
+                    ORDER BY c.batch_id DESC LIMIT 1) AS prior_content,
                    ARRAY(SELECT e.stable_id::text FROM kg.experiment_publication ep
                          JOIN kg.experiment e ON e.id = ep.experiment_id
                          WHERE ep.publication_id = p.id
@@ -438,14 +481,14 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
             JOIN public.source_release origin ON origin.artifact_id = f.stable_id
             LEFT JOIN kg.admission_change prior ON prior.version_sha256 = i.predecessor
               AND prior.record_id = i.record AND prior.resource = s.resource
-              AND prior.assertion_id = a.id AND prior.evidence_id IS NOT NULL
-              AND ((prior.locator = i.locator AND prior.artifact_id = f.id
+              AND ((prior.assertion_id = a.id AND prior.locator = i.locator AND prior.artifact_id = f.id
                     AND prior.reporting_id = s.artifact_id) OR EXISTS (
-                  SELECT FROM kg.withdrawal_target t
+                  SELECT FROM kg.replacement_target t
                   WHERE t.previous_sha256 = prior.version_sha256
                     AND t.assertion_id = a.id AND t.artifact_id = f.id
                     AND t.locator = i.locator AND t.reporting_id = s.artifact_id
               ))
+            LEFT JOIN kg.assertion old ON old.id = prior.assertion_id
             WHERE s.artifact_id = %s AND s.release_version = %s AND s.file_sha256 = %s
               AND origin.artifact_id = %s AND origin.release_version = %s
               AND origin.file_sha256 = %s
@@ -456,7 +499,7 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
                 [r.assertion for r in changes],
                 [r.locator for r in changes],
                 [r.report.publication if r.report else None for r in changes],
-                [r.previous if r.report is None else None for r in changes],
+                [r.previous for r in changes],
                 inputs.source.artifact_id,
                 inputs.source.release_version,
                 inputs.source.file_sha256,
@@ -606,7 +649,9 @@ def _use(access: Access) -> Use:
     return Use(access.audience, frozenset({Operation.RETENTION, Operation.ADAPTATION}))
 
 
-def _eligible(db: Database, inputs: Inputs, entries: list[_Entry]) -> None:
+def _eligible(
+    db: Database, inputs: Inputs, entries: list[_Entry]
+) -> tuple[Finding, ...]:
     use = _use(inputs.access)
     reporting = assess_rights(db, inputs.source, use)
     origin = assess_rights(db, inputs.origin, use)
@@ -650,6 +695,38 @@ def _eligible(db: Database, inputs: Inputs, entries: list[_Entry]) -> None:
         is not None
     ):
         raise PermissionError("Excluded or superseded input")
+    return reporting.findings + origin.findings
+
+
+def _check_deadlines(
+    db: Database, inputs: Inputs, findings: tuple[Finding, ...]
+) -> None:
+    # Writes to the relevant ledgers remain locked. Time still advances during
+    # lineage resolution and history checks. Compare the earliest expiry to the
+    # database clock only after resolving every applicable deadline.
+    valid = db.execute(
+        """
+        WITH deadlines AS MATERIALIZED (
+            SELECT expires_at FROM authority.scope
+            WHERE scope_id IN (%s,%s) AND NOT held
+            UNION ALL
+            SELECT d.expires_at FROM unnest(%s::text[],%s::int[],%s::int[])
+                AS pins(artifact_id,terms_version,decision_version)
+            JOIN public.license_decision d USING (artifact_id,terms_version,decision_version)
+        )
+        SELECT count(*) = %s AND min(expires_at) > clock_timestamp() FROM deadlines
+    """,
+        (
+            inputs.access.scope_id,
+            inputs.adapter.rules_scope,
+            [item.artifact.artifact_id for item in findings],
+            [item.terms_version for item in findings],
+            [item.decision_version for item in findings],
+            len(findings) + 2,
+        ),
+    ).fetchone()
+    if valid != (True,):
+        raise PermissionError("Expired admission authorization")
 
 
 def _related_denials(db: Database, inputs: Inputs, resource: str) -> tuple[Review, ...]:
@@ -937,7 +1014,7 @@ def admit(
             previous=inputs.previous_reviews,
             previous_adapters=inputs.previous_adapters,
         )
-        _eligible(db, inputs, entries)
+        findings = _eligible(db, inputs, entries)
         _check_other_scopes(db, inputs, batch, manifest, entries[0].identity.resource)
         replay = db.execute(
             "SELECT 1 FROM kg.admission_batch WHERE batch_sha256 = %s",
@@ -945,7 +1022,7 @@ def admit(
         ).fetchone()
         if replay is None:
             _write(db, entries[0].identity, _changes(db, entries), code, review)
-            db.execute("SET CONSTRAINTS kg.check_admission_change IMMEDIATE")
+            db.execute("SET CONSTRAINTS ALL IMMEDIATE")
             # Recheck expiring grants after all potentially blocking writes.
             verify_adapter(
                 Readers(db, db),
@@ -957,5 +1034,7 @@ def admit(
                 previous=inputs.previous_reviews,
                 previous_adapters=inputs.previous_adapters,
             )
-            _eligible(db, inputs, entries)
-        return cutoff(db)
+            findings = _eligible(db, inputs, entries)
+        at = cutoff(db)
+        _check_deadlines(db, inputs, findings)
+        return at

@@ -71,19 +71,38 @@ CREATE INDEX change_predecessor ON kg.admission_change (previous_sha256);
 
 CREATE INDEX change_observation ON kg.admission_change (artifact_id, assertion_id, locator);
 
--- A registrar binds a relocated withdrawal notice to its exact historical
--- observation. Registration grants no permission to alter the observation.
-CREATE TABLE kg.withdrawal_target (
-    previous_sha256 public.rights_digest NOT NULL REFERENCES kg.admission_change,
+-- A relocated correction or withdrawal has one registered source record.
+-- Authorize each predecessor separately, including later versions of that
+-- record. The registration cannot silently move to a different record.
+CREATE TABLE kg.replacement_record (
     assertion_id bigint NOT NULL,
     artifact_id bigint NOT NULL,
     locator kg.label NOT NULL,
     reporting_id kg.label NOT NULL,
+    resource kg.label NOT NULL,
+    record_id kg.label NOT NULL,
     PRIMARY KEY (assertion_id, artifact_id, locator, reporting_id),
+    UNIQUE (assertion_id, artifact_id, locator, reporting_id, resource, record_id),
     FOREIGN KEY (assertion_id, artifact_id, locator, reporting_id)
         REFERENCES kg.assertion_artifact (assertion_id, artifact_id, locator, reporting_id)
 );
-CREATE TRIGGER withdrawal_history BEFORE UPDATE OR DELETE OR TRUNCATE ON kg.withdrawal_target
+CREATE TABLE kg.replacement_target (
+    assertion_id bigint NOT NULL,
+    artifact_id bigint NOT NULL,
+    locator kg.label NOT NULL,
+    reporting_id kg.label NOT NULL,
+    resource kg.label NOT NULL,
+    record_id kg.label NOT NULL,
+    previous_sha256 public.rights_digest NOT NULL,
+    PRIMARY KEY (assertion_id, artifact_id, locator, reporting_id, previous_sha256),
+    FOREIGN KEY (assertion_id, artifact_id, locator, reporting_id, resource, record_id)
+        REFERENCES kg.replacement_record (assertion_id, artifact_id, locator, reporting_id, resource, record_id),
+    FOREIGN KEY (resource, record_id, previous_sha256)
+        REFERENCES kg.admission_change (resource, record_id, version_sha256)
+);
+CREATE TRIGGER replacement_history BEFORE UPDATE OR DELETE OR TRUNCATE ON kg.replacement_record
+    FOR EACH STATEMENT EXECUTE FUNCTION kg.protect_lineage();
+CREATE TRIGGER target_history BEFORE UPDATE OR DELETE OR TRUNCATE ON kg.replacement_target
     FOR EACH STATEMENT EXECUTE FUNCTION kg.protect_lineage();
 
 -- Admission serializes writers before ID allocation. Check the final state,

@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from psycopg import errors
 
+from prima_cell_kg import admission
 from prima_cell_kg.adapter_validation import (
     Adapter,
     CodeReview,
@@ -20,6 +21,7 @@ from prima_cell_kg.admission import (
     Observation,
     _lock_ledger,
     admit,
+    correction_caveats,
     cutoff,
     project_batch,
     review_strength,
@@ -241,6 +243,7 @@ def prepare(
     rules: str | None = None,
     denials: Denials = (),
     problem: Problem | None = None,
+    lifetime: str = "1 day",
 ) -> Attempt:
     db, reviewer = graph["owner"], graph["reviewer"]
     access = Access(
@@ -255,8 +258,8 @@ def prepare(
     )
     verify_revision(graph["approver"], "protected")
     graph["approver"].execute(
-        "SELECT authority.approve_scope(%s, %s, clock_timestamp() + interval '1 day')",
-        (access.scope_id, access.policy_version),
+        "SELECT authority.approve_scope(%s, %s, clock_timestamp() + %s::interval)",
+        (access.scope_id, access.policy_version, lifetime),
     )
     graph["approver"].execute(
         "SELECT authority.allow_route(%s,'model',10,0,'meter',60)", (access.scope_id,)
@@ -290,7 +293,66 @@ def population(db: Database, at: int) -> dict[str, str]:
     }
 
 
-def test_atomic_lifecycle(graph: Sessions) -> None:
+def _replacement(db: Database, locator: str, version: str, record: str = "a") -> None:
+    db.execute(
+        """
+        INSERT INTO kg.replacement_record VALUES (2,1,%s,'atlas','atlas',%s)
+        ON CONFLICT DO NOTHING
+    """,
+        (locator, record),
+    )
+    db.execute(
+        """
+        INSERT INTO kg.replacement_target VALUES (2,1,%s,'atlas','atlas',%s,%s)
+    """,
+        (locator, record, version),
+    )
+
+
+def _corrected(
+    previous: str, old_locator: str, old_assertion: str
+) -> Callable[[Artifact, str], Claim]:
+    def reader(source: Artifact, locator: str) -> Claim:
+        claim = reconstruct(source, locator)
+        return replace(
+            claim,
+            caveats=correction_caveats(
+                claim.caveats, "a", previous, old_locator, old_assertion
+            ),
+        )
+
+    return reader
+
+
+def _check_expiration(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = graph["owner"]
+    attempt = prepare(graph, staged(SECOND), lifetime="4 seconds")
+
+    def delayed(db: Database) -> int:
+        value = cutoff(db)
+        assert value > 0
+        db.execute(
+            """
+            SELECT pg_sleep(greatest(0,extract(epoch FROM expires_at-clock_timestamp()))::float8 + 0.02)
+            FROM authority.scope WHERE scope_id = %s
+        """,
+            (attempt[0].access.scope_id,),
+        )
+        return value
+
+    with monkeypatch.context() as patches:
+        patches.setattr(admission, "cutoff", delayed)
+        with pytest.raises(PermissionError, match="Expired admission"):
+            admit(db, *attempt)
+    assert cutoff(db) == 0
+    assert db.execute("SELECT FROM kg.evidence").fetchall() == []
+    assert db.execute(
+        "SELECT reason FROM kg.admission_rejection WHERE review_sha256=%s",
+        (attempt[-1].digest,),
+    ).fetchall() == [("ineligible",)]
+
+
+def test_atomic_lifecycle(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> None:
     db = graph["owner"]
     payload = staged(FIRST, SECOND)
     unsigned = prepare(graph, payload, persist=False)
@@ -367,6 +429,7 @@ def test_atomic_lifecycle(graph: Sessions) -> None:
     assert db.execute(
         "SELECT count(*) FROM kg.admission_rejection WHERE stage='admission'"
     ).fetchone() == (11,)
+    _check_expiration(graph, monkeypatch)
     standing = sha256(b"excluded rules").hexdigest()
     db.execute(
         """
@@ -417,7 +480,13 @@ def test_atomic_lifecycle(graph: Sessions) -> None:
     amended = dict(
         FIRST, previous=original["alpha"], report=dict(REPORT, stance="inconclusive")
     )
-    amended_at = admit(db, *prepare(graph, staged(amended)))
+    _replacement(db, "corrected", original["alpha"])
+    amended_at = admit(
+        db,
+        *prepare(
+            graph, staged(amended), reader=_corrected(original["alpha"], "alpha", "up")
+        ),
+    )
     revised = population(db, amended_at)
     assert revised["alpha"] != original["alpha"]
     assert revised["beta"] == original["beta"]
@@ -431,7 +500,29 @@ def test_atomic_lifecycle(graph: Sessions) -> None:
     corrected = dict(
         FIRST, previous=revised["alpha"], locator="corrected", assertion="down"
     )
-    second = admit(db, *prepare(graph, staged(corrected)))
+    # The notice authorizes a particular predecessor. A change to that
+    # predecessor needs another link and cannot redirect the notice to beta.
+    with pytest.raises(ValueError, match="correction target"):
+        prepare(graph, staged(corrected))
+    _replacement(db, "corrected", revised["alpha"])
+    with pytest.raises(errors.ForeignKeyViolation):
+        _replacement(db, "corrected", original["beta"], "b")
+    with pytest.raises(ValueError, match="correction target"):
+        prepare(graph, staged(dict(corrected, record="b", previous=original["beta"])))
+    assert population(db, cutoff(db)) == revised
+    mismatch = prepare(
+        graph,
+        staged(corrected),
+        reader=_corrected(original["beta"], "beta", "up"),
+        persist=False,
+    )
+    assert mismatch[-1].comparisons[0].differences == ("caveats",)
+    second = admit(
+        db,
+        *prepare(
+            graph, staged(corrected), reader=_corrected(revised["alpha"], "alpha", "up")
+        ),
+    )
     assert second > at
     assert admit(db, *first) == second
     assert population(db, at) == original
@@ -456,13 +547,7 @@ def test_atomic_lifecycle(graph: Sessions) -> None:
     )
     with pytest.raises(ValueError, match="withdrawal target"):
         prepare(graph, staged(withdrawal))
-    db.execute(
-        """
-        INSERT INTO kg.withdrawal_target
-        VALUES (%s,2,1,'retired','atlas')
-    """,
-        (current["corrected"],),
-    )
+    _replacement(db, "retired", current["corrected"])
 
     def notice(source: Artifact, locator: str) -> Claim:
         return replace(
@@ -557,30 +642,77 @@ def test_atomic_lifecycle(graph: Sessions) -> None:
     _check_quarantine_and_retry(graph, end)
 
 
+def _changed_renumbering(graph: Sessions, at: int) -> Denials:
+    db = graph["owner"]
+    row = db.execute(
+        """
+        SELECT stable_id FROM kg.admitted_at(%s)
+        WHERE reporting_id='digest' AND locator='beta'
+    """,
+        (at,),
+    ).fetchone()
+    assert row is not None and type(row[0]) is str
+    version = row[0]
+    changed = staged(
+        dict(SECOND, previous=version, report=None),
+        dict(SECOND, record="d", report=dict(REPORT, stance="inconclusive")),
+    )
+    original = reconstruct(OTHER, "beta")
+    notice = replace(
+        original,
+        caveats="withdrawal",
+        strength=withdrawal_strength("b", version, "beta"),
+    )
+    readings = iter((notice, original))
+
+    def compare_both(source: Artifact, locator: str) -> Claim:
+        assert source == OTHER and locator == "beta"
+        return next(readings)
+
+    unexpected = prepare(graph, changed, reader=compare_both, source=OTHER)
+    assert unexpected[-1].sample.individual == ("b", "d")
+    assert [c.differences for c in unexpected[-1].comparisons] == [(), ("strength",)]
+    with pytest.raises(PermissionError, match="quarantined"):
+        admit(db, *unexpected)
+    assert cutoff(db) == at
+    assert (
+        db.execute(
+            "SELECT FROM kg.admitted_at(%s) WHERE stable_id=%s", (at, version)
+        ).fetchone()
+        is not None
+    )
+    return ((unexpected[-1], unexpected[0].adapter),)
+
+
 def _check_quarantine_and_retry(graph: Sessions, before: int) -> None:
     db = graph["owner"]
     head = db.execute("""
         SELECT version_sha256 FROM kg.admission_change
         WHERE record_id='a' AND evidence_id IS NULL
     """).fetchone()
-    assert head is not None
+    assert head is not None and type(head[0]) is str
+    _replacement(db, "corrected", head[0])
+    restored = _corrected(head[0], "retired", "down")
     row = dict(FIRST, previous=head[0], locator="corrected", assertion="down")
     wrong = staged(dict(row, report=dict(REPORT, quality_assessment="fail")))
-    inputs, manifest, code, quarantine = prepare(graph, wrong)
+    unrelated = _changed_renumbering(graph, before)
+    inputs, manifest, code, quarantine = prepare(
+        graph, wrong, reader=restored, denials=unrelated
+    )
     assert quarantine.comparisons[0].differences == ("strength",)
     with pytest.raises(PermissionError):
         admit(db, inputs, manifest, code, quarantine)
 
     # A separately approved scope cannot silently drop or override the dispute.
     def disagree(source: Artifact, locator: str) -> Claim:
-        claim = reconstruct(source, locator)
+        claim = restored(source, locator)
         return replace(claim, strength=claim.strength.replace('"pass"', '"fail"'))
 
     other, record, accepted, evidence = prepare(graph, wrong, reader=disagree)
     assert not evidence.comparisons[0].differences
     with pytest.raises(PermissionError, match="cross-scope"):
         admit(db, other, record, accepted, evidence)
-    denials = ((quarantine, inputs.adapter),)
+    denials = (*unrelated, (quarantine, inputs.adapter))
     other, record, accepted, evidence = prepare(
         graph, wrong, reader=disagree, denials=denials
     )
@@ -595,7 +727,7 @@ def _check_quarantine_and_retry(graph: Sessions, before: int) -> None:
         {"precision": PRECISION},
     ):
         altered = replace(inputs, staged=staged(dict(row, report=REPORT | changes)))
-        comparison = simulate_review(project_batch(db, altered), reconstruct, inspect)
+        comparison = simulate_review(project_batch(db, altered), restored, inspect)
         assert comparison.comparisons[0].differences == ("strength",)
     retry = replace(
         inputs,
@@ -604,7 +736,7 @@ def _check_quarantine_and_retry(graph: Sessions, before: int) -> None:
         previous_adapters=(inputs.adapter,),
     )
     batch = project_batch(db, retry)
-    fixed = simulate_review(batch, reconstruct, inspect)
+    fixed = simulate_review(batch, restored, inspect)
     record_adapter_evidence(
         graph["reviewer"],
         Readers(db, db),
@@ -621,7 +753,7 @@ def _check_quarantine_and_retry(graph: Sessions, before: int) -> None:
     # A corrected cross-scope attempt requires the retained denial in its
     # manifest too. Once linked it replays the corrected observation.
     fresh, state, implementation_review, accepted_review = prepare(
-        graph, staged(row), denials=denials
+        graph, staged(row), denials=denials, reader=restored
     )
     with pytest.raises(PermissionError, match="Missing linked"):
         admit(db, fresh, state, implementation_review, accepted_review)
