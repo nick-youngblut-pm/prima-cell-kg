@@ -21,11 +21,14 @@ from prima_cell_kg.checkpoint import (
     Checkpoint,
     Hold,
     Intent,
+    Lease,
     Manifest,
     MemoryBackend,
     MemoryStore,
     Notes,
 )
+from prima_cell_kg.checkpoint import Observation as JobRecord
+from prima_cell_kg.checkpoint_storage import Journal, Stored
 from prima_cell_kg.images import ContainerImage
 from prima_cell_kg.operations import IntegrityChecks, ReleaseProfile
 from prima_cell_kg.unattended import (
@@ -46,6 +49,7 @@ from tests.test_authority import (
     VERDICT,
     connect,
 )
+from tests.test_checkpoint_storage import Bucket
 from tests.test_operations import NEW, OLD, PASSED
 from tests.test_unattended import EXPORT, PUBLISH, SECOND
 from tools.batch_handoff import (
@@ -759,3 +763,103 @@ def test_authority_cannot_be_forged(
             owner.execute(
                 "UPDATE authority.principal SET enabled=true WHERE duty='approver'"
             )
+
+
+def test_journal_recovery(
+    ledger: ScheduledAccounting, fresh: Connection, logins: dict[str, Connection]
+) -> None:
+    run = ledger.run
+    lease = Lease(run.run_id, "broker", uuid4(), int(time()) + 60)
+    job = Intent(EXPORT, uuid4())
+    manifest = Manifest(run, Notes(), (Attempt(job, None),))
+    bucket = Bucket()
+    journal = Journal(bucket, run)
+    initial = journal.write(lease, manifest, if_generation_match=0)
+    backend = MemoryBackend()
+    backend.jobs.append(JobRecord(job, "42", "succeeded", DIGEST, OUTPUT))
+    resumed = replace(ledger, db=fresh)
+
+    def recover(
+        session: ScheduledAccounting = resumed,
+        current: Lease = lease,
+        database: str = fresh.info.dbname,
+        accountant: str = fresh.info.user,
+    ) -> Stored:
+        return session.recover_journal(
+            Journal(bucket, run),
+            current,
+            backend,
+            database=database,
+            accountant=accountant,
+        )
+
+    with pytest.raises(Hold):
+        recover()  # No session. Unexpected reservation must roll back.
+    ledger.start_session(int(time()))
+    with pytest.raises(Hold):
+        recover()  # No job reservation.
+    assert ledger.reserve(Manifest(run, Notes()), job, int(time()))
+    settle(ledger, job.attempt_id, 2, 1)
+    with pytest.raises(Hold):
+        recover(replace(ledger, db=logins["producer"]))
+    with pytest.raises(Hold):
+        recover(accountant="wrong")
+    with pytest.raises(Hold):
+        recover(database="wrong")
+    with pytest.raises(Hold):
+        recover(current=replace(lease, fence=uuid4()))
+    assert journal.read() == initial
+    saved = recover()
+    assert saved == journal.read()
+    assert saved.manifest.attempts == (
+        Attempt(job, "42", "succeeded", DIGEST, DIGEST, DIGEST),
+    )
+    balances = {b.route: b for b in saved.manifest.last_budget}
+    assert balances["slurm"].charged == Amount(2, 1)
+    assert balances["model"].outstanding == 1
+    assert recover().manifest == saved.manifest
+    assert len(backend.jobs) == 1
+
+    backend.jobs.append(replace(backend.jobs[0], job_id="43"))
+    with pytest.raises(Hold):
+        recover()
+    held = journal.read()
+    assert held.manifest == replace(saved.manifest, inspecting=True)
+    backend.jobs.pop()
+    with pytest.raises(Hold):
+        recover()
+    assert journal.read() == held
+
+
+def test_journal_takeover_during_inspection(ledger: ScheduledAccounting) -> None:
+    run = ledger.run
+    ledger.start_session(int(time()))
+    job = Intent(EXPORT, uuid4())
+    assert ledger.reserve(Manifest(run, Notes()), job, int(time()))
+    journal = Journal(Bucket(), run)
+    lease = Lease(run.run_id, "first", uuid4(), int(time()) + 60)
+    successor = replace(lease, holder="second", fence=uuid4())
+    journal.write(
+        lease, Manifest(run, Notes(), (Attempt(job, "42"),)), if_generation_match=0
+    )
+
+    class RacingInspector:
+        def lookup(self, intent: Intent, job_id: str | None) -> tuple[JobRecord, ...]:
+            marked = journal.read()
+            assert marked.manifest.inspecting
+            journal.write(
+                successor, marked.manifest, if_generation_match=marked.generation
+            )
+            return (JobRecord(job, "42", "running"),)
+
+    with pytest.raises(Hold):
+        ledger.recover_journal(
+            journal,
+            lease,
+            RacingInspector(),
+            database=ledger.db.info.dbname,
+            accountant=ledger.db.info.user,
+        )
+    held = journal.read()
+    assert held.lease == successor
+    assert held.manifest.inspecting
