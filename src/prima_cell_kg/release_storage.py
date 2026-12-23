@@ -92,9 +92,9 @@ def archive(
     ]
     pins = []
     for filename, digest in zip(_FILES, digests, strict=True):
-        data = export._checked(root / filename, digest)
         name = base + filename
         try:
+            data = export._checked(root / filename, digest)
             blob = writer.blob(name)
             blob.upload_from_string(
                 data, if_generation_match=0, content_type="application/octet-stream"

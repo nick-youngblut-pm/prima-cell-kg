@@ -18,6 +18,7 @@ graph = test_snapshot.graph
 @dataclass
 class Store:
     name: str = "example-archive"
+    lost_ack: str | None = None
     objects: dict[str, tuple[int, bytes]] = field(default_factory=dict)
 
     def blob(self, blob_name: str) -> "Handle":
@@ -45,6 +46,8 @@ class Handle:
             raise ValueError("occupied")
         self.generation = len(self.store.objects) + 10
         self.store.objects[self.name] = self.generation, data
+        if self.store.lost_ack == self.name.rsplit("/", 1)[-1]:
+            raise TimeoutError("unconfirmed write")
 
     def download_as_bytes(
         self, *, if_generation_match: int, raw_download: bool
@@ -124,7 +127,8 @@ def test_archived_restore(graph: Database, tmp_path: Path) -> None:
                 manifest_sha256=result.manifest_sha256,
             )
 
-    parent = checked[-2]
+    parent = receipt.objects[-2]
+    assert parent.name.endswith("/release.json")
     generation, data = store.objects.pop(parent.name)
     with pytest.raises(ValueError, match="Missing"):
         verify(parent)
@@ -144,3 +148,38 @@ def test_archived_restore(graph: Database, tmp_path: Path) -> None:
                 manifest_sha256=result.manifest_sha256,
             )
         assert not list(damaged.rglob("manifest.json"))
+
+    for filename in ("release.json", "manifest.json"):
+        interrupted = Store(lost_ack=filename)
+        reader = Store(objects=interrupted.objects)
+        with pytest.raises(ValueError, match="Unconfirmed"):
+            archive(
+                interrupted, result, bucket=store.name, prefix="closed/", verify=verify
+            )
+        committed = interrupted.objects.copy()
+        assert next(reversed(committed)).endswith("/" + filename)
+        with pytest.raises(ValueError, match="Unconfirmed"):
+            archive(
+                interrupted, result, bucket=store.name, prefix="closed/", verify=verify
+            )
+        assert interrupted.objects == committed
+
+    changed_store = Store()
+    reader = Store(objects=changed_store.objects)
+
+    def lose_parent(pin: ObjectPin) -> str:
+        (result.directory / "release.json").unlink(missing_ok=True)
+        return verify(pin)
+
+    with pytest.raises(ValueError, match="Unconfirmed"):
+        archive(
+            changed_store,
+            result,
+            bucket=store.name,
+            prefix="closed/",
+            verify=lose_parent,
+        )
+    assert changed_store.objects
+    assert tuple(changed_store.objects) == tuple(
+        obj.name for obj in receipt.objects[:-2]
+    )
