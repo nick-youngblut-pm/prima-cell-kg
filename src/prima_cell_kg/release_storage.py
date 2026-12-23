@@ -1,0 +1,153 @@
+"""Create and verify one sealed synthetic export with restricted storage handles."""
+
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from prima_cell_kg import export
+from prima_cell_kg._projection import TABLES
+from prima_cell_kg.checkpoint_storage import Bucket
+from prima_cell_kg.export import VerifiedRelease
+
+_FILES = (*(export._file(t) for t in TABLES), "release.json", "manifest.json")
+
+
+class NamedBucket(Bucket, Protocol):
+    @property
+    def name(self) -> str: ...
+
+
+@dataclass(frozen=True)
+class ObjectPin:
+    bucket: str
+    name: str
+    generation: int
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class ReleasePin:
+    release_id: str
+    objects: tuple[ObjectPin, ...]
+
+
+def _prefix(
+    bucket: NamedBucket, expected_bucket: str, prefix: str, release_id: str
+) -> str:
+    if (
+        bucket.name != expected_bucket
+        or not re.fullmatch(r"[a-z][a-z0-9-]{0,61}[a-z0-9]/", prefix)
+        or not release_id.strip()
+    ):
+        raise ValueError("Invalid release destination")
+    return prefix + export._digest(release_id.encode()) + "/"
+
+
+def _read(reader: NamedBucket, pin: ObjectPin) -> bytes:
+    if (
+        reader.name != pin.bucket
+        or type(pin.generation) is not int
+        or pin.generation <= 0
+    ):
+        raise ValueError("Invalid object pin")
+    try:
+        head = reader.get_blob(pin.name)
+        if head is None or head.generation != pin.generation or head.size != pin.size:
+            raise ValueError
+        data = reader.blob(pin.name).download_as_bytes(
+            if_generation_match=pin.generation, raw_download=True
+        )
+        if len(data) != pin.size or export._digest(data) != pin.sha256:
+            raise ValueError
+        return data
+    except Exception:  # noqa: BLE001 - suppress provider diagnostics
+        raise ValueError("Missing or changed release object") from None
+
+
+def archive(
+    writer: NamedBucket,
+    release: VerifiedRelease,
+    *,
+    bucket: str,
+    prefix: str,
+    verify: Callable[[ObjectPin], str],
+) -> ReleasePin:
+    """Upload a restored export once. Require independent readback of each generation."""
+    base = _prefix(writer, bucket, prefix, release.release_id)
+    root = release.directory
+    manifest = export._checked(root / "manifest.json", release.manifest_sha256)
+    if export._decode(root, manifest)[1] != release:
+        raise ValueError("Changed release")
+    parent = export._checked(
+        root / "release.json", json.loads(manifest)["parent_sha256"]
+    )
+    inventory = json.loads(parent)["files"]
+    digests = [item["sha256"] for item in inventory] + [
+        export._digest(parent),
+        release.manifest_sha256,
+    ]
+    pins = []
+    for filename, digest in zip(_FILES, digests, strict=True):
+        name = base + filename
+        try:
+            data = export._checked(root / filename, digest)
+            blob = writer.blob(name)
+            blob.upload_from_string(
+                data, if_generation_match=0, content_type="application/octet-stream"
+            )
+            generation = blob.generation
+            if type(generation) is not int or generation <= 0:
+                raise ValueError
+            pin = ObjectPin(bucket, name, generation, len(data), digest)
+            if verify(pin) != digest:
+                raise ValueError
+            pins.append(pin)
+        except Exception:  # noqa: BLE001 - a lost acknowledgement can follow a committed create
+            raise ValueError(
+                "Unconfirmed archive. Preserve objects for reconciliation"
+            ) from None
+    return ReleasePin(release.release_id, tuple(pins))
+
+
+def verify_object(
+    reader: NamedBucket, pin: ObjectPin, *, bucket: str, prefix: str, release_id: str
+) -> str:
+    """Builder-side check. Supply independently trusted scope and object metadata."""
+    base = _prefix(reader, bucket, prefix, release_id)
+    if pin.name not in {base + filename for filename in _FILES}:
+        raise ValueError("Unexpected release object")
+    return export._digest(_read(reader, pin))
+
+
+def fetch(
+    reader: NamedBucket,
+    pin: ReleasePin,
+    root: Path,
+    *,
+    bucket: str,
+    prefix: str,
+    manifest_sha256: str,
+) -> Path:
+    """Recover a pinned set into a fresh private directory for restore_release."""
+    base = _prefix(reader, bucket, prefix, pin.release_id)
+    if (
+        tuple(obj.name for obj in pin.objects) != tuple(base + name for name in _FILES)
+        or pin.objects[-1].sha256 != manifest_sha256
+    ):
+        raise ValueError("Inconsistent release pins")
+    directory = root / export._digest(pin.release_id.encode())
+    directory.mkdir(mode=0o700)
+    for filename, obj in zip(_FILES, pin.objects, strict=True):
+        data = _read(reader, obj)
+        if filename == "manifest.json":
+            verified = export._decode(directory, data)[1]
+            if verified.release_id != pin.release_id:
+                raise ValueError("Inconsistent release identity")
+        export._write(directory / filename, data)
+    export._sync_directory(directory)
+    export._sync_directory(root)
+    return directory
