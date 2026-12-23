@@ -11,6 +11,7 @@ from prima_cell_kg.release_storage import ObjectPin, archive, fetch, verify_obje
 from prima_cell_kg.schema import Database
 from tests import test_export, test_snapshot
 
+empty_db = test_export.empty_db
 graph = test_snapshot.graph
 
 
