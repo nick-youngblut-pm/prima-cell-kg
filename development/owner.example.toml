@@ -2,8 +2,10 @@
 development_project = ""
 iam_marker = "" # empty for plain roles, cloudsqliamserviceaccount for verified IAM roles
 
-# Service account IDs. Only the provisioner has database creation rights.
-[administrators]
+administrator = "" # one dedicated keyless service account ID
+
+# PostgreSQL NOLOGIN names. Only the provisioner has CREATEDB.
+[roles]
 provisioner = ""
 working = ""
 protected = ""
@@ -15,7 +17,7 @@ working = ""
 protected = ""
 serving = ""
 
-# Canonical enrollment identities from the independent administrator.
+# Canonical enrollment identities from the approved record.
 [models.producer]
 name = ""
 version = ""

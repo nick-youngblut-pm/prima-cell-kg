@@ -1,4 +1,4 @@
-"""One disposable transaction domain, independent owners and restricted sessions."""
+"""One disposable transaction domain, separate owners and restricted sessions."""
 
 import os
 from collections.abc import Callable, Iterator
@@ -40,54 +40,65 @@ def _closed(settings: Path, pin: Path) -> Iterator[tuple[Target, Database]]:
         .replace('"v1"', '"1"')
         .replace('"v2"', '"1"')
     )
-    admins = dev.expected_logins(pin, "administrators")
+    login = dev.plan(settings, pin)["sql"]["administrator"]
     with dev._database(settings, pin, "working", "working") as (working, db):
         name = db.info.dbname
         protected = replace(working, tier="authority")
         assert working.migrate(db) == WORKING
         with pytest.raises(PermissionError, match="Sealed"):
             working.stage_working(db)
+        dev.assert_reset(db)
         db.close()
-        with ledger.connect(name, admins["protected"]) as owner:
+        with ledger.connect(name, login) as owner:
             assert protected.migrate(owner) == PROTECTED
-            with pytest.raises(errors.InsufficientPrivilege):
+            dev.assert_reset(owner)
+            with (
+                pytest.raises(errors.InsufficientPrivilege),
+                protected._selected(owner),
+            ):
                 owner.execute("SELECT * FROM kg.evidence")
-        with ledger.connect(name, admins["provisioner"]) as admin:
+            dev.assert_reset(owner)
+        with ledger.connect(name, login) as admin:
             with pytest.raises(PermissionError, match="Fresh"):
                 working.prepare(admin)
             working.seal_private(admin)
-        with ledger.connect(name, admins["working"]) as writer:
+        with ledger.connect(name, login) as writer:
             working.stage_working(writer)
-            with pytest.raises(errors.InsufficientPrivilege):
+            with pytest.raises(errors.InsufficientPrivilege), working._selected(writer):
                 writer.execute("UPDATE authority.principal SET enabled=false")
-        with ledger.connect(name, admins["protected"]) as owner:
+            dev.assert_reset(writer)
+        with ledger.connect(name, login) as owner:
             yield protected, owner
 
 
-def _enroll(target: Target, owner: Database) -> None:
-    config = dev.plan(target.settings, target.owner_pin)["sql"]
-    for duty, login in config["principals"].items():
-        model = config["models"].get(duty, {})
-        owner.execute(
-            "SELECT authority.enroll(%s,%s,%s,%s)",
-            (login, duty, model.get("name"), model.get("version")),
-        )
+def _as_protected(target: Target, db: Database, query: str | sql.Composed) -> None:
+    with target._selected(db):
+        db.execute(query)
 
 
 def test_closed_until_exact_grants(settings: Path, pin: Path) -> None:
     logins = dev.expected_logins(settings)
-    admins = dev.expected_logins(pin, "administrators")
+    admins = dev.plan(settings, pin)["sql"]["roles"]
+    identities = (
+        logins
+        | admins
+        | {"administrator": dev.plan(settings, pin)["sql"]["administrator"]}
+    )
     with _closed(settings, pin) as (target, owner):
         with pytest.raises(PermissionError, match="enrollment"):
             target.grant_authority(owner)
-        _enroll(target, owner)
-        owner.execute(
-            "UPDATE authority.principal SET model_version='wrong' WHERE duty='producer'"
+        target.enroll(owner)
+        _as_protected(
+            target,
+            owner,
+            "UPDATE authority.principal SET model_version='wrong' WHERE duty='producer'",
         )
         with pytest.raises(PermissionError, match="enrollment"):
             target.grant_authority(owner)
-        owner.execute(
-            "UPDATE authority.principal SET model_version='1' WHERE duty='producer'"
+        _as_protected(
+            target,
+            owner,
+            "UPDATE authority.principal SET model_version='1' WHERE duty='producer'",
         )
         # Reject privilege inheritance, role assumption and onward marker memberships.
         with psycopg.connect(os.environ["TEST_DATABASE_URL"], autocommit=True) as root:
@@ -116,15 +127,25 @@ def test_closed_until_exact_grants(settings: Path, pin: Path) -> None:
             ("SELECT ON authority.principal", sql.SQL("PUBLIC")),
             ("SELECT ON authority.verdict", sql.Identifier(admins["working"])),
         ):
-            owner.execute(sql.SQL("GRANT {} TO {}").format(sql.SQL(privilege), grantee))
+            _as_protected(
+                target,
+                owner,
+                sql.SQL("GRANT {} TO {}").format(sql.SQL(privilege), grantee),
+            )
             with pytest.raises(PermissionError, match="privileges"):
                 target.grant_authority(owner)
             dev.assert_closed(owner, logins)
-            assert not owner.execute("SELECT * FROM rehearsal.publisher").fetchall()
-            owner.execute(
-                sql.SQL("REVOKE {} FROM {}").format(sql.SQL(privilege), grantee)
+            with target._selected(owner):
+                assert not owner.execute("SELECT * FROM rehearsal.publisher").fetchall()
+            _as_protected(
+                target,
+                owner,
+                sql.SQL("REVOKE {} FROM {}").format(sql.SQL(privilege), grantee),
             )
         assert target.grant_authority(owner) == PROTECTED
+        dev.assert_reset(owner)
+        with pytest.raises(errors.InsufficientPrivilege):
+            owner.execute("SELECT * FROM authority.principal")
         dev.check_access(
             owner,
             {k: v for k, v in logins.items() if k not in {"admission", "publication"}},
@@ -138,7 +159,6 @@ def test_closed_until_exact_grants(settings: Path, pin: Path) -> None:
             "approver",
             "reviewer",
             "accountant",
-            "working",
         ):
             with ledger.connect(owner.info.dbname, (logins | admins)[duty]) as db:
                 for query in (
@@ -157,6 +177,8 @@ def test_closed_until_exact_grants(settings: Path, pin: Path) -> None:
                     "protected",
                     "working",
                     "provisioner",
+                    "serving",
+                    "administrator",
                     "approver",
                     "admission",
                     "publication",
@@ -165,15 +187,14 @@ def test_closed_until_exact_grants(settings: Path, pin: Path) -> None:
                         with pytest.raises(errors.InsufficientPrivilege):
                             db.execute(
                                 sql.SQL("SET ROLE {}").format(
-                                    sql.Identifier((logins | admins)[other])
+                                    sql.Identifier(identities[other])
                                 )
                             )
-                if duty != "working":
-                    assert db.execute(
-                        "SELECT has_table_privilege(c.oid,'INSERT') FROM pg_class c JOIN pg_namespace n ON c.relnamespace=n.oid WHERE n.nspname='kg' AND c.relname='evidence'"
-                    ).fetchone() == (duty == "admission",)
-                    with pytest.raises(errors.InsufficientPrivilege):
-                        db.execute("DELETE FROM kg.admission_batch")
+                assert db.execute(
+                    "SELECT has_table_privilege(c.oid,'INSERT') FROM pg_class c JOIN pg_namespace n ON c.relnamespace=n.oid WHERE n.nspname='kg' AND c.relname='evidence'"
+                ).fetchone() == (duty == "admission",)
+                with pytest.raises(errors.InsufficientPrivilege):
+                    db.execute("DELETE FROM kg.admission_batch")
                 if duty in ("admission", "publication"):
                     for function in (
                         "approve_scope",
@@ -242,9 +263,11 @@ def test_commit_order(
 ) -> None:
     logins = dev.expected_logins(settings)
     with _closed(settings, pin) as (target, owner), ExitStack() as stack:
-        _enroll(target, owner)
+        target.enroll(owner)
         target.grant_authority(owner)
         name = owner.info.dbname
+        # Simulate the protected owner revoking enrollment across transactions.
+        owner.execute("SET ROLE app_protected")
         # The CI administrator seeds synthetic inputs and holds test barriers.
         # Only the two service sessions run the operations under test.
         seed = stack.enter_context(

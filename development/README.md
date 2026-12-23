@@ -93,7 +93,7 @@ contents, service keys or static database passwords in configuration or logs.
   [IAM login name](https://docs.cloud.google.com/sql/docs/postgres/iam-logins)
   for each account by removing the final `.gserviceaccount.com`.
 - Start with fresh, isolated databases closed to all workload traffic.
-  Use independent administrators and non-workload owners. Remove PUBLIC
+  Use dedicated non-workload owners. Remove PUBLIC
   connect, temporary and create rights on every administrator-managed database,
   including maintenance and connectable template databases. Leave provider
   system objects untouched. Reserve `cloudsqladmin` and verify denial for
@@ -103,20 +103,18 @@ contents, service keys or static database passwords in configuration or logs.
   Inspect existing grants, inherited membership, role assumption, ownership,
   privileged attributes and default grants for **every** creator. Stop on
   any unexpected access, including via IAM groups or impersonation.
-  Grant the provisioner explicit CONNECT on `postgres` only for the approved
-  creation window and revoke it immediately afterward.
 - Keep login and network gates closed until all database and object checks
-  pass. Use dedicated logins. A blank owner `iam_marker` requires no role
-  memberships. For direct service accounts, first confirm the actual
+  pass. Use dedicated logins. A blank owner `iam_marker` forbids provider memberships. For direct service accounts, first confirm the actual
   [Cloud SQL system role](https://docs.cloud.google.com/sql/docs/postgres/users)
   and its privileges independently. Only `cloudsqliamserviceaccount` can
-  be pinned. Each checked login must then belong only to that NOLOGIN
-  marker without ADMIN option. Reject inverse grants, onward memberships,
+  be pinned. Each checked login must then belong to that NOLOGIN
+  marker without ADMIN option. Only the administrator gets the four
+  additional memberships below. Reject inverse grants, onward memberships,
   administrative attributes and object dependencies of the marker.
   Keep deployment on hold if the provider requires incompatible access.
   Never modify a system role. Audit effective rights independently, including
   PUBLIC access on all databases. The script cannot repair existing grants.
-- In the private database, an independent administrator installs
+- In the private database, the development administrator installs
   only approved protected Alembic revisions using the dedicated migration
   role. Check the target database and verify the applied revision before use.
   Create the producer IAM database user solely to bind a login name and
@@ -132,12 +130,58 @@ contents, service keys or static database passwords in configuration or logs.
 Use owner-approved GCP infrastructure tooling for the Cloud SQL instance.
 [The script](../src/prima_cell_kg/provision.py) accepts existing psycopg
 sessions only. It has no client factory or credential provider. Keep it
-behind an independent administrator launcher with workload access denied.
+behind an owner-controlled launcher with workload access denied.
 Never expose these operations to the SDK, main agent or a job manifest.
 
-For administrators, approve and verify a dedicated
+**Development exception.** One keyless administrative service account can
+assume all four roles. This separates object ownership and limits accidental
+writes. Anyone controlling that login can switch between roles, change the
+ledger and alter grants. Treat its compromise as compromise of every
+development database. Keep impersonation, proxy access and change approval
+outside workloads. The owner may act as temporary development DBA only.
+This setup supplies no independent review, release approval, spending authority
+or production access. Preserve independent administration for live controls.
+Do not use the development login for any runtime duty.
+
+Replace the old administrator table in the [pin](owner.example.toml) with
+one top-level `administrator` service account ID and four distinct PostgreSQL
+names in `[roles]`. Use lowercase identifiers matching
+`[a-z][a-z0-9_]{0,62}`, avoiding system and provider names. The workload
+settings stay unchanged. Check `service_accounts.administrator` against
+the keyless identity, `sql.administrator` against its IAM database login
+and `sql.roles` against the NOLOGIN inventory. Discard old plans and
+obtain new approval before any change.
+
+**Bootstrap prerequisite.** A separately authorized database operator
+must establish this exact PostgreSQL 16 state before running the script.
+The administrative login needs ordinary LOGIN only. It must own no database
+or application objects. The following synthetic names illustrate the
+[role grants](https://www.postgresql.org/docs/16/sql-grant.html) after
+the IAM login exists.
+
+```sql
+CREATE ROLE app_provisioner NOLOGIN CREATEDB;
+CREATE ROLE app_working NOLOGIN;
+CREATE ROLE app_protected NOLOGIN;
+CREATE ROLE app_serving NOLOGIN;
+GRANT app_provisioner, app_working, app_protected, app_serving
+    TO "test-admin@example-test.iam" WITH INHERIT FALSE, SET TRUE, ADMIN FALSE;
+```
+
+Only the provisioner may have CREATEDB. Forbid SUPERUSER, CREATEROLE,
+REPLICATION and BYPASSRLS for all five. Inspect both directions in
+`pg_auth_members`. Each NOLOGIN role has exactly one member and belongs
+to no other role. PostgreSQL can give a non-superuser creator an automatic
+administrative membership. Removing a grant can invalidate dependent grants.
+Verify the final graph with the provider before proceeding. Hold if the
+bootstrap operator cannot establish it, if provider defaults require extra
+privileges or if the marker does not pass inspection. Never change provider
+roles or relax these checks. Neither the script nor infrastructure setup
+creates these PostgreSQL roles or manages their memberships.
+
+Approve and verify a dedicated
 [Cloud SQL Auth Proxy v2](https://docs.cloud.google.com/sql/docs/postgres/connect-auth-proxy)
-per login with `--private-ip` and
+with `--private-ip` and
 [automatic IAM](https://docs.cloud.google.com/sql/docs/postgres/iam-logins)
 (`--auto-iam-authn`). Bind the exact approved instance connection name and
 use a local Unix socket directory accessible only to that administrator.
@@ -146,8 +190,7 @@ Check the proxy identity, instance, encrypted upstream path, renewal and
 local access denials. Stop if instance or session binding cannot be proven.
 All transport setup and verification remain pending.
 
-The owner pins distinct provisioner and migration account IDs and approved
-Alembic revision IDs in the independent pin. Use three distinct physical names.
+Pin approved Alembic revision IDs and use three distinct physical names.
 The `working` and `authority` steps both target `databases.private`.
 Only `snapshot` and `sibling` use the serving history, one fresh database
 per reader. Split configurations are rejected. Do not copy records,
@@ -164,53 +207,70 @@ PostgreSQL database names alone cannot prove this.
 For each authorized step, the launcher constructs a fresh
 `prima_cell_kg.provision.Target` with settings and owner pin paths, the
 independently approved digest, current effective and resource projects,
-verified instance connection name and approved tier. Use fresh sessions
-without role switching or ambient transactions. Stop on any error or drift.
-The launcher must serialize changes to shared roles, memberships and
-database grants across the entire instance through the final grant commit.
+verified instance connection name and approved tier. Serialize changes to
+roles, memberships and grants across the instance until the final commit.
 The migration lock covers only its own database. Keep external login gates
 closed throughout.
 
-1. Use the `working` step once for the private database and each reader
-   step once for its own database. As the independent provisioner with
-   CREATEDB call `create_empty(admin)` on an idle autocommit connection to
-   `postgres`. This creates a closed database, removes PUBLIC access and
-   grants CONNECT and temporary creation rights to its migration owners.
-   Only the protected owner or a serving owner can delegate CONNECT on
-   its target. Creation cannot roll back. After interruption hold for
-   independent reconciliation. Never retry by dropping or adopting a target.
-2. On the new database call `prepare(db)` as provisioner to restrict
-   `public` and permit the corresponding owners to install their objects.
-   Close each administrative session before connecting as the next login.
-3. For the private database call `migrate(db)` twice under separate logins.
+Use a fresh idle connection per call, with the same pinned login, no
+pooling, startup role, prior role switch or ambient transaction. Close it
+afterward even on failure. The script verifies the database, client login,
+`session_user`, initial `current_user`, role attributes and memberships.
+It selects and checks the effective owner using
+[`SET LOCAL ROLE`](https://www.postgresql.org/docs/16/sql-set-role.html).
+Creation and the restore loader span transactions, so they use session
+selection and return to the login with `SET ROLE NONE`, closing the
+connection if that reset cannot be verified. Record both identities,
+step, target, time and result in restricted audit evidence.
+
+1. For the private database use the `working` step once. For each reader
+   use its own step once. Only during creation may the bootstrap DBA grant
+   `GRANT CONNECT ON DATABASE postgres TO "test-admin@example-test.iam"`.
+   Call `create_empty(admin)` on an idle autocommit connection to `postgres`.
+   The provisioner owns the new database, removes PUBLIC access and gives
+   the login plain CONNECT. Only the protected or serving owner can delegate
+   CONNECT on its target. The creation itself cannot roll back. Close the
+   connection and have the DBA immediately run
+   `REVOKE CONNECT ON DATABASE postgres FROM "test-admin@example-test.iam"`
+   even on failure. Verify effective CONNECT is false and test denial with
+   a fresh session. Stop and reconcile any interruption. Never drop or
+   adopt a target on retry.
+2. On the new database call `prepare(db)` to restrict `public` and permit
+   the corresponding owners to install their objects. This and subsequent
+   operations reject lingering maintenance access. **For empty closed setup,
+   stop here.** Keep workloads out and withdraw temporary administrative
+   access. Later steps require separate approval.
+3. For the private database call `migrate(db)` once per history.
    The working owner uses `working` through `w010_admission_lock` and owns
    `kg`, `snapshot_catalog` and the public rights ledger. The protected owner
    uses `authority` through `p003_control_lock` and owns `authority` and
-   `rehearsal`. Each owns only its own revision table. As provisioner use
+   `rehearsal`. Each owns only its own revision table. Use
    `working.seal_private(db)` to revoke both CREATE grants from both owners.
    Keep the provisioner outside application operations.
-4. As working owner call `stage_working(db)` to grant the private services
+4. On `working` call `stage_working(db)` to grant the private services
    named working rights and the protected owner revision visibility.
-   As protected owner complete [enrollment](../docs/authority.md) with
-   independently reconciled model names and versions. Call `grant_authority(db)`
+   On `authority` call `enroll(db)` for the pinned [principals](../docs/authority.md)
+   after independently reconciling model names and versions. Call `grant_authority(db)`
    under separate approval. This verifies both histories, enrollment and
    isolation, registers the publication login, checks object ownership and
    grants and opens CONNECT in one transaction. Withhold external login
    on any failure. Changes and rotation require a separately approved
    drain, audit, revocation and re-enrollment procedure.
 5. For **snapshot or sibling**, leave the prepared database empty.
-   Never call `migrate` on serving targets. The private export check uses
-   `export_release` on its own fresh, prepared target with no readers.
+   Never call `migrate` on serving targets. Keep the independent
+   [export rehearsal](../docs/export.md) on its own separately provisioned
+   target and loader login. Do not pass this administrative session to it.
    For a separate reader copy the owner pins the approved final manifest SHA-256 in
    `manifest_sha256`. A blank entry disables that restore. Review the new
    plan digest and bind approval to the generation, reader, audience,
    purpose, policy, content, current rights and exact immutable files.
-   Call `restore_and_grant(db, directory)` as the serving administrator
+   Call `restore_and_grant(db, directory)` as the development administrator
    with an idle, exclusive connection and an independently staged directory.
    The script calls [`restore_release`](../docs/export.md) on this fresh,
    closed database. The loader applies `s001_projection` before copying
    verified Parquet through `COPY FROM STDIN`.
-   After the private load commits, the script rechecks the target and
+   After the private load commits, the provisioner revokes serving CREATE
+   on the database and public schema. The script rechecks the target and
    reader, read-only views, revision, sealed files and restored results
    under the migration lock before granting access in one transaction.
    Treat any failure as a hold. A loaded copy can remain closed. Reconcile
@@ -250,7 +310,7 @@ on revision metadata.
 | Publisher | Read approved staging objects and create release objects after checks. No database access. |
 | Builder | Read authorized frozen objects. No database access. |
 | Reader and sibling reader | Each connects only to its own database and reads the `serving` views for snapshot, relationship, evidence, reporting, lineage, dependency, context, term and component. No access to `projection` tables. |
-| Provisioner | Approved creation, temporary maintenance CONNECT and initial database setup. No standing application data access. |
+| Development administrator | Temporary setup only. Can select any of the four owners. Deny workload access to the login and every owner role. |
 
 **Transaction boundary.** Each trusted service owns a single READ COMMITTED
 transaction in the private database. Restrict its credentials to the approved
@@ -390,7 +450,7 @@ isolate the target, revoke bindings and drain sessions before investigating.
    point-in-time recovery separately.
 
 Run `uv run --locked pytest tests/test_development.py -m 'not postgres'` for
-offline checks. Follow the [disposable PostgreSQL instructions](../README.md#postgresql-checks)
-for grant tests. Each case creates and drops a unique test database and
-removes its synthetic roles. Real cloud logins, network paths, token renewal,
+offline checks. Run the grant tests only on the fresh, disposable PostgreSQL
+16 CI cluster. They temporarily change the default maintenance database
+ACL, create and drop test databases and remove the synthetic roles. Real cloud logins, network paths, token renewal,
 provider policies, accounting administration and deployment remain pending.

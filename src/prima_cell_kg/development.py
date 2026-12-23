@@ -104,7 +104,8 @@ def development_plan(
             {
                 "development_project",
                 "iam_marker",
-                "administrators",
+                "administrator",
+                "roles",
                 "revisions",
                 "models",
                 "manifest_sha256",
@@ -165,8 +166,17 @@ def development_plan(
         raise ValueError("Application databases required")
     accounts = _distinct(config["accounts"], _ACCOUNTS, _PROJECT)
     histories: set[str] = set(HISTORIES.values())
-    admins = _distinct(pin["administrators"], histories | {"provisioner"}, _PROJECT)
-    if set(accounts.values()) & set(admins.values()):
+    administrator = _name(pin["administrator"], _PROJECT)
+    roles = _distinct(
+        pin["roles"], histories | {"provisioner"}, r"[a-z][a-z0-9_]{0,62}"
+    )
+    if any(
+        role.startswith(("pg_", "cloudsql"))
+        or role in {"postgres", "public", "none", "session_user", "current_user"}
+        for role in roles.values()
+    ):
+        raise ValueError("Reserved database role")
+    if administrator in accounts.values():
         raise ValueError("Administrator cannot be a workload")
     revisions = _fields(pin["revisions"], histories)
     for history in set(HISTORIES.values()):
@@ -184,7 +194,7 @@ def development_plan(
             _name(digest, r"[0-9a-f]{64}")
             if revisions["serving"] != "s001_projection":
                 raise ValueError("Unsupported projection revision")
-    accounts.update(admins)
+    accounts["administrator"] = administrator
     logins = {duty: f"{account}@{project}.iam" for duty, account in accounts.items()}
     if any(len(login) > 63 for login in logins.values()):
         raise ValueError("Database login too long")
@@ -223,7 +233,8 @@ def development_plan(
             "connector": {"ip_type": "PRIVATE", "enable_iam_auth": True},
             "databases": databases,
             "revisions": revisions,
-            "administrators": {duty: logins[duty] for duty in admins},
+            "administrator": logins["administrator"],
+            "roles": roles,
             "iam_marker": pin["iam_marker"],
             "principals": {duty: logins[duty] for duty in _AUTHORITY},
             "services": {duty: logins[duty] for duty in _SERVICES},

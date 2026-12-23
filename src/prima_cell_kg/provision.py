@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,7 +12,7 @@ import psycopg
 from psycopg import sql
 
 from prima_cell_kg.development import HISTORIES, VIEWS, development_plan
-from prima_cell_kg.schema import Database, upgrade, verify_revision
+from prima_cell_kg.schema import Database, _upgrade, verify_revision
 
 WORKING = "w010_admission_lock"
 PROTECTED = "p003_control_lock"
@@ -43,13 +45,7 @@ class Target:
     def physical(self) -> str:
         return "private" if self.tier in ("working", "authority") else self.tier
 
-    def _checked(
-        self,
-        db: Database,
-        *,
-        provisioner: bool = False,
-        maintenance: bool = False,
-    ) -> dict[str, Any]:
+    def _config(self) -> dict[str, Any]:
         plan = development_plan(
             self.settings,
             owner_pin=self.owner_pin,
@@ -63,32 +59,62 @@ class Target:
             or self.approved_digest != plan_digest(plan)
         ):
             raise ValueError("Unapproved database target")
-        database = "postgres" if maintenance else config["databases"][self.physical]
-        duty = "provisioner" if provisioner else HISTORIES[self.tier]
-        login = config["administrators"][duty]
-        row = db.execute(
-            """
-            SELECT current_database(), session_user, current_user, me.rolcreatedb
-            FROM pg_catalog.pg_roles me
-            WHERE me.rolname = current_user
-              AND NOT (me.rolsuper OR me.rolcreaterole OR me.rolreplication OR me.rolbypassrls)
-            """
-        ).fetchone()
-        if row != (database, login, login, provisioner):
-            raise PermissionError("Unexpected database or administrator")
-        _membership(db, login, config["iam_marker"])
         return config
+
+    @contextmanager
+    def _selected(
+        self,
+        db: Database,
+        *,
+        provisioner: bool = False,
+        maintenance: bool = False,
+        across_transactions: bool = False,
+    ) -> Iterator[dict[str, Any]]:
+        """Use LOCAL except for CREATE DATABASE and the self-committing loader."""
+        _require_idle(db)
+        config = self._config()
+        login = config["administrator"]
+        role = config["roles"]["provisioner" if provisioner else HISTORIES[self.tier]]
+        database = "postgres" if maintenance else config["databases"][self.physical]
+        switched = False
+        try:
+            with db.transaction():
+                db.execute("SET LOCAL search_path = pg_catalog, public, pg_temp")
+                _identity(db, database, login, login)
+                _administration(db, config, maintenance)
+                command = "SET ROLE {}" if across_transactions else "SET LOCAL ROLE {}"
+                db.execute(sql.SQL(command).format(sql.Identifier(role)))
+                switched = True
+                _identity(db, database, login, role)
+                if not across_transactions:
+                    yield config
+            if across_transactions:
+                yield config
+        finally:
+            if across_transactions and switched:
+                try:
+                    _require_idle(db)
+                    with db.transaction():
+                        db.execute("SET ROLE NONE")
+                        _identity(db, database, login, login)
+                except BaseException:
+                    db.close()
+                    raise
 
     def create_empty(self, admin: Database) -> None:
         """Provisioner only. A failed initialization leaves connections disabled."""
-        _require_idle(admin)
         if not admin.autocommit:
             raise ValueError("Idle autocommit session required")
-        config = self._checked(admin, provisioner=True, maintenance=True)
+        with self._selected(
+            admin, provisioner=True, maintenance=True, across_transactions=True
+        ) as config:
+            self._create(admin, config)
+
+    def _create(self, admin: Database, config: dict[str, Any]) -> None:
         if self.tier == "authority":
             raise ValueError("Create the private database once through working")
         database = sql.Identifier(config["databases"][self.physical])
-        owner = sql.Identifier(config["administrators"][HISTORIES[self.tier]])
+        owner = sql.Identifier(config["roles"][HISTORIES[self.tier]])
         admin.execute(
             sql.SQL(
                 "CREATE DATABASE {} TEMPLATE template0 ALLOW_CONNECTIONS false"
@@ -99,15 +125,15 @@ class Target:
                 sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(database)
             )
             admin.execute(
+                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                    database, sql.Identifier(config["administrator"])
+                )
+            )
+            admin.execute(
                 sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(database, owner)
             )
             if self.physical == "private":
-                admin.execute(
-                    sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
-                        database, owner
-                    )
-                )
-                owner = sql.Identifier(config["administrators"]["protected"])
+                owner = sql.Identifier(config["roles"]["protected"])
                 admin.execute(
                     sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(database, owner)
                 )
@@ -122,10 +148,8 @@ class Target:
 
     def prepare(self, db: Database) -> None:
         """Provisioner only, on the newly created target."""
-        _require_idle(db)
-        with db.transaction():
-            config = self._checked(db, provisioner=True)
-            owner = sql.Identifier(config["administrators"][HISTORIES[self.tier]])
+        with self._selected(db, provisioner=True) as config:
+            owner = sql.Identifier(config["roles"][HISTORIES[self.tier]])
             if self.tier == "authority":
                 raise ValueError("Prepare the private database once through working")
             if (
@@ -135,12 +159,13 @@ class Target:
                 is not None
             ):
                 raise PermissionError("Fresh database required")
+            _closed(db, config, private=self.physical == "private", bootstrap=True)
             db.execute("REVOKE ALL ON SCHEMA public FROM PUBLIC")
             if self.physical == "private":
                 db.execute(
                     sql.SQL("GRANT USAGE, CREATE ON SCHEMA public TO {}").format(owner)
                 )
-                owner = sql.Identifier(config["administrators"]["protected"])
+                owner = sql.Identifier(config["roles"]["protected"])
             db.execute(sql.SQL("GRANT CREATE ON SCHEMA public TO {}").format(owner))
             db.execute(
                 sql.SQL("GRANT USAGE ON SCHEMA public TO {} WITH GRANT OPTION").format(
@@ -149,62 +174,81 @@ class Target:
             )
 
     def migrate(self, db: Database) -> str:
-        """Run only as the independently pinned migration login for this history."""
-        _require_idle(db)
-        with db.transaction():
-            config = self._checked(db)
+        """Select the pinned NOLOGIN owner for this history."""
+        with self._selected(db) as config:
             history = HISTORIES[self.tier]
             if history == "serving":
                 raise ValueError("Only the restore loader may migrate serving")
+            _closed(db, config, private=True, bootstrap=True)
             revision = config["revisions"][history]
             db.execute(
                 "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC"
             )
-            if history == "protected":
-                upgrade(
-                    db,
-                    history,
-                    revision,
-                    protected_admin=config["administrators"][history],
-                )
-            else:
-                upgrade(db, history, revision)
+            _upgrade(
+                db,
+                history,
+                revision,
+                protected_identity=(
+                    config["administrator"],
+                    config["roles"]["protected"],
+                ),
+            )
             return verify_revision(db, history, revision)
 
     def seal_private(self, db: Database) -> None:
         """End the bootstrap window before either service can connect."""
-        _require_idle(db)
-        with db.transaction():
-            config = self._checked(db, provisioner=True)
-            if self.tier != "working":
-                raise ValueError("Seal once on the private database")
+        if self.tier != "working":
+            raise ValueError("Seal once on the private database")
+        self._seal(db)
+
+    def _seal(self, db: Database) -> None:
+        private = self.physical == "private"
+        with self._selected(db, provisioner=True) as config:
+            _closed(db, config, private=private, bootstrap=True)
+            duties = ("working", "protected") if private else ("serving",)
             owners = sql.SQL(", ").join(
-                sql.Identifier(config["administrators"][d])
-                for d in ("working", "protected")
+                sql.Identifier(config["roles"][d]) for d in duties
             )
             db.execute(
                 sql.SQL("REVOKE CREATE ON DATABASE {} FROM {}").format(
-                    sql.Identifier(config["databases"]["private"]), owners
+                    sql.Identifier(config["databases"][self.physical]), owners
                 )
             )
             db.execute(sql.SQL("REVOKE CREATE ON SCHEMA public FROM {}").format(owners))
+            _closed(db, config, private=private)
 
     def stage_working(self, db: Database) -> None:
         """Prepare only the working side. No CONNECT or protected grants."""
-        _require_idle(db)
-        with db.transaction():
-            config = self._checked(db)
+        with self._selected(db) as config:
             if self.tier != "working" or config["revisions"]["working"] != WORKING:
                 raise ValueError("Unsupported working target")
             _closed(db, config, private=True)
             verify_revision(db, "working", WORKING)
+            for login in config["services"].values():
+                _isolated(db, login, config)
             _grant(db, _working(config))
+
+    def enroll(self, db: Database) -> None:
+        """Enroll the exact pinned principals while private access remains closed."""
+        with self._selected(db) as config:
+            if (
+                self.tier != "authority"
+                or config["revisions"]["protected"] != PROTECTED
+            ):
+                raise ValueError("Unsupported authority target")
+            _closed(db, config, private=True)
+            verify_revision(db, "protected", PROTECTED)
+            for duty, login in config["principals"].items():
+                _isolated(db, login, config)
+                model = config["models"].get(duty, {})
+                db.execute(
+                    "SELECT authority.enroll(%s,%s,%s,%s)",
+                    (login, duty, model.get("name"), model.get("version")),
+                )
 
     def grant_authority(self, db: Database) -> str:
         """Verify both histories and all grants before opening the private database."""
-        _require_idle(db)
-        with db.transaction():
-            config = self._checked(db)
+        with self._selected(db) as config:
             if (
                 self.tier != "authority"
                 or config["revisions"]["protected"] != PROTECTED
@@ -250,22 +294,23 @@ class Target:
         """Restore a fresh target and reverify before granting its dedicated reader."""
         from prima_cell_kg.export import SERVING, restore_release, verify_restore
 
-        _require_idle(db)
-        with db.transaction():
-            config = self._checked(db)
+        with self._selected(db) as config:
             job = config["restores"].get(self.tier)
             if not job or config["revisions"]["serving"] != SERVING:
                 raise ValueError("Approved serving restore required")
-            _closed(db, config)
+            _closed(db, config, bootstrap=True)
             _isolated(db, job["reader"], config)
             db.execute(
                 "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC"
             )
         # The loader owns migration and commits the private load independently.
         digest = job["manifest_sha256"]
-        loaded = restore_release(db, directory, digest)
-        with db.transaction():
-            config = self._checked(db)
+        with self._selected(db, across_transactions=True):
+            loaded = restore_release(
+                db, directory, digest, _administrator=config["administrator"]
+            )
+        self._seal(db)
+        with self._selected(db) as config:
             _closed(db, config)
             login = job["reader"]
             _isolated(db, login, config)
@@ -285,45 +330,93 @@ class Target:
             return loaded.serving_revision
 
 
-def _closed(db: Database, config: dict[str, Any], *, private: bool = False) -> None:
-    db.execute("SET LOCAL search_path = pg_catalog, public, pg_temp")
+def _identity(db: Database, database: str, login: str, role: str) -> None:
+    if db.info.user != login or db.execute(
+        "SELECT pg_catalog.current_database(), session_user, current_user"
+    ).fetchone() != (database, login, role):
+        raise PermissionError("Unexpected database or administrator")
+
+
+def _administration(db: Database, config: dict[str, Any], maintenance: bool) -> None:
+    """Check all four roles and both directions of membership before switching."""
+    login = config["administrator"]
+    roles = config["roles"]
+    owners = list(roles.values())
+    rows = db.execute(
+        """SELECT rolname, rolcanlogin, rolcreatedb FROM pg_roles
+           WHERE rolname=ANY(%s) AND NOT
+           (rolsuper OR rolcreaterole OR rolreplication OR rolbypassrls)""",
+        ([login, *owners],),
+    ).fetchall()
+    if set(rows) != {
+        (login, True, False),
+        *((role, False, role == roles["provisioner"]) for role in owners),
+    }:
+        raise PermissionError("Unexpected administrator attributes")
+    memberships = db.execute(
+        """SELECT g.rolname, r.rolname, m.inherit_option, m.set_option, m.admin_option
+           FROM pg_auth_members m JOIN pg_roles g ON m.roleid=g.oid
+           JOIN pg_roles r ON m.member=r.oid
+           WHERE g.rolname=ANY(%s) OR r.rolname=ANY(%s)""",
+        (owners, owners),
+    ).fetchall()
+    if sorted(memberships) != sorted(
+        (role, login, False, True, False) for role in owners
+    ):
+        raise PermissionError("Unexpected owner membership")
+    _membership(db, login, config["iam_marker"], owners)
+    if db.execute(
+        """SELECT has_database_privilege('postgres','CONNECT'),
+                  EXISTS (SELECT FROM pg_database d, aclexplode(d.datacl) a
+                          WHERE d.datname='postgres' AND a.privilege_type='CONNECT'
+                          AND a.grantee=(SELECT oid FROM pg_roles WHERE rolname=current_user)),
+                  has_database_privilege(current_database(),'CREATE,TEMP,CONNECT WITH GRANT OPTION'),
+                  EXISTS (SELECT FROM pg_database WHERE datdba=(SELECT oid FROM pg_roles WHERE rolname=current_user))"""
+    ).fetchone() != (maintenance, maintenance, False, False):
+        raise PermissionError("Unexpected administrator database privileges")
+
+
+def _closed(
+    db: Database,
+    config: dict[str, Any],
+    *,
+    private: bool = False,
+    bootstrap: bool = False,
+) -> None:
     db.execute("SELECT pg_advisory_xact_lock(735856, 1)")
-    admins = config["administrators"]
-    allowed = [admins["working"], admins["protected"]] if private else [db.info.user]
-    if private:
-        for login in (admins["provisioner"], *allowed):
-            _membership(db, login, config["iam_marker"])
-        if db.execute(
-            """SELECT count(*) FROM pg_roles r WHERE rolname=ANY(%s)
-                     AND rolcanlogin AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
-                     AND NOT has_schema_privilege(oid,'public','CREATE')
-                     AND NOT has_database_privilege(oid,current_database(),'CREATE,TEMP')
-                     AND has_database_privilege(oid,current_database(),'CONNECT')
-                     AND has_database_privilege(oid,current_database(),'CONNECT WITH GRANT OPTION') = (rolname=%s)
-                     AND has_schema_privilege(oid,'public','USAGE WITH GRANT OPTION') = (rolname=%s)""",
-            (allowed, admins["protected"], admins["protected"]),
-        ).fetchone() != (2,):
-            raise PermissionError("Sealed migration owners required")
-    if (
-        db.execute(
-            """SELECT FROM pg_database d
+    roles = config["roles"]
+    delegate = roles["protected" if private else "serving"]
+    expected = {
+        (config["administrator"], "CONNECT", False),
+        (delegate, "CONNECT", True),
+    }
+    owners = [roles["working"], delegate] if private else [delegate]
+    if bootstrap:
+        expected.update((role, "CREATE", False) for role in owners)
+    elif db.execute(
+        """SELECT 1 FROM pg_roles WHERE rolname=ANY(%s)
+           AND has_schema_privilege(oid,'public','CREATE')""",
+        (owners,),
+    ).fetchone():
+        raise PermissionError("Sealed migration owners required")
+    rows = db.execute(
+        """SELECT pg_get_userbyid(a.grantee), a.privilege_type, a.is_grantable
+           FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
            WHERE d.datname=current_database() AND pg_get_userbyid(d.datdba)=%s
+             AND a.grantee<>d.datdba
              AND NOT EXISTS (
-               SELECT FROM aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
-               WHERE a.grantee<>d.datdba
-                 AND NOT EXISTS (SELECT FROM pg_roles WHERE oid=a.grantee AND rolname=ANY(%s))
-           ) AND NOT EXISTS (
                SELECT FROM pg_stat_activity WHERE datid=d.oid AND pid<>pg_backend_pid()
                  AND (backend_type='client backend' OR (backend_type IS NULL AND usesysid IS NOT NULL))
            )""",
-            (admins["provisioner"], allowed),
-        ).fetchone()
-        is None
-    ):
+        (roles["provisioner"],),
+    ).fetchall()
+    if sorted(rows) != sorted(expected):
         raise PermissionError("Exclusive closed database required")
 
 
-def _membership(db: Database, login: str, marker: str) -> None:
+def _membership(
+    db: Database, login: str, marker: str, owners: list[str] | None = None
+) -> None:
     """Only the pinned service-account marker may appear, with no object rights."""
     memberships = db.execute(
         """SELECT CASE WHEN m.member=r.oid AND NOT m.admin_option AND NOT
@@ -337,8 +430,8 @@ def _membership(db: Database, login: str, marker: str) -> None:
                ) THEN g.rolname END
            FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_auth_members m
              ON r.oid IN (m.member, m.roleid)
-           JOIN pg_catalog.pg_roles g ON g.oid=m.roleid WHERE r.rolname=%s""",
-        (login,),
+           JOIN pg_catalog.pg_roles g ON g.oid=m.roleid WHERE r.rolname=%s AND NOT (g.rolname=ANY(%s))""",
+        (login, owners or []),
     ).fetchall()
     if memberships != ([(marker,)] if marker else []):
         raise PermissionError("Unexpected database role membership")
@@ -373,6 +466,8 @@ def _check_views(db: Database, login: str) -> None:
         or db.execute(
             """SELECT FROM pg_namespace n LEFT JOIN pg_class c ON n.oid=c.relnamespace
            WHERE n.nspname IN ('public','projection','serving') AND (
+               (n.nspname<>'public' AND pg_get_userbyid(n.nspowner)<>current_user)
+               OR pg_get_userbyid(c.relowner)<>current_user OR
                has_schema_privilege(%s::name, n.oid, 'USAGE, CREATE')
                OR EXISTS (SELECT FROM aclexplode(c.relacl) WHERE grantee<>c.relowner)
                OR EXISTS (
@@ -406,9 +501,7 @@ def _rights(login: str, privilege: str, names: str) -> Grants:
 
 def _working(config: dict[str, Any]) -> Grants:
     admit, publish = (config["services"][key] for key in ("admission", "publication"))
-    grants = _rights(
-        config["administrators"]["protected"], "SELECT", "public.alembic_working"
-    )
+    grants = _rights(config["roles"]["protected"], "SELECT", "public.alembic_working")
     for login in (admit, publish):
         grants |= _rights(login, "USAGE", "kg")
         grants |= _rights(login, "EXECUTE", "kg.match_context")
@@ -443,7 +536,7 @@ def _working(config: dict[str, Any]) -> Grants:
 
 
 def _protected(config: dict[str, Any]) -> Grants:
-    working = config["administrators"]["working"]
+    working = config["roles"]["working"]
     grants = _rights(working, "USAGE", "authority") | _rights(
         working, "EXECUTE", "authority.lock_admission_inputs"
     )
@@ -501,7 +594,7 @@ def _grant(db: Database, grants: Grants) -> None:
 
 def _audit(db: Database, config: dict[str, Any]) -> None:
     """Compare every non-owner grant, including PUBLIC and column grants."""
-    admins = config["administrators"]
+    admins = config["roles"]
     expected = _working(config) | _protected(config) | _enrolled(config)
     expected |= {(admins[key], "USAGE", "public") for key in ("working", "protected")}
     rows = db.execute("""
