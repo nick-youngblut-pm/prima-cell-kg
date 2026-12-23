@@ -131,7 +131,7 @@ CREATE VIEW rehearsal.active AS
 
 -- Serialize publisher sessions and prevent changes to authority, balances,
 -- verdicts and proof records until commit. Keep the synthetic transaction
--- short. Do the isolated restore before taking any of these locks.
+-- small. Hold these locks through the private restore and final checks.
 CREATE FUNCTION rehearsal.begin_change() RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
@@ -240,9 +240,11 @@ BEGIN
 END
 $$;
 
--- Only the restricted verifier can call this after the independent restore
--- and working checks. Resolve all pointer fields from the protected receipt.
-CREATE FUNCTION rehearsal.record(request_hash text, report_hash text, valid_until timestamptz)
+-- The publisher runs the same gates twice under one set of locks. Preflight
+-- returns NULL without writing. Only the final call records a generation.
+CREATE FUNCTION rehearsal.record(
+    request_hash text, report_hash text, valid_until timestamptz, publish boolean DEFAULT true
+)
 RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     proof rehearsal.validation;
@@ -265,10 +267,12 @@ BEGIN
        ) THEN
         RAISE EXCEPTION 'Stale publication or invalid rollback';
     END IF;
-    INSERT INTO rehearsal.history
-        (generation, request, release_id, snapshot_id, manifest, profile, rollback, automatic)
-    VALUES (proof.expected_generation + 1, proof.request, proof.release_id, proof.snapshot_id,
-            proof.manifest, proof.candidate_profile, proof.rollback, proof.automatic);
+    IF publish THEN
+        INSERT INTO rehearsal.history
+            (generation, request, release_id, snapshot_id, manifest, profile, rollback, automatic)
+        VALUES (proof.expected_generation + 1, proof.request, proof.release_id, proof.snapshot_id,
+                proof.manifest, proof.candidate_profile, proof.rollback, proof.automatic);
+    END IF;
     -- Recheck after any blocking write. An exception rolls back the insert.
     FOR scope_key IN SELECT DISTINCT scope_id FROM rehearsal.requirement
                      WHERE request = request_hash ORDER BY scope_id
@@ -292,7 +296,7 @@ BEGIN
           <= clock_timestamp() THEN
         RAISE EXCEPTION 'Missing validation, calibration or unattended evidence';
     END IF;
-    RETURN proof.expected_generation + 1;
+    RETURN CASE WHEN publish THEN proof.expected_generation + 1 END;
 END
 $$;
 

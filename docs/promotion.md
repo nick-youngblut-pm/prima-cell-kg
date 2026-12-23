@@ -85,6 +85,9 @@ including any that arrived later. Preserve the original records. The
 publisher verifies the original mapping and observation rights pins,
 then checks every related dispute against the batch. A later dispute
 blocks an uncorrected claim or component even on rollback.
+Require independent comparisons for every disputed record or locator.
+A systematic problem requires individual comparisons across the batch,
+including when the rejected batch had a different set of rows.
 Compute `requirements` on the registered snapshot and store every returned
 scope and coverage pair for this request with the corresponding
 `code.adapter.rules_scope` in `rehearsal.requirement`. A missing or
@@ -130,10 +133,14 @@ The accountant independently verifies actual dispatch times.
 Call `promote` in the restricted job with idle connections, a trusted
 immutable directory and independently resolved records. Never take a path,
 database handle, Python object or asserted balance from a producer.
-Restoration commits privately before the short catalog transaction. The
-job serializes changes, locks the protected records and mutable eligibility
-inputs, verifies the projection and rechecks every included admission
-against reviewer-written verdicts. The observation and reporting releases
+Before reading the export, the job resolves the registered snapshot from
+the protected request. It serializes changes, locks the protected records
+and mutable eligibility inputs and checks the current rights, reviews,
+authority and accounting. It runs `rehearsal.record` with `publish=false`
+to verify the gates without changing the catalog. Only then may it load
+the separate private database. The job holds the locks while it checks
+the restored projection and repeats the checks before publishing.
+The observation and reporting releases
 have separate dependency trees. Both must still match their frozen pins,
 rights and exclusions. Admission changes stay locked during verification.
 An included record with a correction or withdrawal blocks the request.

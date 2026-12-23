@@ -181,6 +181,21 @@ def _check_history(db: Database, record: Reviews) -> None:
             # A later rejection can dispute an earlier claim but cannot
             # retroactively change the admission-time mapping digest.
             _require_correction(prior, batch)
+            # Apply the same coverage rule as admission, including to a
+            # later dispute on a differently sized or renumbered batch.
+            systematic = any(p.component != "sample" for p in prior.inspection.problems)
+            disputed = {p.row_id for p in prior.inspection.problems}
+            disputed.update(c.row_id for c in prior.comparisons if c.differences)
+            locators = {r.locator for r in prior.batch.rows if r.row_id in disputed}
+            compared = {
+                c.row_id for c in record.evidence.comparisons if not c.differences
+            }
+            if any(
+                (systematic or r.row_id in disputed or r.locator in locators)
+                and r.row_id not in compared
+                for r in batch.rows
+            ):
+                raise PermissionError("Missing individual review for disputed evidence")
             if prior.digest not in record.manifest.notes.reviews:
                 raise PermissionError("Missing linked rejection")
             if prior.digest in original:
@@ -280,52 +295,63 @@ def requirements(
 
 def _check_proof(
     db: Database,
-    release: VerifiedRelease,
     validation: Validation,
     records: tuple[Reviews, ...],
-) -> None:
-    from prima_cell_kg.snapshot import load_snapshot
+    *,
+    restored: VerifiedRelease | None = None,
+) -> str:
+    from prima_cell_kg.snapshot import load_snapshot, verify_lineage
 
     request = validation.request
-    frozen = load_snapshot(db, release.snapshot_id)
-    if (
-        release.manifest_sha256 != request.manifest_sha256
-        or frozen.release_id != release.release_id
-        or frozen.membership_sha256 != release.membership_sha256
-        or frozen.policy_sha256 != release.policy_sha256
-        or validation.candidate.accepted != len(frozen.evidence_ids)
-        or (validation.previous is None) != (request.expected_generation == 0)
-    ):
-        raise ValueError("Release or validation mismatch")
     compare_releases(
         validation.previous, validation.candidate, validation.checks
     ).require_integrity()
-    if not db.execute(
+    registration = db.execute(
         """
-        SELECT 1 FROM rehearsal.validation v
-        JOIN snapshot_catalog.manifest m USING (snapshot_id)
-        WHERE v.request = %s AND v.report = %s AND v.release_id = %s
-          AND v.snapshot_id = %s AND v.manifest = %s AND m.manifest_sha256 = v.manifest
-          AND m.logical_sha256 = %s AND v.expected_generation = %s
+        SELECT v.snapshot_id, v.release_id, m.logical_sha256
+        FROM rehearsal.validation v JOIN snapshot_catalog.manifest m USING (snapshot_id)
+        WHERE v.request = %s AND v.report = %s
+          AND v.manifest = %s AND m.manifest_sha256 = v.manifest
+          AND v.expected_generation = %s
           AND v.previous_profile IS NOT DISTINCT FROM %s AND v.candidate_profile = %s
           AND v.automatic = %s AND v.rollback = %s AND v.expires_at > clock_timestamp()
         """,
         (
             request.digest,
             validation.digest,
-            release.release_id,
-            release.snapshot_id,
-            release.manifest_sha256,
-            release.logical_sha256,
+            request.manifest_sha256,
             request.expected_generation,
             validation.previous_profile,
             validation.candidate_profile,
             request.automatic,
             request.rollback,
         ),
-    ).fetchone():
+    ).fetchone()
+    if registration is None or not isinstance(registration[0], str):
         raise PermissionError("Unverified catalog or report")
-    needed = requirements(db, release.snapshot_id, records)
+    snapshot_id = registration[0]
+    release_id, logical = registration[1:]
+    frozen = load_snapshot(db, snapshot_id)
+    if (
+        frozen.release_id != release_id
+        or validation.candidate.accepted != len(frozen.evidence_ids)
+        or (validation.previous is None) != (request.expected_generation == 0)
+    ):
+        raise ValueError("Release or validation mismatch")
+    if restored is None:
+        # Refuse even a private copy if either source history has changed.
+        # The READ COMMITTED path locks mutable inputs until publication.
+        verify_lineage(db, snapshot_id)
+    elif (
+        restored.snapshot_id != snapshot_id
+        or restored.manifest_sha256 != request.manifest_sha256
+        or restored.logical_sha256 != logical
+        or restored.release_id != release_id
+        or restored.membership_sha256 != frozen.membership_sha256
+        or restored.policy_sha256 != frozen.policy_sha256
+    ):
+        raise ValueError("Restored release mismatch")
+    needed = requirements(db, snapshot_id, records)
     rules = {r.code.access.scope_id: r.code.adapter.rules_scope for r in records}
     approved = db.execute(
         "SELECT scope_id, coverage, rules_scope FROM rehearsal.requirement WHERE request = %s",
@@ -333,6 +359,49 @@ def _check_proof(
     ).fetchall()
     if set(approved) != {(s, coverage, rules[s]) for s, coverage in needed}:
         raise PermissionError("Changed publication scope")
+    return snapshot_id
+
+
+def _authorize(
+    db: Database,
+    validation: Validation,
+    records: tuple[Reviews, ...],
+    *,
+    restored: VerifiedRelease | None = None,
+) -> None:
+    snapshot_id = _check_proof(db, validation, records, restored=restored)
+    request = validation.request
+    # In both phases carry the earliest rights or review expiry through
+    # the last potentially blocking authorization and accounting checks.
+    scopes = [r.code.adapter.rules_scope for r in records] + [
+        r.code.access.scope_id for r in records
+    ]
+    result = db.execute(
+        """
+        SELECT rehearsal.record(%s, %s, least(
+            (SELECT min(d.expires_at) FROM (
+                SELECT artifact_id, terms_version, decision_version
+                FROM kg.snapshot_origin WHERE snapshot_id = %s
+                UNION ALL
+                SELECT artifact_id, terms_version, decision_version
+                FROM kg.snapshot_reporting WHERE snapshot_id = %s
+             ) pins JOIN public.license_decision d
+               USING (artifact_id, terms_version, decision_version)),
+            (SELECT min(expires_at) FROM authority.scope WHERE scope_id = ANY(%s))
+        ), %s)
+        """,
+        (
+            request.digest,
+            validation.digest,
+            snapshot_id,
+            snapshot_id,
+            scopes,
+            restored is not None,
+        ),
+    ).fetchone()
+    expected = None if restored is None else request.expected_generation + 1
+    if result != (expected,):
+        raise RuntimeError("Unexpected publication generation")
 
 
 def _published(db: Database, request: Request) -> bool:
@@ -372,50 +441,18 @@ def promote(
         raise ValueError("Expected idle publisher and exact request")
     with db.transaction():
         db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        db.execute("SELECT pg_catalog.pg_advisory_xact_lock_shared(735856, 1)")
         if _published(db, request):
             return request.expected_generation + 1
         if validation.request != request:
             raise ValueError("Report belongs to another request")
-    release = restore_release(target, directory, request.manifest_sha256)
-    with db.transaction():
-        db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        db.execute("SELECT pg_catalog.pg_advisory_xact_lock_shared(735856, 1)")
-        if _published(db, request):
-            return request.expected_generation + 1
         verify_revision(db, "working")
+        _authorize(db, validation, records)
+        release = restore_release(target, directory, request.manifest_sha256)
         with target.transaction():
             target.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             target.execute("SET LOCAL row_security = off")
             target.execute("SET LOCAL search_path = pg_catalog, public, pg_temp")
             verify_projection(db, target, release)
-        _check_proof(db, release, validation, records)
-        # verify_projection locked the mutable origin inputs. Carry the
-        # earliest rights or review expiry through the final catalog write.
-        scopes = [r.code.adapter.rules_scope for r in records] + [
-            r.code.access.scope_id for r in records
-        ]
-        result = db.execute(
-            """
-            SELECT rehearsal.record(%s, %s, least(
-                (SELECT min(d.expires_at) FROM (
-                    SELECT artifact_id, terms_version, decision_version
-                    FROM kg.snapshot_origin WHERE snapshot_id = %s
-                    UNION ALL
-                    SELECT artifact_id, terms_version, decision_version
-                    FROM kg.snapshot_reporting WHERE snapshot_id = %s
-                 ) pins JOIN public.license_decision d
-                   USING (artifact_id, terms_version, decision_version)),
-                (SELECT min(expires_at) FROM authority.scope WHERE scope_id = ANY(%s))
-            ))
-            """,
-            (
-                request.digest,
-                validation.digest,
-                release.snapshot_id,
-                release.snapshot_id,
-                scopes,
-            ),
-        ).fetchone()
-        if result != (request.expected_generation + 1,):
-            raise RuntimeError("Unexpected publication generation")
+        _authorize(db, validation, records, restored=release)
         return request.expected_generation + 1

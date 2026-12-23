@@ -26,6 +26,7 @@ from tests import test_admission_postgres as admission
 from tests import test_authority as ledger
 from tests.test_adapter_validation_postgres import approve_rules
 from tests.test_admission import FIRST, REPORT, SECOND, staged
+from tests.test_admission_postgres import reconstruct
 from tests.test_evidence_review_postgres import Sessions
 from tests.test_export import _closed_database
 from tests.test_snapshot import POLICY
@@ -196,7 +197,7 @@ def test_independent_bounds(graph: Sessions, publisher: Database) -> None:
         owner.execute(check, (expired, HASH))
 
 
-def test_reservation_chronology_and_caps(graph: Sessions) -> None:
+def test_retrospective_reservation(graph: Sessions) -> None:
     owner, approver = graph["owner"], graph["approver"]
     scope = uuid4().hex
     approver.execute(ledger.APPROVE, (scope,))
@@ -210,15 +211,57 @@ def test_reservation_chronology_and_caps(graph: Sessions) -> None:
     confirm(graph, scope, HASH)
     with pytest.raises(errors.RaiseException, match="accounting"):
         owner.execute("SELECT rehearsal.check_budget(%s,%s,false)", (scope, HASH))
-    for _ in range(2):
+
+
+@pytest.mark.parametrize(("retries", "concurrency"), [(0, 2), (1, 1)])
+def test_automatic_limits(
+    graph: Sessions, publisher: Database, retries: int, concurrency: int
+) -> None:
+    owner, approver = graph["owner"], graph["approver"]
+    scope = uuid4().hex
+    rule = uuid4().hex
+    request = uuid4().hex + uuid4().hex
+    approver.execute(ledger.APPROVE, (scope,))
+    approver.execute(ledger.APPROVE, (rule,))
+    approver.execute(ledger.ALLOW, (scope, "model", 10, 0))
+    approver.execute(ledger.ALLOW, (scope, "slurm", 10, 0))
+    owner.execute(
+        """INSERT INTO rehearsal.validation VALUES
+           (%s,'test','test',%s,0,false,true,%s,NULL,%s,now()+interval '1 hour')""",
+        (request, HASH, HASH, HASH),
+    )
+    approver.execute(
+        "SELECT rehearsal.authorize(%s,%s,%s,%s,%s,%s,now()+interval '1 hour')",
+        (scope, request, retries, concurrency, HASH, HASH),
+    )
+    graph["reviewer"].execute(
+        ledger.VERDICT, (rule, HASH, graph["producer"].info.user, HASH)
+    )
+    reserve(graph, scope, "v1", 1)
+    confirm(graph, scope, request)
+    check = "SELECT rehearsal.check_budget(%s,%s,true)"
+    owner.execute(check, (scope, request))
+    # Only the earlier code verdict predates the model reservation.
+    with owner.transaction(force_rollback=True):
+        owner.execute(
+            "INSERT INTO rehearsal.requirement VALUES (%s,%s,%s,%s)",
+            (request, scope, HASH, rule),
+        )
+        with (
+            pytest.raises(errors.RaiseException, match="accounting"),
+            owner.transaction(),
+        ):
+            owner.execute(check, (scope, request))
+    for attempt in range(2):
         graph["accountant"].execute(
             ledger.RESERVE, (scope, "v1", uuid4(), "slurm", HASH, 1, 0)
         )
-    assert owner.execute(
-        """SELECT rehearsal.within_caps(%s,0,2), rehearsal.within_caps(%s,1,1),
-                  rehearsal.within_caps(%s,1,2)""",
-        (scope, scope, scope),
-    ).fetchone() == (False, False, True)
+        confirm(graph, scope, request)
+        if not attempt:
+            owner.execute(check, (scope, request))
+        else:
+            with pytest.raises(errors.RaiseException, match="accounting"):
+                owner.execute(check, (scope, request))
 
 
 def release(owner: Database, root: Path, label: str) -> VerifiedRelease:
@@ -319,6 +362,21 @@ def publish(
         )
 
 
+BINDING_UP = dict(
+    FIRST, assertion="binding-up", report=dict(REPORT, stance="inconclusive")
+)
+
+
+def binding(source: Artifact, locator: str) -> Claim:
+    # Extend the blind fixture reader with the assay's fixed conditions.
+    return replace(
+        reconstruct(source, locator),
+        mechanism="direct_binding",
+        source_state="native",
+        target_state="native",
+    )
+
+
 def reviewed_pair(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> Reviews:
     """Two signed claims about the same assay, one inconclusive."""
     owner = graph["owner"]
@@ -340,18 +398,6 @@ def reviewed_pair(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> Reviews:
             ARRAY['offline'],'{}','{}'
         FROM source_release WHERE artifact_id IN ('atlas','panel')
     """)
-    # Extend the blind fixture reader with the assay's fixed conditions.
-    read = admission.reconstruct
-
-    def binding(source: Artifact, locator: str) -> Claim:
-        return replace(
-            read(source, locator),
-            mechanism="direct_binding",
-            source_state="native",
-            target_state="native",
-        )
-
-    up = dict(FIRST, assertion="binding-up", report=dict(REPORT, stance="inconclusive"))
     down = dict(
         SECOND,
         locator="corrected",
@@ -361,7 +407,7 @@ def reviewed_pair(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> Reviews:
     with monkeypatch.context() as fixture:
         fixture.setattr(admission, "reconstruct", binding)
         inputs, manifest, code, evidence = admission.prepare(
-            graph, staged(up, down), reader=binding
+            graph, staged(BINDING_UP, down), reader=binding
         )
     admit(owner, inputs, manifest, code, evidence)
     assert owner.execute(
@@ -584,8 +630,6 @@ def test_publication_and_recovery(
         first_profile,
     )
     key = automatic.request.digest
-    with pytest.raises(ValueError, match="checksum"):
-        publish(publisher, first, automatic, both)
     for selected, signer in scopes.items():
         # Missing even one contributing authorization is a hard failure.
         confirm(graph, selected, key)
@@ -616,6 +660,8 @@ def test_publication_and_recovery(
             "SELECT rehearsal.record(%s,%s,now()+interval '1 hour')",
             (manual.request.digest, manual.digest),
         )
+    with pytest.raises(ValueError, match="checksum"):
+        publish(publisher, first, automatic, both)
     check_deadlines(graph, publisher, automatic, scopes)
     # Fail as late as commit. The first pointer must still be readable.
     owner.execute("""
@@ -664,6 +710,14 @@ def test_publication_and_recovery(
     for selected, signer in scopes.items():
         signer.execute(ledger.PROMOTE, (selected, denied.request.digest))
         confirm(graph, selected, denied.request.digest)
+    third = release(owner, tmp_path, "three")
+    forward = validate(
+        owner, third, both, Request(third.manifest_sha256, 3), profile(3), first_profile
+    )
+    for selected, signer in scopes.items():
+        signer.execute(ledger.PROMOTE, (selected, forward.request.digest))
+        confirm(graph, selected, forward.request.digest)
+        confirm(graph, selected, denied.request.digest)
     disputed, _, _, rejected = admission.prepare(
         graph,
         staged(row),
@@ -681,6 +735,30 @@ def test_publication_and_recovery(
     )
     with pytest.raises(ValueError, match="Uncorrected disputed"):
         publish(publisher, second, denied, current)
+    # Reject a subset of the original batch as a whole. Its aggregate
+    # mapping differs, but the original pair lacks individual comparisons.
+    with monkeypatch.context() as fixture:
+        fixture.setattr(admission, "reconstruct", binding)
+        subset, _, _, systematic = admission.prepare(
+            graph,
+            staged(BINDING_UP),
+            reader=binding,
+            denials=linked,
+            problem=Problem(None, "systematic", "Disputed mapping", "mapping"),
+        )
+    assert systematic.batch.mapping_sha256 != pair.evidence.batch.mapping_sha256
+    added = ((systematic, subset.adapter),)
+    disputed_records = tuple(
+        replace(
+            r,
+            manifest=admission._link(r.manifest, added),
+            other_denials=(*linked, *added),
+        )
+        for r in current
+    )
+    for candidate, proof in ((second, denied), (third, forward)):
+        with pytest.raises(PermissionError, match="Missing individual"):
+            publish(publisher, candidate, proof, disputed_records)
     owner.execute("""INSERT INTO terms_observation
         (artifact_id, terms_version, terms_sha256, terms_url, terms_retrieved_at)
         VALUES ('atlas',2,repeat('b',64),'https://example.org/change',now())""")
@@ -688,6 +766,18 @@ def test_publication_and_recovery(
     assert owner.execute(
         "SELECT max(terms_version) FROM terms_observation WHERE artifact_id='panel'"
     ).fetchone() == (1,)
-    with pytest.raises(PermissionError, match="rights"):
-        publish(publisher, second, denied, both)
+    with _closed_database() as target:
+        with pytest.raises(PermissionError, match="rights"):
+            promote(
+                publisher,
+                denied.request,
+                directory=second.directory,
+                target=target,
+                validation=denied,
+                records=disputed_records,
+            )
+        assert target.execute("""
+            SELECT to_regnamespace('projection'), to_regnamespace('serving'),
+                   to_regclass('public.alembic_serving')
+        """).fetchone() == (None, None, None)
     assert owner.execute(active).fetchall() == [(3, "one")]
