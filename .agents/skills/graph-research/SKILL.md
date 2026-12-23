@@ -34,12 +34,14 @@ Batch uses the same pinned reference on submission and recovery.
 Rehearse the [Batch handoff](../batch-handoff/SKILL.md) offline with
 synthetic records. The tool cannot submit jobs or settle charges.
 
-Before dispatch, verify independent limits against settled usage and
-outstanding reservations. Reserve the maximum for each attempt, including
-retries and model sessions with delegates. Bound resources and wall time.
+Before dispatch, use [protected accounting](../../../docs/authority.md)
+to verify independent limits against settled usage and outstanding
+reservations. Reserve the maximum for each attempt, including retries
+and model sessions with delegates. Bound resources and wall time.
 
-- Acquire an expiring single-writer lease. Condition checkpoint writes on
-  storage generation and reject stale holders at dispatch.
+- Acquire an expiring single-writer lease. Condition
+  [checkpoint writes](../../../docs/checkpoint-storage.md) on storage
+  generation and reject stale holders at dispatch.
 - Persist a unique attempt token first. Include it in Slurm job metadata and
   save the assigned ID on receipt. For a separate Google Cloud Batch recovery
   test, save the intended job ID before submission.
