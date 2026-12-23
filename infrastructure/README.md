@@ -41,14 +41,19 @@ peering, as a separate reviewed change. Do not bypass the guard to fix drift.
    this backend or run from competing states. A local deployment needs a
    separately approved migration.
 3. Use Linux amd64 with verified Terraform 1.17.3, the committed
-   provider lock and a short-lived authenticated identity. Verify and
+   provider lock and a short-lived authenticated identity. Start with a
+   fresh private operator account with no prior credentials. Sign in the
+   approved principal through both gcloud and application default login.
+   Use only the default configuration. Inspect saved client properties for
+   impersonation, alternate endpoints, credential files and universe changes.
+   Revoke both sign-ins when finished. Verify and
    record the gcloud principal and the effective Terraform application
    default identity independently. Require the same approved principal.
    Use a clean, keyless environment with no credential or impersonation
    overrides. Stop on any uncertainty. Verify the
    effective project independently of input values. Clear ambient settings,
    provider overrides, proxies, command injections, alternate endpoints,
-   debug logging and saved credentials. Never put credentials in configuration,
+   debug logging and service account keys. Never put credentials in configuration,
    arguments, plans, review material or Git. Treat all generated files and
    terminal output as sensitive even if Terraform marks no values sensitive.
 4. Set `ROOT` to an absolute, private, owner-only directory and `CODE` to
@@ -115,7 +120,6 @@ the field. Compare all six identities with the independent allowlist.
   echo "Private import directory $attempt"
   terraform plan -input=false -lock-timeout=30s \
     -var-file="$ROOT/inputs.tfvars.json" -out="$attempt/import.tfplan"
-
 )
 ```
 
@@ -244,7 +248,11 @@ If import started, preserve its private diagnostic even if the command
 reported failure. After an interruption stop all writers, preserve the current files and
 check locks, state lineage, serial, addresses and cloud inventory. Never
 blindly retry, force unlock, push state, apply a partial import or destroy
-resources. Reconcile partial records with the state custodian. To recover
+resources. For a suspected stale lock, record the holder and exact
+generation, prove the process ended, obtain custodian approval and release
+only that lock with a matching generation precondition. Otherwise stop.
+Reconcile partial records with the state custodian. After reconciliation,
+move any `errored.tfstate` to protected evidence outside the working directory. To recover
 a first import without a backup, confirm no active operation or lock,
 verify all six live resources remain unchanged and establish that only
 state objects were written. If the state is complete, verify and update the
@@ -253,6 +261,7 @@ If partial, have the custodian preserve the workspace, remote generations
 and backups. Stop until a separately approved reconciliation establishes
 one authoritative state. Never restart against a partial or emptied prefix. Stop if any fact is uncertain. For lost state after
 successful adoption, verify the newest matching protected backup and restore under
-exclusive control only after approval. Recheck both clean plans before
+exclusive control only after approval. Have the custodian verify and update
+the generation pin after any restore. Recheck both clean plans before
 resuming. Expire temporary plans and diagnostics under the operator's
 retention rules. Keep private evidence and prior state versions retrievable.

@@ -54,7 +54,9 @@ up the state separately after every change.
 Supply an owner-only variable file containing one `bucket` object with
 the name, project, project_number (string), region, created (exact provider
 time_created instant in RFC 3339, for example
-`2026-01-01T10:00:00Z`) and labels from the independently verified inventory.
+`2026-01-01T10:00:00Z`) and the full label map from the independently verified inventory.
+Labels are checked against the observed effective set without requesting
+any label writes.
 Run `terraform init -input=false -lockfile=readonly` and `terraform validate`.
 Generate a fresh saved import plan with that file. Inspect its complete
 JSON privately and compare creation time, location, labels and project

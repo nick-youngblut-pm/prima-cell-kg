@@ -192,7 +192,17 @@ def verify_source(saved: Path) -> dict[str, Any]:
             )
         # Terraform 1.17.3 keeps the backend snapshot metadata here.
         # The tfstate-prev member can have an empty lineage and serial zero.
-        return dict(json.loads(archive.read("tfstate")))
+        return plan_snapshot(archive.read("tfstate"))
+
+
+def plan_snapshot(data: bytes) -> dict[str, Any]:
+    try:
+        snapshot = json.loads(data)
+    except ValueError:
+        raise Refusal("plan state") from None
+    if not isinstance(snapshot, dict) or type(snapshot.get("serial")) is not int:
+        raise Refusal("plan state")
+    return dict(snapshot)
 
 
 PREFIX = "development/v1"
@@ -241,6 +251,25 @@ def verify_backend(
             raise Refusal("backend metadata") from None
         require(isinstance(result, dict), "backend metadata")
         return dict(result)
+
+    # Limit the private projection to identity and routing properties.
+    config = read(
+        "config",
+        "list",
+        "--format=json(core.project,core.account,api_endpoint_overrides,"
+        "auth.impersonate_service_account,auth.access_token_file,"
+        "auth.credential_file_override,core.universe_domain,auth.disable_credentials)",
+    )
+    core = config.get("core")
+    require(
+        isinstance(core, dict)
+        and core.get("project") == pins["project"]
+        and bool(core.get("account"))
+        and core.get("universe_domain", "googleapis.com") == "googleapis.com"
+        and not config.get("api_endpoint_overrides")
+        and not config.get("auth"),
+        "client configuration",
+    )
 
     project = read("projects", "describe", pins["project"], "--format=json")
     uri = urlunsplit(("gs", bucket, "", "", ""))
@@ -346,9 +375,12 @@ def run() -> None:
                     "GCLOUD_KEYFILE_JSON",
                     "GOOGLE_OAUTH_ACCESS_TOKEN",
                     "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT",
+                    "CLOUDSDK_CONFIG",
+                    "CLOUDSDK_ACTIVE_CONFIG_NAME",
                     "CLOUDSDK_AUTH_",
                     "CLOUDSDK_CORE_ACCOUNT",
                     "GOOGLE_UNIVERSE_DOMAIN",
+                    "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
                     "CLOUDSDK_CORE_UNIVERSE_DOMAIN",
                     "STORAGE_EMULATOR_HOST",
                     "GOOGLE_ENCRYPTION_KEY",
@@ -428,7 +460,6 @@ def run() -> None:
         )
         require(
             current["lineage"] == snapshot.get("lineage")
-            and type(current["serial"]) is int
             and current["serial"] == snapshot.get("serial"),
             "plan state",
         )

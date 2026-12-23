@@ -46,7 +46,6 @@ resource "google_storage_bucket" "state" {
   name                        = var.bucket.name
   project                     = var.bucket.project
   location                    = upper(var.bucket.region)
-  labels                      = var.bucket.labels
   storage_class               = "STANDARD"
   force_destroy               = false
   uniform_bucket_level_access = true
@@ -60,6 +59,10 @@ resource "google_storage_bucket" "state" {
   }
   lifecycle {
     prevent_destroy = true
+    postcondition {
+      condition     = coalesce(self.effective_labels, tomap({})) == var.bucket.labels
+      error_message = "The complete set of observed bucket labels must match the independent inventory."
+    }
     postcondition {
       condition     = tostring(self.project_number) == var.bucket.project_number && timecmp(self.time_created, var.bucket.created) == 0
       error_message = "Verify the project number and original bucket creation time."

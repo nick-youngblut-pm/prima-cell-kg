@@ -230,6 +230,9 @@ def cloud_data(clean: bool = False) -> dict[str, Any]:
                 }
             )
     return {
+        "config": {
+            "core": {"project": "example-demo", "account": "operator@example.invalid"}
+        },
         "projects": {"projectId": PINS["project"], "projectNumber": "123456789"},
         "buckets": {
             "name": "example-state",
@@ -262,7 +265,7 @@ def mock_reads(monkeypatch: pytest.MonkeyPatch, data: dict[str, Any]) -> None:
             assert cmd[1] == "show"
             return json.dumps(sample()).encode()
         assert cmd[:3] == ["gcloud", "--quiet", "--project=example-demo"]
-        part = cmd[3] if cmd[3] == "projects" else cmd[4]
+        part = cmd[3] if cmd[3] in ("projects", "config") else cmd[4]
         if part == "cat":
             assert cmd[-1].endswith("/development/v1/default.tfstate#234")
         return json.dumps(data[part]).encode()
@@ -292,6 +295,18 @@ def test_backend_configuration(field: str) -> None:
 @pytest.mark.parametrize(
     ("section", "key", "value", "reason"),
     [
+        (
+            "config",
+            "auth",
+            {"impersonate_service_account": "someone"},
+            "client configuration",
+        ),
+        (
+            "config",
+            "api_endpoint_overrides",
+            {"storage": "other"},
+            "client configuration",
+        ),
         ("projects", "projectNumber", "000", "bucket controls"),
         ("buckets", "projectNumber", "000", "bucket controls"),
         ("buckets", "timeCreated", "different", "bucket controls"),
@@ -372,6 +387,14 @@ def test_clean_state(monkeypatch: pytest.MonkeyPatch) -> None:
         gate.verify_backend(BACKEND, CUSTODY, PINS, clean=True, env={})
 
 
+@pytest.mark.parametrize(
+    "data", [b"invalid", b"[]", b'{"serial":false}', b'{"serial":true}']
+)
+def test_invalid_snapshot(data: bytes) -> None:
+    with pytest.raises(gate.Refusal, match="plan state"):
+        gate.plan_snapshot(data)
+
+
 def test_guard_before_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     work = tmp_path / "work"
     state = tmp_path / "state"
@@ -423,7 +446,10 @@ def test_guard_before_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         "TF_LOG_CORE",
         "GOOGLE_COMPUTE_CUSTOM_ENDPOINT",
         "GOOGLE_UNIVERSE_DOMAIN",
+        "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
         "CLOUDSDK_CORE_UNIVERSE_DOMAIN",
+        "CLOUDSDK_CONFIG",
+        "CLOUDSDK_ACTIVE_CONFIG_NAME",
         "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT",
         "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT",
         "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
