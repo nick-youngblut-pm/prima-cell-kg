@@ -355,7 +355,13 @@ class ProbeEvidence:
                 return (JobRecord(intent, job_id, "cancelled"),)
             _require(len(self.matches) == 1, "ambiguous job")
             (observed,) = self.matches
-            _require(observed.job == expected, "job identity mismatch")
+            # A different image, worker or request cannot erase an authenticated
+            # execution. Require both identifiers here and the full job in inspect.
+            _require(
+                observed.job.resource == expected.resource
+                and observed.job.attempt_id == expected.attempt_id,
+                "job identity mismatch",
+            )
             _require(
                 observed.state in ("pending", "running", "succeeded", "failed"),
                 "unknown outcome",

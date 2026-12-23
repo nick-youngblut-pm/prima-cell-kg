@@ -459,3 +459,26 @@ def test_nonexecution_is_inspectable_but_needs_accounting() -> None:
         replace(evidence, nonexecution=replace(JOB, resource="other")).lookup(
             intent, SAVED.job_id
         )
+
+
+def test_configuration_conflict_keeps_authenticated_execution() -> None:
+    target = BatchTarget(PROJECT, REGION)
+    intent = Intent(Work("probe", "batch", PROBE.request_digest, target), ATTEMPT)
+    attempt = Attempt(intent, SAVED.job_id)
+    for conflict in (
+        replace(JOB, image=JOB.image.replace(OCI, SQUASHFS)),
+        replace(JOB, worker="other"),
+        replace(JOB, request_digest="0" * 64),
+    ):
+        observed = Observation(conflict, "running", "example-log")
+        evidence = ProbeEvidence(PROBE, PROBE.container, 330, (observed,))
+        (transition,) = evidence.lookup(intent, SAVED.job_id)
+        assert transition.state == "running" and not transition.evidence_complete
+        with pytest.raises(Hold, match="incomplete job evidence"):
+            reconcile(attempt, evidence)
+    for wrong in (replace(JOB, resource="other"), replace(JOB, attempt_id=uuid4())):
+        mismatch = replace(DONE, job=wrong)
+        with pytest.raises(Hold):
+            ProbeEvidence(PROBE, PROBE.container, 330, (mismatch,)).lookup(
+                intent, SAVED.job_id
+            )

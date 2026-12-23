@@ -936,13 +936,15 @@ def test_journal_batch(ledger: ScheduledAccounting, evidence: BatchEvidence) -> 
 
 
 @pytest.mark.parametrize(
-    ("state", "staged"),
+    ("state", "staged", "problem"),
     [
-        ("succeeded", None),
-        ("succeeded", b"wrong"),
-        ("failed", None),
-        ("failed", b"partial"),
-        ("running", None),
+        ("succeeded", None, "absent"),
+        ("succeeded", b"wrong", "wrong"),
+        ("succeeded", None, "refresh"),
+        ("failed", None, "log"),
+        ("failed", b"partial", "partial"),
+        ("running", None, "log"),
+        ("running", None, "image"),
     ],
 )
 def test_incomplete_scheduler_history(
@@ -950,13 +952,17 @@ def test_incomplete_scheduler_history(
     evidence: BatchEvidence,
     state: str,
     staged: bytes | None,
+    problem: str,
 ) -> None:
     store, _, current = begin(ledger)
     current = store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
     attempt = current.manifest.attempts[0]
     job = recorded(attempt, evidence.saved_container).bind(evidence.probe)
+    observed_job = replace(job, image="other") if problem == "image" else job
     evidence.matches = (
-        Observation(job, state, "example-log" if state == "succeeded" else "", staged),
+        Observation(
+            observed_job, state, "" if problem == "log" else "example-log", staged
+        ),
     )
     evidence.slurm = SlurmResult(
         evidence.probe.slurm_job_id, evidence.saved_container, b"v1 10\n", b"sum=55"
@@ -975,6 +981,14 @@ def test_incomplete_scheduler_history(
         recovered.recover(recovered.read(next_lease))
     previous = recovered.read(next_lease).manifest.attempts[0]
     assert previous.state == state and previous.output_digest is None
+    if problem == "refresh":
+        evidence.matches = (Observation(job, "succeeded", "example-log", b"sum=55"),)
+        refreshed = recovered.recover(recovered.read(next_lease))
+        (verified,) = refreshed.manifest.attempts
+        assert verified.output_digest == sha256(b"sum=55").hexdigest()
+        assert evidence.snapshot()(verified) == ("succeeded", verified.output_digest)
+        assert not backend.jobs
+        return
     if state == "running":
         evidence.matches = ()
         evidence.nonexecution = job
@@ -983,6 +997,8 @@ def test_incomplete_scheduler_history(
         evidence.matches = (Observation(job, "succeeded", "example-log", b"sum=55"),)
     else:
         evidence.matches = (Observation(job, "failed", "example-log"),)
+    with pytest.raises(Hold):
+        recovered.recover(recovered.read(next_lease))
     with pytest.raises(Hold):
         recovered.dispatch(recovered.read(next_lease), SECOND)
     retained = recovered.read(next_lease).manifest.attempts[0]

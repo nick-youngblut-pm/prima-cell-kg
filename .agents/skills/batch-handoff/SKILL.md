@@ -62,7 +62,10 @@ capability. Stop at a proposal for any live action.
   staging records. Require complete history and one submission. Confirm
   effective resources and request digest from actual configuration, worker
   identity, image, logs and exit status independently of request labels.
-- Pass all matches to `inspect`. Each observation binds one job to its
+- If the checkpoint shows success without a verified output digest, reconcile
+  it through the broker with fresh `ProbeEvidence` first. Use the refreshed,
+  verified attempt for direct receipt inspection. Never fill in the digest
+  by hand. Pass all matches to `inspect`. Each observation binds one job to its
   restricted log reference and staged result. Require verified origin and
   completeness before extracting the exact probe return bytes from a clean
   exit on each backend. Preserve full stdout including package and version
@@ -79,8 +82,12 @@ capability. Stop at a proposal for any live action.
   a separate independent nonexecution record and accountant reconciliation.
   Set `verified_empty` only for an independently confirmed empty search
   bound to the exact job. It permits cleanup of unreserved preparation
-  only. Missing evidence is never an empty search. An incomplete observation
-  preserves the matched scheduler state while blocking acceptance.
+  only. Missing evidence is never an empty search.
+- On incomplete evidence, the in-memory rehearsal retains the matched
+  scheduler transition and blocks acceptance. Persistent journal recovery
+  leaves the prior attempt and an inspection marker when inspection fails.
+  Retain the observation snapshot independently and stop for resolution.
+  Never remove the marker to force a refresh.
 - Reconnect to active work, reuse verified success and record failures.
   Hold on any exception, uncertainty, missing or conflicting evidence.
   Preserve partial output. Never resubmit. Save the verified state and
