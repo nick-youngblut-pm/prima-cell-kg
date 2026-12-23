@@ -36,8 +36,12 @@ only synthetic records in a disposable PostgreSQL 16 cluster.
    verify_revision(fresh_connection, "protected", AUTHORITY_REVISION)
    ```
 
-   The expected revision is `p001_authority`. Stop on any mismatch before
-   enrollment or use. Reapplying this revision preserves existing records.
+   The standalone ledger expects `p001_authority`. For evidence review,
+   adapter validation, admission or publication, upgrade to the protected
+   head `p002_promotion` and verify it as shown in the
+   [publication rehearsal](promotion.md). Pin the matching protected
+   revision in scheduled controls before deriving a scope. Stop on any
+   mismatch. Reapplying the installed revision preserves existing records.
    Never run the SQL file directly, stamp an unmanaged database or downgrade
    a protected ledger. Working and serving targets stay independent.
 

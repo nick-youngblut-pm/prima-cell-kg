@@ -48,8 +48,9 @@ same integrity checks apply. Reports contain restricted labels.
 Distribution changes require review and do not by themselves prove
 an integrity failure.
 
-A future publisher must independently verify each `IntegrityChecks` result
-against the exact candidate digest and current policy. Pass the results
+An independent validator must verify each `IntegrityChecks` result
+against the exact candidate digest and current policy before the
+[restricted publisher](promotion.md) uses it. Pass the results
 for that release to the comparison and call `require_integrity()` on its
 return value before promotion. Hold on any exception or blocker. Only
 explicit passes clear checks. Require both a successful independent restore

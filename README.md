@@ -6,7 +6,8 @@ See [offline operational reports](docs/operations.md) for telemetry, cost
 and release comparison inputs and their limits.
 
 The [offline schedule rehearsal](docs/unattended.md) can request manual
-review of a synthetic release. Its PostgreSQL tests run only in GitHub Actions.
+review of a synthetic release. Only the [restricted publisher](docs/promotion.md)
+can change the rehearsal pointer. PostgreSQL tests run only in GitHub Actions.
 
 ## Clean setup
 

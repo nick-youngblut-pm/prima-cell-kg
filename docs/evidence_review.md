@@ -9,8 +9,9 @@ called, no resources are reserved and no graph records are admitted.
 
 Use Alembic to upgrade the working schema with [rights tables](rights.md)
 and identity rules. Have an independent administrator upgrade the protected
-[authority ledger](authority.md) separately. No additional migration is
-needed. The checks require the installed head revision of each target. Supply
+[authority ledger](authority.md) separately through
+[`p002_promotion`](promotion.md). The checks require the installed head
+revision of each target. Supply
 `Readers(working, protected)` with trusted search paths and full visibility
 of rights and predicates on the working side, and principals, scopes, routes
 and verdicts on the protected side. Give each reader SELECT on its revision

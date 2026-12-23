@@ -1,0 +1,467 @@
+"""Restricted synthetic publisher. No production catalog or reader grants.
+
+Only Request crosses the agent boundary. A dedicated job independently
+resolves all other inputs from trusted, immutable storage. Never execute
+producer code, deserialize producer objects or use a producer connection.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import KW_ONLY, asdict, dataclass
+from hashlib import sha256
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from psycopg.pq import TransactionStatus
+from psycopg.rows import class_row
+
+from prima_cell_kg.adapter_validation import Adapter, CodeReview, verify_adapter
+from prima_cell_kg.calibration import Scope
+from prima_cell_kg.checkpoint import Manifest
+from prima_cell_kg.evidence_review import Access, Readers, Review, _require_correction
+from prima_cell_kg.operations import IntegrityChecks, ReleaseProfile, compare_releases
+from prima_cell_kg.rights import Artifact, Operation, Use, assess_rights
+from prima_cell_kg.schema import Database, verify_revision
+
+if TYPE_CHECKING:
+    from prima_cell_kg.export import VerifiedRelease
+
+
+def _digest(*parts: object) -> str:
+    data = json.dumps(parts, sort_keys=True, separators=(",", ":"), default=str)
+    return sha256(data.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Request:
+    manifest_sha256: str
+    expected_generation: int
+    _: KW_ONLY
+    automatic: bool = False
+    rollback: bool = False
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.manifest_sha256) is not str
+            or not re.fullmatch("[0-9a-f]{64}", self.manifest_sha256)
+            or type(self.expected_generation) is not int
+            or not 0 <= self.expected_generation < 2**63 - 1
+            or type(self.automatic) is not bool
+            or type(self.rollback) is not bool
+        ):
+            raise ValueError("Invalid publication request")
+
+    @property
+    def digest(self) -> str:
+        """Approval subject for each contributing scope, including on rollback."""
+        return _digest("synthetic-publication-v1", asdict(self))
+
+
+@dataclass(frozen=True)
+class Validation:
+    """Independent operational evidence, including separate SDK comparison."""
+
+    request: Request
+    previous: ReleaseProfile | None
+    candidate: ReleaseProfile
+    checks: IntegrityChecks
+
+    @property
+    def digest(self) -> str:
+        return _digest("synthetic-validation-v1", asdict(self))
+
+    @property
+    def previous_profile(self) -> str | None:
+        if self.previous is None:
+            return None
+        return _digest("synthetic-profile-v1", asdict(self.previous))
+
+    @property
+    def candidate_profile(self) -> str:
+        return _digest("synthetic-profile-v1", asdict(self.candidate))
+
+
+@dataclass(frozen=True)
+class Reviews:
+    """Retained records for one admission batch."""
+
+    manifest: Manifest
+    code: CodeReview
+    evidence: Review
+    previous: tuple[Review, ...] = ()
+    previous_adapters: tuple[Adapter, ...] = ()
+    other_denials: tuple[tuple[Review, Adapter], ...] = ()
+
+
+@dataclass(frozen=True)
+class _Member:
+    evidence_id: str
+    batch_sha256: str
+    code_review_sha256: str
+    evidence_review_sha256: str
+    scope_id: str
+    policy_sha256: str
+    rules_sha256: str
+    reporting_id: str
+    source_form: str
+    predicate: str
+    epistemic_status: str
+    study_design: str
+    method: str
+    stance: str
+    quality_rule: str
+    quality_assessment: str
+    independence: str
+
+
+def _coverage(row: _Member, access: Access, policy: str) -> str:
+    # Preserve model versions separately from the canonical model names.
+    scope = Scope(
+        row.source_form,
+        row.predicate,
+        _digest(
+            row.epistemic_status,
+            row.study_design,
+            row.method,
+            row.stance,
+            row.quality_rule,
+            row.quality_assessment,
+            row.independence,
+        ),
+        access.producer.model,
+        access.producer.prompt_sha256,
+        access.reviewer.model,
+        access.reviewer.prompt_sha256,
+        _digest(access.policy_version, row.rules_sha256, policy),
+    )
+    return _digest(
+        "synthetic-coverage-v1",
+        asdict(scope),
+        access.producer.version,
+        access.reviewer.version,
+    )
+
+
+def _check_history(db: Database, record: Reviews) -> None:
+    """Compare the admission mapping pin to current rights and other scopes."""
+    batch = record.evidence.batch
+    negatives = db.execute(
+        """SELECT v.scope_id, v.record_digest, v.subject, v.kind, v.decision,
+                  v.recorded_at <= b.recorded_at
+           FROM authority.verdict v JOIN authority.route r USING (scope_id)
+           JOIN kg.admission_batch b ON b.batch_sha256 = %s
+           WHERE r.route='model' AND v.scope_id<>%s AND v.decision<>'accept'""",
+        (batch.digest, batch.access.scope_id),
+    ).fetchall()
+    expected = {row[:5] for row in negatives}
+    original = {row[1] for row in negatives if row[5]}
+    retained: set[tuple[str, str, str, str, str]] = set()
+    related = []
+    for prior, adapter in record.other_denials:
+        if prior.batch.adapter_sha256 != adapter.digest or (
+            any(p.component == "adapter" for p in prior.inspection.problems)
+            and adapter.executable_digest == record.code.adapter.executable_digest
+        ):
+            raise PermissionError("Rejected or mismatched adapter")
+        retained.update(
+            (prior.batch.access.scope_id, prior.digest, subject, kind, decision)
+            for subject, kind, decision in prior.verdicts()
+            if decision != "accept"
+        )
+        same = db.execute(
+            """SELECT a.resource = b.resource FROM public.source_release a,
+               public.source_release b WHERE a.artifact_id = %s AND b.artifact_id = %s""",
+            (prior.batch.source.artifact_id, batch.source.artifact_id),
+        ).fetchone()
+        if same is None:
+            raise PermissionError("Unknown reporting source")
+        if same[0]:
+            # A later rejection can dispute an earlier claim but cannot
+            # retroactively change the admission-time mapping digest.
+            _require_correction(prior, batch)
+            # Apply the same coverage rule as admission, including to a
+            # later dispute on a differently sized or renumbered batch.
+            systematic = any(p.component != "sample" for p in prior.inspection.problems)
+            disputed = {p.row_id for p in prior.inspection.problems}
+            disputed.update(c.row_id for c in prior.comparisons if c.differences)
+            locators = {r.locator for r in prior.batch.rows if r.row_id in disputed}
+            compared = {
+                c.row_id for c in record.evidence.comparisons if not c.differences
+            }
+            for row in batch.rows:
+                if row.row_id in compared:
+                    continue
+                if systematic:
+                    raise PermissionError(
+                        "Missing individual review after systematic rejection"
+                    )
+                if row.row_id in disputed:
+                    raise PermissionError(
+                        "Missing individual review for disputed record"
+                    )
+                if row.locator in locators:
+                    raise PermissionError(
+                        "Missing individual review for disputed locator"
+                    )
+            if prior.digest not in record.manifest.notes.reviews:
+                raise PermissionError("Missing linked rejection")
+            if prior.digest in original:
+                related.append(prior.digest)
+    if retained != expected:
+        raise PermissionError("Missing or changed cross-scope review history")
+
+    with db.cursor(row_factory=class_row(Artifact)) as cursor:
+        cursor.execute(
+            """SELECT s.artifact_id, s.release_version, s.file_sha256
+               FROM kg.admission_batch b JOIN kg.artifact a ON a.id = b.artifact_id
+               JOIN public.source_release s ON s.artifact_id = a.stable_id
+               WHERE b.batch_sha256 = %s""",
+            (batch.digest,),
+        )
+        origin = cursor.fetchone()
+    if origin is None:
+        raise PermissionError("Unknown observation source")
+    result = assess_rights(
+        db,
+        origin,
+        Use(
+            batch.access.audience,
+            frozenset({Operation.RETENTION, Operation.ADAPTATION}),
+        ),
+    )
+    # Admission binds observation rights independently of reporting rights.
+    # A decision changed between review and freeze must invalidate the review.
+    pins = _digest("origin-rights-v1", [asdict(item) for item in result.findings])
+    mapping = json.dumps(["canonical-v1", pins, sorted(related)], separators=(",", ":"))
+    if not result.allowed or batch.mapping_version != mapping:
+        raise PermissionError("Changed observation rights or related rejections")
+
+
+def requirements(
+    db: Database, snapshot_id: str, records: tuple[Reviews, ...]
+) -> frozenset[tuple[str, str]]:
+    """Reconstruct calibration keys from admitted members and verified reviews."""
+    from prima_cell_kg.snapshot import load_snapshot
+
+    frozen = load_snapshot(db, snapshot_id)
+    with db.cursor(row_factory=class_row(_Member)) as cursor:
+        cursor.execute(
+            """
+            SELECT m.evidence_id, b.batch_sha256, b.code_review_sha256,
+                   b.evidence_review_sha256, b.scope_id, b.policy_sha256, b.rules_sha256,
+                   e.reporting_id, e.source_form, a.predicate, e.epistemic_status, e.study_design,
+                   e.method, e.stance, e.quality_rule, e.quality_assessment, e.independence
+            FROM kg.snapshot_membership m
+            JOIN kg.evidence e ON e.stable_id = m.evidence_id
+            JOIN kg.assertion a ON a.id = e.assertion_id
+            JOIN kg.admission_change c ON c.evidence_id = m.evidence_id
+            JOIN kg.admission_batch b ON b.id = c.batch_id AND b.reporting_id = e.reporting_id
+             AND b.artifact_id = e.artifact_id AND b.rules_sha256 = m.rules_sha256
+            WHERE m.snapshot_id = %s AND b.audience = %s
+            """,
+            (snapshot_id, frozen.audience),
+        )
+        members = cursor.fetchall()
+    if not members or {m.evidence_id for m in members} != frozen.evidence_ids:
+        raise ValueError("Expected complete nonempty admission history")
+    by_batch = {r.evidence.batch.digest: r for r in records}
+    if len(by_batch) != len(records) or by_batch.keys() != {
+        m.batch_sha256 for m in members
+    }:
+        raise ValueError("Missing or unexpected reviews")
+    for record in records:
+        verify_adapter(
+            Readers(db, db),
+            record.manifest,
+            record.code.adapter,
+            record.evidence.batch,
+            record.code,
+            record.evidence,
+            previous=record.previous,
+            previous_adapters=record.previous_adapters,
+        )
+        _check_history(db, record)
+    needed = set()
+    for member in members:
+        retained = by_batch[member.batch_sha256]
+        access = retained.evidence.batch.access
+        if (
+            access.data_class != "synthetic"
+            or retained.evidence.batch.source.artifact_id != member.reporting_id
+            or access.scope_id != member.scope_id
+            or access.audience != frozen.audience
+            or access.policy_version != member.policy_sha256
+            or retained.code.adapter.rules_sha256 != member.rules_sha256
+            or retained.evidence.digest != member.evidence_review_sha256
+            or retained.code.digest != member.code_review_sha256
+        ):
+            raise PermissionError("Changed admission or review scope")
+        needed.add((member.scope_id, _coverage(member, access, frozen.policy_sha256)))
+    return frozenset(needed)
+
+
+def _check_proof(
+    db: Database,
+    validation: Validation,
+    records: tuple[Reviews, ...],
+    *,
+    restored: VerifiedRelease | None = None,
+) -> str:
+    from prima_cell_kg.snapshot import load_snapshot, verify_lineage
+
+    request = validation.request
+    compare_releases(
+        validation.previous, validation.candidate, validation.checks
+    ).require_integrity()
+    registration = db.execute(
+        """
+        SELECT v.snapshot_id, v.release_id, m.logical_sha256
+        FROM rehearsal.validation v JOIN snapshot_catalog.manifest m USING (snapshot_id)
+        WHERE v.request = %s AND v.report = %s
+          AND v.manifest = %s AND m.manifest_sha256 = v.manifest
+          AND v.expected_generation = %s
+          AND v.previous_profile IS NOT DISTINCT FROM %s AND v.candidate_profile = %s
+          AND v.automatic = %s AND v.rollback = %s AND v.expires_at > clock_timestamp()
+        """,
+        (
+            request.digest,
+            validation.digest,
+            request.manifest_sha256,
+            request.expected_generation,
+            validation.previous_profile,
+            validation.candidate_profile,
+            request.automatic,
+            request.rollback,
+        ),
+    ).fetchone()
+    if registration is None or not isinstance(registration[0], str):
+        raise PermissionError("Unverified catalog or report")
+    snapshot_id = registration[0]
+    release_id, logical = registration[1:]
+    frozen = load_snapshot(db, snapshot_id)
+    if (
+        frozen.release_id != release_id
+        or validation.candidate.accepted != len(frozen.evidence_ids)
+        or (validation.previous is None) != (request.expected_generation == 0)
+    ):
+        raise ValueError("Release or validation mismatch")
+    if restored is None:
+        # Refuse even a private copy if either source history has changed.
+        # The READ COMMITTED path locks mutable inputs until publication.
+        verify_lineage(db, snapshot_id)
+    elif (
+        restored.snapshot_id != snapshot_id
+        or restored.manifest_sha256 != request.manifest_sha256
+        or restored.logical_sha256 != logical
+        or restored.release_id != release_id
+        or restored.membership_sha256 != frozen.membership_sha256
+        or restored.policy_sha256 != frozen.policy_sha256
+    ):
+        raise ValueError("Restored release mismatch")
+    needed = requirements(db, snapshot_id, records)
+    rules = {r.code.access.scope_id: r.code.adapter.rules_scope for r in records}
+    approved = db.execute(
+        "SELECT scope_id, coverage, rules_scope FROM rehearsal.requirement WHERE request = %s",
+        (request.digest,),
+    ).fetchall()
+    if set(approved) != {(s, coverage, rules[s]) for s, coverage in needed}:
+        raise PermissionError("Changed publication scope")
+    return snapshot_id
+
+
+def _authorize(
+    db: Database,
+    validation: Validation,
+    records: tuple[Reviews, ...],
+    *,
+    restored: VerifiedRelease | None = None,
+) -> None:
+    snapshot_id = _check_proof(db, validation, records, restored=restored)
+    request = validation.request
+    # In both phases carry the earliest rights or review expiry through
+    # the last potentially blocking authorization and accounting checks.
+    scopes = [r.code.adapter.rules_scope for r in records] + [
+        r.code.access.scope_id for r in records
+    ]
+    result = db.execute(
+        """
+        SELECT rehearsal.record(%s, %s, least(
+            (SELECT min(d.expires_at) FROM (
+                SELECT artifact_id, terms_version, decision_version
+                FROM kg.snapshot_origin WHERE snapshot_id = %s
+                UNION ALL
+                SELECT artifact_id, terms_version, decision_version
+                FROM kg.snapshot_reporting WHERE snapshot_id = %s
+             ) pins JOIN public.license_decision d
+               USING (artifact_id, terms_version, decision_version)),
+            (SELECT min(expires_at) FROM authority.scope WHERE scope_id = ANY(%s))
+        ), %s)
+        """,
+        (
+            request.digest,
+            validation.digest,
+            snapshot_id,
+            snapshot_id,
+            scopes,
+            restored is not None,
+        ),
+    ).fetchone()
+    expected = None if restored is None else request.expected_generation + 1
+    if result != (expected,):
+        raise RuntimeError("Unexpected publication generation")
+
+
+def _published(db: Database, request: Request) -> bool:
+    db.execute("SET LOCAL search_path = pg_catalog, public, pg_temp")
+    db.execute("SET LOCAL row_security = off")
+    verify_revision(db, "protected", "p002_promotion")
+    if db.execute("SELECT session_user = current_user").fetchone() != (True,):
+        raise PermissionError("Dedicated publisher login required")
+    db.execute("SELECT rehearsal.begin_change()")
+    return db.execute(
+        "SELECT generation FROM rehearsal.history WHERE request = %s",
+        (request.digest,),
+    ).fetchone() == (request.expected_generation + 1,)
+
+
+def promote(
+    db: Database,
+    request: Request,
+    *,
+    directory: Path,
+    target: Database,
+    validation: Validation,
+    records: tuple[Reviews, ...],
+) -> int:
+    """Publish once or return the original generation for a completed request.
+
+    A successful replay says nothing about current availability. An interrupted
+    restore can leave a private scratch database. Retry with a fresh empty one.
+    """
+    # Keep request construction independent of the restore stack.
+    from prima_cell_kg.export import restore_release, verify_projection
+
+    if (
+        db.info.transaction_status != TransactionStatus.IDLE
+        or type(request) is not Request
+    ):
+        raise ValueError("Expected idle publisher and exact request")
+    with db.transaction():
+        db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        db.execute("SELECT pg_catalog.pg_advisory_xact_lock_shared(735856, 1)")
+        if _published(db, request):
+            return request.expected_generation + 1
+        if validation.request != request:
+            raise ValueError("Report belongs to another request")
+        verify_revision(db, "working")
+        _authorize(db, validation, records)
+        release = restore_release(target, directory, request.manifest_sha256)
+        with target.transaction():
+            target.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            target.execute("SET LOCAL row_security = off")
+            target.execute("SET LOCAL search_path = pg_catalog, public, pg_temp")
+            verify_projection(db, target, release)
+        _authorize(db, validation, records, restored=release)
+        return request.expected_generation + 1
