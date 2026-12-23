@@ -335,3 +335,29 @@ def test_exclusivity_requires_two_proteins(source: str, target: str) -> None:
     results = _score(selected, reports)
     assert _score(selected[::-1], reports) == results
     assert all(r.support == r.voting == len(r.inputs) == 1 for r in results)
+
+
+def test_same_sample_null_does_not_reverse() -> None:
+    reports = _reports("contrary", "precise")
+    reports["precise"] = replace(reports["precise"], units=reports["contrary"].units)
+    selected = [_metadata(k) for k in reports]
+    down, up = _score(selected, reports)
+    assert _score(selected[::-1], reports) == (down, up)
+    assert up.unresolved == up.voting == down.support == down.voting == 1
+    null = next(row for row in down.inputs if row.evidence_id == "precise")
+    assert null.outcome == "comparison_only"
+    assert null.group_id is null.stance is None
+
+
+def test_digest_binds_samples_without_group_ids() -> None:
+    reports = _reports("contrary", "weak")
+    reports["contrary"] = replace(reports["contrary"], units=frozenset({"a", "b"}))
+    reports["weak"] = replace(reports["weak"], units=frozenset({"a", "c"}))
+    selected = [_metadata(k) for k in reports]
+    before = _score(selected, reports)
+    reports["weak"] = replace(reports["weak"], units=frozenset({"b", "c"}))
+    after = _score(selected, reports)
+    for first, second in zip(before, after, strict=True):
+        assert first.inputs == second.inputs
+        assert all(row.group_id is row.stance is None for row in first.inputs)
+        assert first.input_sha256 != second.input_sha256

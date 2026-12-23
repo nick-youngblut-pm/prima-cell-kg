@@ -256,3 +256,36 @@ def test_committed_subset_is_never_repaired_by_replay(graph: Database) -> None:
     assert db.execute(
         "SELECT assertion_id FROM kg.consensus WHERE snapshot_id='partial'"
     ).fetchall() == [("up",)]
+
+
+@pytest.mark.parametrize(
+    ("stance", "outcome"), [("inconclusive", "support"), ("support", "unresolved")]
+)
+def test_group_outcome_must_follow_report_stances(
+    graph: Database, stance: str, outcome: str
+) -> None:
+    db = graph
+    _freeze(db, "invalid")
+    with (
+        pytest.raises(errors.CheckViolation, match="Invalid consensus"),
+        db.transaction(),
+    ):
+        db.execute(
+            """INSERT INTO kg.consensus
+                (snapshot_id, assertion_id, scoring_version, input_sha256, input_count,
+                 support, opposition, qualified_null, unresolved, inconclusive,
+                 unknown_origin, overlapping, excluded)
+               VALUES ('invalid','up',%s,repeat('0',64),1,%s,0,0,%s,0,0,0,0)""",
+            (SCORING_VERSION, int(outcome == "support"), int(outcome == "unresolved")),
+        )
+        db.execute(
+            """INSERT INTO kg.consensus_input
+               VALUES ('invalid','up',%s,%s,repeat('1',64),%s,%s)""",
+            (
+                SCORING_VERSION,
+                version("weak" if stance == "inconclusive" else "original"),
+                stance,
+                outcome,
+            ),
+        )
+        db.execute("SET CONSTRAINTS ALL IMMEDIATE")

@@ -23,7 +23,8 @@ with db.transaction():
 
 Use an idle connection for this example. The builder serializes writers per
 snapshot. A replay compares the complete stored population, including group
-assignments and input digests. Any mismatch fails without filling gaps.
+assignments and input digests. Digests bind the resolved samples even for
+reports without a group ID. Any mismatch fails without filling gaps.
 Keep the original results and freeze a new snapshot when changing inputs.
 The [evidence loader limits](grouping.md) apply. Scoring sets transaction-local
 row security to fail on filtering and supplies a 30-second statement timeout
@@ -45,6 +46,10 @@ Inferred effects and hypotheses cannot establish observed effects.
 Compare signs only for the exclusive direct binding assay with the same
 ordered protein pair, molecular states, exact context, conditions and readout.
 A traceable inconclusive report can identify the query but cannot cast a vote.
+Without an eligible traceable report of its own, a claim receives no opposing
+votes. Check the opposite claim for contrary evidence even when the fractions
+are undefined.
+
 Determine [independence](grouping.md) over matched signs together. This keeps
 the same sample partition for both signs. For example, an inconclusive or
 qualified null result for one sign on sample A withholds a pooled result
@@ -55,6 +60,11 @@ support, count one unresolved group on its own claim. For the other claim,
 the disputed support still conflicts with support or a qualified null on
 the same samples. Count that group once as unresolved. Otherwise exclude
 the disputed support from the other claim. Never reverse a null.
+
+For example, suppose the same samples yield a qualified null for activation
+and support for inhibition. Activation has one unresolved group. Inhibition
+keeps its support and lists the null as `comparison_only`. Read both claims
+to see the disagreement.
 
 ## Reading counts
 

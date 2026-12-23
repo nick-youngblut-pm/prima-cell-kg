@@ -166,6 +166,7 @@ def _summarize(
     overlaps: list[str],
     comparisons: list[str],
     sources: dict[str, _Metadata],
+    sample_ids: dict[str, list[str]],
 ) -> Consensus:
     result = group_reports(reports)
     stances = {r.stable_id: r.stance for r in reports}
@@ -183,12 +184,21 @@ def _summarize(
     ):
         rows.extend(Input(key, None, None, reason) for key in ids)
     inputs = tuple(sorted(rows))
-    # Bind both sources to the input digest. Neither the reporting release
-    # nor a mirror artifact participates in the observation group key.
+    # Bind both sources and the resolved samples, even for withheld pools
+    # and comparison-only reports that have no group ID.
     provenance = []
     for row in inputs:
         m = sources[row.evidence_id]
-        provenance.append((row, m.origin_id, m.reporting_id, m.readout, m.conditions))
+        provenance.append(
+            (
+                row,
+                m.origin_id,
+                m.reporting_id,
+                m.readout,
+                m.conditions,
+                sample_ids[row.evidence_id],
+            )
+        )
     return Consensus(
         assertion_id,
         _digest((SCORING_VERSION, RULE, assertion_id, provenance)),
@@ -210,6 +220,7 @@ def _score(
     sources = {m.evidence_id: m for m in metadata}
     if len(metadata) != len(reports) or sources.keys() != reports.keys():
         raise ValueError("Incomplete or duplicate consensus metadata")
+    sample_ids = {key: sorted(r.units) for key, r in reports.items()}
     selected: dict[str, list[Report]] = defaultdict(list)
     excluded: dict[str, list[str]] = defaultdict(list)
     # The storage key represents one proposition. Mixing assays cannot
@@ -281,7 +292,9 @@ def _score(
                     else:
                         items.append(replace(report, stance=Stance.OPPOSITION))
         summaries.append(
-            _summarize(key, items, excluded[key], overlaps, comparisons, sources)
+            _summarize(
+                key, items, excluded[key], overlaps, comparisons, sources, sample_ids
+            )
         )
     return tuple(summaries)
 

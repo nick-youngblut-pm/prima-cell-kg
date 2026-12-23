@@ -96,6 +96,18 @@ BEGIN
            AND count(*) FILTER (WHERE outcome = 'unknown_origin') = NEW.unknown_origin
            AND count(*) FILTER (WHERE outcome = 'overlapping') = NEW.overlapping
            AND count(*) FILTER (WHERE outcome = 'excluded') = NEW.excluded
+    ) OR EXISTS (
+        -- Every row must agree with the group's informative stances.
+        SELECT FROM kg.consensus_input i
+        WHERE i.snapshot_id = NEW.snapshot_id AND i.assertion_id = NEW.assertion_id
+              AND i.scoring_version = NEW.scoring_version AND i.group_id IS NOT NULL
+        GROUP BY i.group_id
+        HAVING count(DISTINCT outcome) <> 1
+            OR min(outcome) <> CASE count(DISTINCT nullif(stance, 'inconclusive'))
+                WHEN 0 THEN 'inconclusive'
+                WHEN 1 THEN min(nullif(stance, 'inconclusive'))
+                ELSE 'unresolved'
+            END
     ) THEN
         RAISE EXCEPTION 'Invalid consensus population or counts' USING ERRCODE = '23514';
     END IF;
