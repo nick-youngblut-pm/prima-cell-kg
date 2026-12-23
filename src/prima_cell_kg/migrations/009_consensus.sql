@@ -43,7 +43,7 @@ JOIN kg.assertion a ON a.stable_id = c.assertion_id
 JOIN kg.context s ON s.stable_id = a.scope_id;
 
 -- Each report has a query-relative stance and its group's outcome. Reports
--- outside resolved groups have coverage reasons only. Method, uncertainty
+-- outside resolved groups have coverage or comparison roles only. Method, uncertainty
 -- and provenance stay on the referenced report, never averaged across fits.
 CREATE TABLE kg.consensus_input (
     snapshot_id kg.label,
@@ -54,11 +54,12 @@ CREATE TABLE kg.consensus_input (
     stance text CHECK (stance IN ('support','opposition','qualified_null','inconclusive')),
     outcome text NOT NULL CHECK (outcome IN
         ('support','opposition','qualified_null','unresolved','inconclusive',
-         'unknown_origin','overlapping','excluded')),
+         'unknown_origin','overlapping','excluded','comparison_only')),
     PRIMARY KEY (snapshot_id, assertion_id, scoring_version, evidence_id),
     FOREIGN KEY (snapshot_id, assertion_id, scoring_version) REFERENCES kg.consensus,
     FOREIGN KEY (snapshot_id, evidence_id) REFERENCES kg.snapshot_membership,
-    CHECK ((group_id IS NULL) = (outcome IN ('unknown_origin','overlapping','excluded'))),
+    CHECK ((group_id IS NULL) = (outcome IN
+        ('unknown_origin','overlapping','excluded','comparison_only'))),
     CHECK ((stance IS NULL) = (group_id IS NULL)),
     CHECK (stance IS NULL OR stance IN ('inconclusive', outcome) OR outcome = 'unresolved')
 );

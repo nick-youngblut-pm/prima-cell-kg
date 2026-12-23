@@ -19,6 +19,8 @@ def _metadata(key: str) -> _Metadata:
         report["claim"],
         claim["regulator"],
         claim["target"],
+        "protein",
+        "protein",
         DATA["predicate"]["id"],
         claim["context"],
         "specified",
@@ -87,6 +89,12 @@ def test_hand_counted_snapshot(name: str) -> None:
         assert rows["original"].group_id == rows["repeat"].group_id
         assert rows["contrary"].stance == "opposition"
         assert rows["mention"].stance is rows["mention"].group_id is None
+        down = {row.evidence_id: row for row in by_id["down"].inputs}
+        assert "mention" not in down
+        assert {k for k, row in down.items() if row.outcome == "comparison_only"} == {
+            "precise",
+            "weak",
+        }
         assert by_id["next"].replication == "unassessed"
 
 
@@ -275,3 +283,55 @@ def test_conflicting_support_does_not_transfer_as_clean_opposition() -> None:
     assert up.unresolved == up.opposition == 1
     assert down.support == down.voting == 1 and not down.opposition
     assert down.excluded == 1
+
+
+@pytest.mark.parametrize("stance", [Stance.SUPPORT, Stance.NULL])
+def test_disputed_support_still_conflicts_with_a_local_vote(stance: Stance) -> None:
+    reports = _reports("original", "contrary", "precise")
+    own = _metadata("original")
+    if stance == Stance.NULL:
+        own = replace(own, margin_low=Decimal("-0.1"), margin_high=Decimal("0.1"))
+    reports["original"] = replace(reports["original"], stance=stance)
+    for key in ("precise", "contrary"):
+        reports[key] = replace(reports[key], units=reports["original"].units)
+    selected = [
+        own,
+        _metadata("contrary"),
+        replace(_metadata("precise"), assertion_id="down", sign=-1),
+    ]
+    results = _score(selected, reports)
+    assert _score(selected[::-1], reports) == results
+    for result in results:
+        assert result.unresolved == result.voting == 1
+        assert result.informative == result.excluded == 0
+
+
+@pytest.mark.parametrize("other", ["precise", "weak"])
+def test_shared_partition_records_nonvoting_comparisons(other: str) -> None:
+    reports = _reports("contrary", other)
+    reports["contrary"] = replace(reports["contrary"], units=frozenset({"a", "b"}))
+    reports[other] = replace(reports[other], units=frozenset({"a"}))
+    selected = [_metadata(k) for k in reports]
+    down, up = _score(selected, reports)
+    assert _score(selected[::-1], reports) == (down, up)
+    assert down.overlapping == up.overlapping == 1
+    assert down.eligible == down.excluded == up.opposition == 0
+    rows = {r.evidence_id: r for r in down.inputs}
+    assert rows["contrary"].outcome == "overlapping"
+    assert rows[other].outcome == "comparison_only"
+    assert rows[other].group_id is rows[other].stance is None
+    selected[1] = replace(selected[1], reporting_id="another")
+    assert _score(selected, reports)[0].input_sha256 != down.input_sha256
+
+
+@pytest.mark.parametrize(
+    ("source", "target"), [("protein", "gene"), ("small_molecule", "protein")]
+)
+def test_exclusivity_requires_two_proteins(source: str, target: str) -> None:
+    reports = _reports("original", "contrary")
+    selected = [
+        replace(_metadata(k), source_kind=source, target_kind=target) for k in reports
+    ]
+    results = _score(selected, reports)
+    assert _score(selected[::-1], reports) == results
+    assert all(r.support == r.voting == len(r.inputs) == 1 for r in results)

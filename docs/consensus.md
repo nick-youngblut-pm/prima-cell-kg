@@ -42,13 +42,19 @@ predefined bounds of −0.1 and 0.1. Reject mixed readouts or conditions on
 one assertion. Keep method-specific estimates and intervals on the evidence.
 Inferred effects and hypotheses cannot establish observed effects.
 
-Compare signs only for the exclusive direct binding assay with identical
-ordered endpoints, molecular states, exact context, conditions and readout.
-A traceable inconclusive report can identify the query, but cannot cast a
-vote. Determine [independence](grouping.md) over matched signs together.
-Transfer only undisputed support as opposition. A group with support and
-a conflicting null for one sign remains unresolved for that claim. Its
-disputed support is excluded from the opposite claim. Never reverse a null.
+Compare signs only for the exclusive direct binding assay with the same
+ordered protein pair, molecular states, exact context, conditions and readout.
+A traceable inconclusive report can identify the query but cannot cast a vote.
+Determine [independence](grouping.md) over matched signs together. This keeps
+the same sample partition for both signs. For example, an inconclusive or
+qualified null result for one sign on sample A withholds a pooled result
+on A and B for the other sign. Neither result can establish opposition.
+
+Transfer support as opposition. If reports on the same samples dispute that
+support, count one unresolved group on its own claim. For the other claim,
+the disputed support still conflicts with support or a qualified null on
+the same samples. Count that group once as unresolved. Otherwise exclude
+the disputed support from the other claim. Never reverse a null.
 
 ## Reading counts
 
@@ -60,6 +66,11 @@ disputed support is excluded from the opposite claim. Never reverse a null.
   Source reporting capabilities are unknown for this synthetic version.
   Replication remains unassessed with fewer than two informative groups.
 - Unknown independence, including publication-only coverage, and overlapping
-  reports have separate report counts. Excluded counts authorized reports
-  withheld by the scoring rule. None of these reports has a voting stance
-  or group ID. Outside-snapshot exclusions belong only to a separate audit.
+  reports have separate report counts. Unknown independence appears only
+  under the report's own sign. Read both claims to check this coverage.
+  Excluded counts authorized reports withheld by the scoring rule.
+  Outside-snapshot exclusions belong only to a separate audit.
+- Traceable opposite reports considered for independence that do not report
+  support appear as `comparison_only`. They enter the input count and digest
+  only. These rows, unknown origins, overlaps and exclusions have no voting
+  stance or group ID.

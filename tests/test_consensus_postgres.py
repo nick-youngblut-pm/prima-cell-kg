@@ -76,6 +76,14 @@ def test_freeze_score_exclude_replay(graph: Database) -> None:
         Fraction(0),
     )
     assert original["up"].unknown_origin == original["up"].inconclusive == 1
+    down = {row.evidence_id: row for row in original["down"].inputs}
+    assert version("mention") not in down
+    comparisons = [row for row in down.values() if row.outcome == "comparison_only"]
+    assert {row.evidence_id for row in comparisons} == {
+        version("precise"),
+        version("weak"),
+    }
+    assert all(row.stance is row.group_id is None for row in comparisons)
     assert original["reverse"].unresolved == 1
     assert original["next"].replication == "unassessed"
     with db.transaction():

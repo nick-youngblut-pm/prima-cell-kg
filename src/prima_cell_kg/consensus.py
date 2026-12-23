@@ -82,6 +82,8 @@ class _Metadata:
     assertion_id: str
     source: str
     target: str
+    source_kind: str
+    target_kind: str
     predicate: str
     scope_id: str
     scope_state: str
@@ -127,6 +129,8 @@ class _Metadata:
         # Only the synthetic direct binding assay establishes exclusivity.
         if (
             self.mechanism != "direct_binding"
+            or self.source_kind != "protein"
+            or self.target_kind != "protein"
             or self.sign is None
             or self.source_state is None
             or self.target_state is None
@@ -160,6 +164,7 @@ def _summarize(
     reports: list[Report],
     excluded: list[str],
     overlaps: list[str],
+    comparisons: list[str],
     sources: dict[str, _Metadata],
 ) -> Consensus:
     result = group_reports(reports)
@@ -174,6 +179,7 @@ def _summarize(
         (result.unknown, "unknown_origin"),
         (overlaps, "overlapping"),
         (excluded, "excluded"),
+        (comparisons, "comparison_only"),
     ):
         rows.extend(Input(key, None, None, reason) for key in ids)
     inputs = tuple(sorted(rows))
@@ -250,26 +256,33 @@ def _score(
         withheld = set(partition.overlapping)
         overlaps = [r.stable_id for r in own if r.stable_id in withheld]
         items = [r for r in own if r.stable_id not in withheld]
+        comparisons = [
+            r.stable_id for r in opposite if r.units and r.stance != Stance.SUPPORT
+        ]
         if opposite:
             overlaps.extend(
                 r.stable_id
                 for r in opposite
                 if r.stable_id in withheld and r.stance == Stance.SUPPORT
             )
-            # A support disputed by another report of the same experiment
-            # stays unresolved on its own claim. Withhold it on this claim
-            # instead of turning just one side of the dispute into opposition.
+            # Disputed support cannot establish a clean opposing vote.
+            # It still contradicts a local support or null on the same samples.
+            local = {
+                r.units for r in items if r.stance in (Stance.SUPPORT, Stance.NULL)
+            }
             independent = [r for r in opposite if r.stable_id not in withheld]
             for group in group_reports(independent).groups:
                 for evidence_id in group.reports:
                     report = reports[evidence_id]
                     if report.stance != Stance.SUPPORT:
                         continue
-                    if group.stance == Stance.CONFLICT:
+                    if group.stance == Stance.CONFLICT and report.units not in local:
                         excluded[key].append(evidence_id)
                     else:
                         items.append(replace(report, stance=Stance.OPPOSITION))
-        summaries.append(_summarize(key, items, excluded[key], overlaps, sources))
+        summaries.append(
+            _summarize(key, items, excluded[key], overlaps, comparisons, sources)
+        )
     return tuple(summaries)
 
 
@@ -288,6 +301,7 @@ def _compute(db: Database, snapshot_id: str) -> tuple[Consensus, ...]:
             """
             SELECT m.evidence_id, a.stable_id AS assertion_id,
                    src.stable_id AS source, dst.stable_id AS target,
+                   a.source_kind, a.target_kind,
                    a.predicate, a.scope_id, c.state AS scope_state,
                    kg.match_context(a.scope_id, a.scope_id) = 'exact' AS exact_scope,
                    a.sign, a.mechanism,
