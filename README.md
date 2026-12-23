@@ -9,6 +9,9 @@ The [offline schedule rehearsal](docs/unattended.md) can request manual
 review of a synthetic release. Only the [restricted publisher](docs/promotion.md)
 can change the rehearsal pointer. PostgreSQL tests run only in GitHub Actions.
 
+See the [two-context regression](docs/fixture-regression.md) for the synthetic
+release, restore and restricted Python reader checks.
+
 ## Clean setup
 
 Install Git and uv 0.13.15. From a fresh checkout, run the commands below.
