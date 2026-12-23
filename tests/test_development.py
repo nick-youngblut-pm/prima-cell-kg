@@ -56,6 +56,7 @@ def pin(tmp_path: Path) -> Path:
     text = (TEMPLATES / "owner.example.toml").read_text()
     for value in (
         PROJECT,
+        "cloudsqliamserviceaccount",
         "test-provisioner",
         "test-working",
         "test-protected",
@@ -247,6 +248,7 @@ def test_invalid_config(settings: Path, pin: Path, old: str, new: str) -> None:
         ("test-working", "test-protected"),
         ("p001_authority", "s000_base"),
         ("model-a", "model-b"),
+        ("cloudsqliamserviceaccount", "other-marker"),
         ("model-a", ""),
         ("v2", ""),
         ('snapshot = ""', 'snapshot = "bad"'),
@@ -300,6 +302,10 @@ def _database(
     creator = admins["provisioner"]
     owner = admins[history]
     with psycopg.connect(dsn, autocommit=True) as root, ExitStack() as cleanup:
+        marker = result["sql"]["iam_marker"]
+        if marker:
+            root.execute("CREATE ROLE cloudsqliamserviceaccount NOLOGIN")
+            cleanup.callback(root.execute, "DROP ROLE cloudsqliamserviceaccount")
         for login in [*logins.values(), creator, owner]:
             privileges = (
                 sql.SQL("CREATEDB") if login == creator else sql.SQL("NOCREATEDB")
@@ -312,6 +318,13 @@ def _database(
             cleanup.callback(
                 root.execute, sql.SQL("DROP ROLE {}").format(sql.Identifier(login))
             )
+
+            if marker:
+                root.execute(
+                    sql.SQL("GRANT cloudsqliamserviceaccount TO {}").format(
+                        sql.Identifier(login)
+                    )
+                )
 
         # Check the maintenance ACL without persisting server-wide changes.
         with root.transaction(force_rollback=True):
@@ -340,7 +353,9 @@ def _database(
                 with pytest.raises(ValueError):
                     bad.create_empty(admin)
             original = pin.read_text()
-            pin.write_text(original.replace("w001_base", "w999_missing"))
+            pin.write_text(
+                original.replace(result["sql"]["revisions"]["working"], "w999_missing")
+            )
             with pytest.raises(ValueError, match="packaged history"):
                 target.create_empty(admin)
             pin.write_text(original)
@@ -385,10 +400,21 @@ def assert_closed(db: Database, logins: dict[str, str]) -> None:
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("tier", ["working", "authority"])
-def test_migration_grants(settings: Path, pin: Path, tier: str) -> None:
+@pytest.mark.parametrize(
+    ("tier", "revision"),
+    [
+        ("working", "w001_base"),
+        ("working", "w009_consensus"),
+        ("authority", "p001_authority"),
+        ("authority", "p002_promotion"),
+    ],
+)
+def test_migration_grants(settings: Path, pin: Path, tier: str, revision: str) -> None:
     history: History = "working" if tier == "working" else "protected"
-    revision = "w001_base" if tier == "working" else "p001_authority"
+    original = "w001_base" if tier == "working" else "p001_authority"
+    pin.write_text(pin.read_text().replace(original, revision))
+    if revision == "w001_base":
+        pin.write_text(pin.read_text().replace("cloudsqliamserviceaccount", ""))
     logins = expected_logins(settings)
     with _database(settings, pin, tier, history) as (target, db):
         assert target.migrate(db) == revision
@@ -421,6 +447,20 @@ def test_migration_grants(settings: Path, pin: Path, tier: str) -> None:
         with db.transaction():
             db.execute(
                 "UPDATE authority.principal SET model_version='v1' WHERE duty='producer'"
+            )
+            db.execute(
+                sql.SQL("GRANT EXECUTE ON FUNCTION authority.reserve TO {}").format(
+                    sql.Identifier(logins["reviewer"])
+                )
+            )
+        with pytest.raises(PermissionError, match="privileges"):
+            target.grant_authority(db)
+        assert_closed(db, logins)
+        with db.transaction():
+            db.execute(
+                sql.SQL("REVOKE EXECUTE ON FUNCTION authority.reserve FROM {}").format(
+                    sql.Identifier(logins["reviewer"])
+                )
             )
         assert target.grant_authority(db) == revision
         check_access(
@@ -455,6 +495,12 @@ def check_access(
                 f"DELETE FROM public.alembic_{history}",
             ]
             if history == "protected":
+                if revision == "p002_promotion":
+                    assert reader.execute("""
+                        SELECT bool_or(has_function_privilege(p.oid, 'EXECUTE'))
+                        FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                        WHERE n.nspname='rehearsal'""").fetchone() == (False,)
+                    denied.append("SELECT * FROM rehearsal.active")
                 for function, actor in (
                     ("approve_scope", "approver"),
                     ("record_verdict", "reviewer"),
@@ -529,9 +575,22 @@ def test_restore_grants(
         with psycopg.connect(os.environ["TEST_DATABASE_URL"], autocommit=True) as root:
             roles = (sql.Identifier(logins[reader]), sql.Identifier(logins["producer"]))
             root.execute(sql.SQL("GRANT {} TO {}").format(*roles))
-            with pytest.raises(PermissionError, match="unprivileged"):
+            with pytest.raises(PermissionError, match="membership"):
                 target.restore_and_grant(db, release.directory)
             root.execute(sql.SQL("REVOKE {} FROM {}").format(*roles))
+            for grantee in (roles[0], sql.Identifier("cloudsqliamserviceaccount")):
+                root.execute(
+                    sql.SQL("GRANT CONNECT ON DATABASE postgres TO {}").format(grantee)
+                )
+                try:
+                    with pytest.raises(PermissionError):
+                        target.restore_and_grant(db, release.directory)
+                finally:
+                    root.execute(
+                        sql.SQL("REVOKE CONNECT ON DATABASE postgres FROM {}").format(
+                            grantee
+                        )
+                    )
         original = pin.read_text()
         for bad in ("", "b" * 64):
             pin.write_text(original.replace(release.manifest_sha256, bad))

@@ -65,14 +65,11 @@ class Target:
             FROM pg_catalog.pg_roles me
             WHERE me.rolname = current_user
               AND NOT (me.rolsuper OR me.rolcreaterole OR me.rolreplication OR me.rolbypassrls)
-              AND NOT EXISTS (
-                  SELECT FROM pg_catalog.pg_auth_members
-                  WHERE me.oid IN (member, roleid)
-              )
             """
         ).fetchone()
         if row != (database, login, login, provisioner):
             raise PermissionError("Unexpected database or administrator")
+        _membership(db, login, config["iam_marker"])
         return config
 
     def create_empty(self, admin: Database) -> None:
@@ -166,6 +163,7 @@ class Target:
                 ).fetchone()
                 if row != (duty, model.get("name"), model.get("version")):
                     raise PermissionError("Missing or mismatched enrollment")
+                _check_enrollment(db, login, duty)
                 if duty != "producer":
                     _connect(db, config["databases"][self.tier], login)
             return str(revision)
@@ -222,6 +220,7 @@ def _closed(db: Database, config: dict[str, Any]) -> None:
                  AND NOT EXISTS (SELECT FROM pg_roles WHERE oid=a.grantee AND rolname=current_user)
            ) AND NOT EXISTS (
                SELECT FROM pg_stat_activity WHERE datid=d.oid AND pid<>pg_backend_pid()
+                 AND (backend_type='client backend' OR (backend_type IS NULL AND usesysid IS NOT NULL))
            )""",
             (config["administrators"]["provisioner"],),
         ).fetchone()
@@ -230,21 +229,82 @@ def _closed(db: Database, config: dict[str, Any]) -> None:
         raise PermissionError("Exclusive closed database required")
 
 
+def _membership(db: Database, login: str, marker: str) -> None:
+    """Only the pinned service-account marker may appear, with no object rights."""
+    memberships = db.execute(
+        """SELECT CASE WHEN m.member=r.oid AND NOT m.admin_option AND NOT
+                 (g.rolcanlogin OR g.rolsuper OR g.rolcreatedb OR g.rolcreaterole
+                  OR g.rolreplication OR g.rolbypassrls)
+               AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member=g.oid)
+               AND NOT EXISTS (
+                   SELECT FROM pg_catalog.pg_shdepend
+                   WHERE refclassid='pg_catalog.pg_authid'::regclass AND refobjid=g.oid
+                     AND classid<>'pg_catalog.pg_auth_members'::regclass
+               ) THEN g.rolname END
+           FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_auth_members m
+             ON r.oid IN (m.member, m.roleid)
+           JOIN pg_catalog.pg_roles g ON g.oid=m.roleid WHERE r.rolname=%s""",
+        (login,),
+    ).fetchall()
+    if memberships != ([(marker,)] if marker else []):
+        raise PermissionError("Unexpected database role membership")
+
+
 def _isolated(db: Database, login: str, config: dict[str, Any]) -> None:
+    _membership(db, login, config["iam_marker"])
     if (
         db.execute(
             """SELECT FROM pg_roles r WHERE rolname=%s AND rolcanlogin AND NOT
            (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
-           AND NOT EXISTS (SELECT FROM pg_auth_members WHERE r.oid IN (member, roleid))
            AND NOT EXISTS (
-               SELECT FROM pg_database WHERE datname=ANY(%s)
-               AND has_database_privilege(r.oid, oid, 'CONNECT, CREATE, TEMP')
+               SELECT FROM pg_database d WHERE d.datdba=r.oid
+                 OR EXISTS (SELECT FROM aclexplode(d.datacl) WHERE grantee=r.oid)
+                 OR (d.datname=ANY(%s) AND has_database_privilege(r.oid,d.oid,'CONNECT, CREATE, TEMP'))
            ) AND NOT has_schema_privilege(r.oid, 'public', 'CREATE')""",
             (login, list(config["databases"].values())),
         ).fetchone()
         is None
     ):
         raise PermissionError("Dedicated unprivileged login required")
+
+
+def _check_enrollment(db: Database, login: str, duty: str) -> None:
+    """Compare object ACLs with authority.enroll before enabling connections."""
+    functions = {
+        "producer": (),
+        "reviewer": ("record_verdict",),
+        "approver": ("approve_scope", "allow_route", "approve_candidate"),
+        "accountant": ("reserve", "settle"),
+    }
+    expected = {("authority." + name, "EXECUTE") for name in functions[duty]}
+    if duty != "producer":
+        expected.update(
+            {("authority", "USAGE"), ("public.alembic_protected", "SELECT")}
+        )
+    if duty == "accountant":
+        for name in ("exposure", "scope", "route", "reservation", "receipt"):
+            expected.add(("authority." + name, "SELECT"))
+    grants = db.execute(
+        """WITH schemas AS (
+               SELECT * FROM pg_namespace WHERE nspname IN ('authority','public','rehearsal')
+           ), objects AS (
+               SELECT nspname::text AS object_name, nspacl AS acl FROM schemas
+               UNION ALL SELECT nspname||'.'||relname, relacl FROM schemas
+                   JOIN pg_class c ON c.relnamespace=schemas.oid
+               UNION ALL SELECT 'column', attacl FROM schemas
+                   JOIN pg_class c ON c.relnamespace=schemas.oid
+                   JOIN pg_attribute ON attrelid=c.oid WHERE attacl IS NOT NULL
+               UNION ALL SELECT nspname||'.'||proname, coalesce(proacl, acldefault('f', proowner))
+                   FROM schemas JOIN pg_proc ON pronamespace=schemas.oid
+           )
+           SELECT object_name, CASE WHEN grantee<>0 AND NOT is_grantable THEN privilege_type END
+           FROM objects, aclexplode(acl)
+           WHERE grantee=0 OR grantee=(SELECT oid FROM pg_roles WHERE rolname=%s)
+           ORDER BY object_name COLLATE "C" """,
+        (login,),
+    ).fetchall()
+    if grants != sorted(expected):
+        raise PermissionError("Unexpected enrollment privileges")
 
 
 def _check_views(db: Database, login: str) -> None:

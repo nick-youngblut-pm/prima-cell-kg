@@ -1,5 +1,6 @@
 # The infrastructure owner supplies these independently, outside the checkout.
 development_project = ""
+iam_marker = "" # empty for plain roles, cloudsqliamserviceaccount for verified IAM roles
 
 # Service account IDs. Only the provisioner has database creation rights.
 [administrators]

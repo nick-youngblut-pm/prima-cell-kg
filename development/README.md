@@ -25,8 +25,9 @@ Production needs independent configuration and approval.
    of the Linux amd64 platform manifest from the [build record](../containers/README.md).
    Compare `gar.image` to the independently approved full image reference
    for conversion and Batch. The `registry` field is only the repository
-   path. Hold on any mismatch. This plan assumes a pinned image. Initial repository creation
-   and the first upload need a separate infrastructure change.
+   path. Hold on any mismatch. This plan assumes a pinned image.
+   Initial repository creation and the first upload need a separate
+   infrastructure change.
 3. In the trusted controller, pass the explicit effective target of the
    provisioner, command or client and the independently verified project of
    the resource (its parent for creation). Use an owner-approved inventory
@@ -105,9 +106,16 @@ contents, service keys or static database passwords in configuration or logs.
   Grant the provisioner explicit CONNECT on `postgres` only for the approved
   creation window and revoke it immediately afterward.
 - Keep login and network gates closed until all database and object checks
-  pass. Use only dedicated logins without memberships in either direction.
-  Audit every effective privilege independently. The script checks selected
-  conditions on new targets and cannot repair existing privileges.
+  pass. Use dedicated logins. A blank owner `iam_marker` requires no role
+  memberships. For direct service accounts, first confirm the actual
+  [Cloud SQL system role](https://docs.cloud.google.com/sql/docs/postgres/users)
+  and its privileges independently. Only `cloudsqliamserviceaccount` can
+  be pinned. Each checked login must then belong only to that NOLOGIN
+  marker without ADMIN option. Reject inverse grants, onward memberships,
+  administrative attributes and object dependencies of the marker.
+  Keep deployment on hold if the provider requires incompatible access.
+  Never modify a system role. Audit effective rights independently, including
+  PUBLIC access on all databases. The script cannot repair existing grants.
 - In the separate authority database, an independent administrator installs
   only approved protected Alembic revisions using the dedicated migration
   role. Check the target database and verify the applied revision before use.
@@ -179,6 +187,10 @@ Serialize changes per database and keep external login gates closed.
    revision, login names, role IDs, enabled duties and pinned models.
    It adds only CONNECT and public schema USAGE for the three operational
    roles. Enrollment controls revision reads and duty-specific access.
+   This initial grant checks enrollment privileges at `p001_authority`
+   or `p002_promotion`. No rehearsal grants are allowed. Rotation, including
+   a model change, is unsupported here. Hold for a separately approved
+   drain, revocation and new enrollment procedure.
 5. For **snapshot or sibling**, leave the prepared database empty.
    Never call `migrate` on serving targets. The private export check uses
    `export_release` on its own fresh, prepared target with no readers.
@@ -196,6 +208,8 @@ Serialize changes per database and keep external login gates closed.
    under the migration lock before granting access in one transaction.
    Treat any failure as a hold. A loaded copy can remain closed. Reconcile
    uncertain commits independently and use a new generation for a rebuild.
+   Use a fresh reader or drain and revoke its previous access first.
+   Explicit database grants outside the plan also block the new grant.
 
 Record each committed revision and serving generation privately. Verify
 revision, key and index integrity, SDK parity and real identity denials

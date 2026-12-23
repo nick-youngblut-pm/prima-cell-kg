@@ -101,6 +101,7 @@ def development_plan(
             tomllib.loads(owner_pin.read_text()),
             {
                 "development_project",
+                "iam_marker",
                 "administrators",
                 "revisions",
                 "models",
@@ -111,6 +112,8 @@ def development_plan(
     except ValueError:
         raise ValueError("Invalid private development configuration") from None
     project = _name(pin["development_project"], _PROJECT)
+    if pin["iam_marker"] not in ("", "cloudsqliamserviceaccount"):
+        raise ValueError("Unsupported IAM marker")
     if config.get("environment") != "development" or any(
         _name(value, _PROJECT) != project
         for value in (config.get("project"), effective_project, resource_project)
@@ -217,6 +220,7 @@ def development_plan(
             "databases": databases,
             "revisions": revisions,
             "administrators": {duty: logins[duty] for duty in admins},
+            "iam_marker": pin["iam_marker"],
             "principals": {duty: logins[duty] for duty in _AUTHORITY},
             "models": models,
             "restores": {
