@@ -31,7 +31,8 @@ capability. Stop at a proposal for any live action.
 3. Require a verified Linux amd64 conversion. Pass the independently
    approved full Google Artifact Registry (GAR) platform reference as
    `approved_reference` and the [verified conversion](../../../containers/README.md)
-   as `conversion`. Check the actual Batch job image against the exact GAR
+   as `conversion`. The development plan must identify that same image by
+   digest in a private Docker repository. Check the actual Batch job image against the exact GAR
    reference on submission and recovery. Pin the successful
    second-phase Slurm job ID. Use its verified input `v1 10\n` (one LF)
    as `/work/checkpoint` on a fresh isolated volume. Run the same image
@@ -61,7 +62,10 @@ capability. Stop at a proposal for any live action.
   staging records. Require complete history and one submission. Confirm
   effective resources and request digest from actual configuration, worker
   identity, image, logs and exit status independently of request labels.
-- Pass all matches to `inspect`. Each observation binds one job to its
+- If the checkpoint shows success without a verified output digest, reconcile
+  it through the broker with fresh `ProbeEvidence` first. Use the refreshed,
+  verified attempt for direct receipt inspection. Never fill in the digest
+  by hand. Pass all matches to `inspect`. Each observation binds one job to its
   restricted log reference and staged result. Require verified origin and
   completeness before extracting the exact probe return bytes from a clean
   exit on each backend. Preserve full stdout including package and version
@@ -69,6 +73,21 @@ capability. Stop at a proposal for any live action.
   `ContainerImage`, checkpoint and return bytes as `SlurmResult`. Require
   the full image and conversion record to match even when two conversions
   yield identical SquashFS bytes. Require both results to equal `sum=55`.
+- For a Batch-only checkpoint, build one immutable `ProbeEvidence` from the
+  trusted probe, saved container, independently bounded billable seconds
+  (including startup and grace), complete matches and verified Slurm result.
+  Use that same snapshot for checkpoint lookup and as the accountant's
+  `inspect_batch` adapter. Supply new evidence on every refresh. The adapter
+  cannot authenticate the records or settle billing. A cancellation requires
+  a separate independent nonexecution record and accountant reconciliation.
+  Set `verified_empty` only for an independently confirmed empty search
+  bound to the exact job. It permits cleanup of unreserved preparation
+  only. Missing evidence is never an empty search.
+- On incomplete evidence, the in-memory rehearsal retains the matched
+  scheduler transition and blocks acceptance. Persistent journal recovery
+  leaves the prior attempt and an inspection marker when inspection fails.
+  Retain the observation snapshot independently and stop for resolution.
+  Never remove the marker to force a refresh.
 - Reconnect to active work, reuse verified success and record failures.
   Hold on any exception, uncertainty, missing or conflicting evidence.
   Preserve partial output. Never resubmit. Save the verified state and

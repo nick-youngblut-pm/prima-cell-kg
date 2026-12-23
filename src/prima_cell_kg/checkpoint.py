@@ -128,6 +128,8 @@ class Observation:
     state: State
     expected_digest: str | None = None
     staged: bytes | None = None
+    # Keep a matched scheduler transition even if its supporting records fail.
+    evidence_complete: bool = True
 
 
 class Inspector(Protocol):
@@ -187,6 +189,7 @@ def _record(
 
 def _verify(record: Attempt, job: Observation) -> Attempt:
     _require(not record.terminal_conflict, "conflicting terminal states")
+    _require(job.evidence_complete is True, "incomplete job evidence")
     if record.state == "succeeded":
         if job.staged is None or record.staged_digest is None:
             raise Hold("missing output")

@@ -56,10 +56,11 @@ from tools.batch_handoff import (
     Job,
     Observation,
     Probe,
+    ProbeEvidence,
     Receipt,
-    Recorded,
     SlurmResult,
     inspect,
+    recorded,
 )
 
 database = test_authority.database
@@ -78,22 +79,6 @@ OUTPUT = b"synthetic release manifest"
 DIGEST = sha256(OUTPUT).hexdigest()
 
 
-def recorded(attempt: Attempt, container: ContainerImage) -> Recorded:
-    work = attempt.intent.work
-    assert work.batch is not None
-    return Recorded(
-        work.batch.project,
-        work.batch.region,
-        attempt.intent.attempt_id,
-        attempt.job_id,
-        work.request_digest,
-        work.route,
-        attempt.state,
-        attempt.output_digest,
-        container,
-    )
-
-
 @dataclass
 class BatchEvidence:
     probe: Probe
@@ -102,31 +87,21 @@ class BatchEvidence:
     slurm: SlurmResult | None = None
     nonexecution: Job | None = None
 
-    def binding(self) -> tuple[BatchTarget, ContainerImage, str, Amount, int]:
-        probe = self.probe
-        return (
-            BatchTarget(probe.project, probe.region),
-            probe.container,
-            probe.request_digest,
-            Amount(probe.maximum_usd_micros),
-            330,  # Independently modeled 300 seconds plus startup.
+    def snapshot(self) -> ProbeEvidence:
+        return ProbeEvidence(
+            self.probe,
+            self.saved_container,
+            330,
+            self.matches,
+            self.slurm,
+            self.nonexecution,
         )
 
+    def binding(self) -> tuple[BatchTarget, ContainerImage, str, Amount, int]:
+        return self.snapshot().binding()
+
     def __call__(self, attempt: Attempt) -> tuple[str, str | None]:
-        if attempt.state == "cancelled":
-            expected = recorded(attempt, self.saved_container).bind(self.probe)
-            if self.matches or self.nonexecution != expected:
-                raise ValueError("unverified Batch cancellation")
-            return "cancelled", None
-        if self.nonexecution is not None:
-            raise ValueError("execution conflicts with nonexecution evidence")
-        result = inspect(
-            self.probe,
-            recorded(attempt, self.saved_container),
-            self.matches,
-            slurm=self.slurm,
-        )
-        return result.state, result.output_digest
+        return self.snapshot()(attempt)
 
 
 @pytest.fixture
@@ -958,3 +933,132 @@ def test_journal_batch(ledger: ScheduledAccounting, evidence: BatchEvidence) -> 
     with pytest.raises(Hold):
         recover(ledger)
     assert journal.read().manifest.inspecting
+
+
+@pytest.mark.parametrize(
+    ("state", "staged", "problem"),
+    [
+        ("succeeded", None, "absent"),
+        ("succeeded", b"wrong", "wrong"),
+        ("succeeded", None, "refresh"),
+        ("failed", None, "log"),
+        ("failed", b"partial", "partial"),
+        ("running", None, "log"),
+        ("running", None, "image"),
+    ],
+)
+def test_incomplete_scheduler_history(
+    ledger: ScheduledAccounting,
+    evidence: BatchEvidence,
+    state: str,
+    staged: bytes | None,
+    problem: str,
+) -> None:
+    store, _, current = begin(ledger)
+    current = store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
+    attempt = current.manifest.attempts[0]
+    job = recorded(attempt, evidence.saved_container).bind(evidence.probe)
+    observed_job = replace(job, image="other") if problem == "image" else job
+    evidence.matches = (
+        Observation(
+            observed_job, state, "" if problem == "log" else "example-log", staged
+        ),
+    )
+    evidence.slurm = SlurmResult(
+        evidence.probe.slurm_job_id, evidence.saved_container, b"v1 10\n", b"sum=55"
+    )
+
+    class Backend(MemoryBackend):
+        def lookup(self, intent: Intent, job_id: str | None) -> tuple[JobRecord, ...]:
+            return evidence.snapshot().lookup(intent, job_id)
+
+    backend = Backend()
+    recovered = MemoryStore(
+        current.manifest, frozenset({"next"}), lambda: int(time()), ledger, backend
+    )
+    next_lease = recovered.acquire(ledger.run.run_id, "next", 60).lease
+    with pytest.raises(Hold):
+        recovered.recover(recovered.read(next_lease))
+    previous = recovered.read(next_lease).manifest.attempts[0]
+    assert previous.state == state and previous.output_digest is None
+    if problem == "refresh":
+        evidence.matches = (Observation(job, "succeeded", "example-log", b"sum=55"),)
+        refreshed = recovered.recover(recovered.read(next_lease))
+        (verified,) = refreshed.manifest.attempts
+        assert verified.output_digest == sha256(b"sum=55").hexdigest()
+        assert evidence.snapshot()(verified) == ("succeeded", verified.output_digest)
+        assert not backend.jobs
+        return
+    if state == "running":
+        evidence.matches = ()
+        evidence.nonexecution = job
+        settle(ledger, job.attempt_id, 0, cancelled=True)
+    elif state == "failed":
+        evidence.matches = (Observation(job, "succeeded", "example-log", b"sum=55"),)
+    else:
+        evidence.matches = (Observation(job, "failed", "example-log"),)
+    with pytest.raises(Hold):
+        recovered.recover(recovered.read(next_lease))
+    with pytest.raises(Hold):
+        recovered.dispatch(recovered.read(next_lease), SECOND)
+    retained = recovered.read(next_lease).manifest.attempts[0]
+    assert retained.state == state and retained.terminal_conflict == (state == "failed")
+    assert not backend.jobs
+
+
+@pytest.mark.parametrize("case", ["duration", "saved_image"])
+def test_invalid_snapshot_before_dispatch(
+    ledger: ScheduledAccounting, evidence: BatchEvidence, case: str
+) -> None:
+    snapshot = evidence.snapshot()
+    if case == "duration":
+        snapshot = replace(snapshot, max_seconds=299)
+    else:
+        snapshot = replace(
+            snapshot,
+            saved_container=replace(
+                snapshot.saved_container, squashfs="sha256:" + "0" * 64
+            ),
+        )
+    store, backend, current = begin(replace(ledger, inspect_batch=snapshot))
+    with pytest.raises(Hold, match="invalid probe binding"):
+        store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
+    assert not backend.jobs
+    assert store.read(current.lease).manifest.preparing is None
+    assert ledger.db.execute(
+        BALANCE, (ledger.schedule.scope_id, "batch")
+    ).fetchone() == (0, 0, 0)
+
+
+def test_confirm_empty_search_for_unreserved_preparation(
+    ledger: ScheduledAccounting, evidence: BatchEvidence
+) -> None:
+    ledger.start_session(int(time()))
+    intent = Intent(ledger.schedule.tasks[-1].grant.work, uuid4())
+    attempt = Attempt(intent, intent.intended_id)
+    expected = recorded(attempt, evidence.saved_container).bind(evidence.probe)
+    empty = replace(evidence.snapshot(), verified_empty=expected)
+    with pytest.raises(Hold):
+        evidence.snapshot().lookup(intent, intent.intended_id)
+    with pytest.raises(Hold):
+        replace(empty, verified_empty=replace(expected, attempt_id=uuid4())).lookup(
+            intent, intent.intended_id
+        )
+
+    class Backend(MemoryBackend):
+        def lookup(self, intent: Intent, job_id: str | None) -> tuple[JobRecord, ...]:
+            return empty.lookup(intent, job_id)
+
+    account = replace(ledger, inspect_batch=empty)
+    prepared = Manifest(ledger.run, Notes(), preparing=intent)
+    store = MemoryStore(
+        prepared, frozenset({"next"}), lambda: int(time()), account, Backend()
+    )
+    current = store.recover(store.acquire(ledger.run.run_id, "next", 60))
+    assert current.manifest.preparing is None and not current.manifest.attempts
+    assert ledger.reserve(current.manifest, intent, int(time()))
+    reserved = MemoryStore(
+        prepared, frozenset({"next"}), lambda: int(time()), account, Backend()
+    )
+    with pytest.raises(Hold, match="missing submission"):
+        reserved.recover(reserved.acquire(ledger.run.run_id, "next", 60))
