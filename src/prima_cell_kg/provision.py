@@ -128,9 +128,12 @@ class Target:
             owner = sql.Identifier(config["administrators"][HISTORIES[self.tier]])
             if self.tier == "authority":
                 raise ValueError("Prepare the private database once through working")
-            if db.execute("""SELECT FROM pg_namespace n WHERE nspname !~ '^pg_' AND
+            if (
+                db.execute("""SELECT FROM pg_namespace n WHERE nspname !~ '^pg_' AND
                   (nspname NOT IN ('information_schema','public') OR
-                   (nspname='public' AND EXISTS (SELECT FROM pg_class WHERE relnamespace=n.oid)))""").fetchone():
+                   (nspname='public' AND EXISTS (SELECT FROM pg_class WHERE relnamespace=n.oid)))""").fetchone()
+                is not None
+            ):
                 raise PermissionError("Fresh database required")
             db.execute("REVOKE ALL ON SCHEMA public FROM PUBLIC")
             if self.physical == "private":
