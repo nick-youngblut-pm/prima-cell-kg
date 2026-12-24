@@ -313,15 +313,19 @@ def _answers(db: Database, snapshot_id: str, *, working: bool) -> str:
     )
 
 
-def _check_target(db: Database) -> None:
+def _check_target(db: Database, administrator: str | None = None) -> None:
     db.execute("SELECT pg_catalog.pg_advisory_xact_lock(735856, 1)")
     if (
-        db.execute("""
+        db.execute(
+            """
         SELECT FROM pg_database d,
             aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) acl
         WHERE d.datname = current_database() AND acl.privilege_type = 'CONNECT'
             AND acl.grantee <> d.datdba
-            AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname = current_user AND oid = acl.grantee)
+            AND NOT EXISTS (
+                SELECT FROM pg_roles WHERE oid = acl.grantee AND
+                  (rolname = current_user OR (rolname = session_user AND rolname = %s AND NOT acl.is_grantable))
+            )
         UNION ALL
         SELECT FROM pg_stat_activity WHERE datname = current_database()
             AND pid <> pg_backend_pid()
@@ -331,7 +335,9 @@ def _check_target(db: Database) -> None:
             AND (nspname <> 'public' OR EXISTS (SELECT FROM pg_class WHERE relnamespace = n.oid)
                  OR EXISTS (SELECT FROM pg_proc WHERE pronamespace = n.oid)
                  OR EXISTS (SELECT FROM pg_type WHERE typnamespace = n.oid))
-    """).fetchone()
+    """,
+            (administrator,),
+        ).fetchone()
         is not None
     ):
         raise RuntimeError("Serving requires an empty, closed database")
@@ -479,7 +485,9 @@ def _projection(db: Database, release: VerifiedRelease) -> None:
             raise ValueError("Restored projection differs from release")
 
 
-def _load(db: Database, directory: Path, manifest: bytes) -> VerifiedRelease:
+def _load(
+    db: Database, directory: Path, manifest: bytes, *, administrator: str | None = None
+) -> VerifiedRelease:
     if db.info.transaction_status != TransactionStatus.IDLE:
         raise RuntimeError("Restore requires an idle target connection")
     rows, release = _decode(directory, manifest)
@@ -487,7 +495,7 @@ def _load(db: Database, directory: Path, manifest: bytes) -> VerifiedRelease:
         db.execute("SET LOCAL search_path = pg_catalog, public, pg_temp")
         db.execute("SET LOCAL row_security = off")
         db.execute("SET LOCAL statement_timeout = '30s'")
-        _check_target(db)
+        _check_target(db, administrator)
         upgrade(db, "serving", SERVING)
         with db.cursor() as cursor:
             for table in TABLES:
@@ -503,11 +511,18 @@ def _load(db: Database, directory: Path, manifest: bytes) -> VerifiedRelease:
 
 
 def restore_release(
-    target: Database, directory: Path, manifest_sha256: str
+    target: Database,
+    directory: Path,
+    manifest_sha256: str,
+    *,
+    _administrator: str | None = None,
 ) -> VerifiedRelease:
     """Rebuild privately from one independently pinned snapshot with no working access."""
     return _load(
-        target, directory, _checked(directory / "manifest.json", manifest_sha256)
+        target,
+        directory,
+        _checked(directory / "manifest.json", manifest_sha256),
+        administrator=_administrator,
     )
 
 

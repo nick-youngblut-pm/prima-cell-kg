@@ -99,12 +99,16 @@ def development_plan(
     if owner_pin.samefile(settings):
         raise ValueError("Independent owner pin required")
     try:
-        pin = _fields(
-            tomllib.loads(owner_pin.read_text()),
+        pin = tomllib.loads(owner_pin.read_text())
+        pin.setdefault("allow_postgres_creator", False)
+        _fields(
+            pin,
             {
                 "development_project",
                 "iam_marker",
-                "administrators",
+                "administrator",
+                "allow_postgres_creator",
+                "roles",
                 "revisions",
                 "models",
                 "manifest_sha256",
@@ -116,6 +120,9 @@ def development_plan(
     project = _name(pin["development_project"], _PROJECT)
     if pin["iam_marker"] not in ("", "cloudsqliamserviceaccount"):
         raise ValueError("Unsupported IAM marker")
+    allow_creator = pin["allow_postgres_creator"]
+    if type(allow_creator) is not bool or (allow_creator and not pin["iam_marker"]):
+        raise ValueError("Invalid development creator policy")
     if config.get("environment") != "development" or any(
         _name(value, _PROJECT) != project
         for value in (config.get("project"), effective_project, resource_project)
@@ -165,8 +172,17 @@ def development_plan(
         raise ValueError("Application databases required")
     accounts = _distinct(config["accounts"], _ACCOUNTS, _PROJECT)
     histories: set[str] = set(HISTORIES.values())
-    admins = _distinct(pin["administrators"], histories | {"provisioner"}, _PROJECT)
-    if set(accounts.values()) & set(admins.values()):
+    administrator = _name(pin["administrator"], _PROJECT)
+    roles = _distinct(
+        pin["roles"], histories | {"provisioner"}, r"[a-z][a-z0-9_]{0,62}"
+    )
+    if any(
+        role.startswith(("pg_", "cloudsql"))
+        or role in {"postgres", "public", "none", "session_user", "current_user"}
+        for role in roles.values()
+    ):
+        raise ValueError("Reserved database role")
+    if administrator in accounts.values():
         raise ValueError("Administrator cannot be a workload")
     revisions = _fields(pin["revisions"], histories)
     for history in set(HISTORIES.values()):
@@ -184,7 +200,7 @@ def development_plan(
             _name(digest, r"[0-9a-f]{64}")
             if revisions["serving"] != "s001_projection":
                 raise ValueError("Unsupported projection revision")
-    accounts.update(admins)
+    accounts["administrator"] = administrator
     logins = {duty: f"{account}@{project}.iam" for duty, account in accounts.items()}
     if any(len(login) > 63 for login in logins.values()):
         raise ValueError("Database login too long")
@@ -223,7 +239,9 @@ def development_plan(
             "connector": {"ip_type": "PRIVATE", "enable_iam_auth": True},
             "databases": databases,
             "revisions": revisions,
-            "administrators": {duty: logins[duty] for duty in admins},
+            "administrator": logins["administrator"],
+            "allow_postgres_creator": allow_creator,
+            "roles": roles,
             "iam_marker": pin["iam_marker"],
             "principals": {duty: logins[duty] for duty in _AUTHORITY},
             "services": {duty: logins[duty] for duty in _SERVICES},

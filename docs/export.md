@@ -8,21 +8,26 @@ release namespace. Store it outside the checkout.
 1. Reserve and freeze the default exploration snapshot in the working
    database with the canonical policy and current scoring version. Commit
    consensus built for that snapshot.
-2. Have a separate provisioner supply an empty database with public connection
-   privileges revoked. Only the trusted owner and loader should have access.
-   Close the provisioner session after `prepare(db)`. Skip `migrate(db)`
-   for this serving target. The loader applies the approved serving revision
-   and loads rows together. Use the default read-committed isolation level
-   for the loader. Verify role memberships, default grants and identity
-   separation independently.
+2. Have a separate provisioner supply an empty database for export.
+   Revoke PUBLIC database and schema privileges. Allow CONNECT only to the
+   database owner and a dedicated loader login. Give the loader CREATE on
+   the database and USAGE and CREATE on the public schema. Close the
+   provisioner session. Verify role memberships, default grants and identity
+   separation independently. The loader applies the approved serving revision
+   and loads rows together at the default read-committed isolation level.
+   Keep the development administrator and serving role off this target.
+   Reader targets from the [development script](../development/README.md#restricted-database-script)
+   are reserved for `restore_and_grant` and cannot serve as export targets.
 3. Call `export_release(working, target, root, snapshot_id)` from
    `prima_cell_kg.export`. The writer reads one repeatable-read view and
    checks the working revision, exact membership, current source eligibility,
    dependencies and recomputed consensus. It reserves a new directory named
    by the SHA-256 of the UTF-8 release ID. A collision stops the export.
 4. Keep the returned snapshot manifest digest in an independent trusted
-   record. After a fresh rights and authority check, reconstruct a separate
-   private copy with `restore_release(new_target, directory, manifest_sha256)`.
+   record. Provision `new_target` as a second empty database with the loader
+   and grants from step 2. After a fresh rights and authority check, call
+   `restore_release(new_target, directory, manifest_sha256)` for that private
+   copy. Use `restore_and_grant` for development reader copies.
    Never obtain the expected digest from the copy being restored.
 5. Before promotion the publisher must call
    `verify_projection(working, target, release)` to compare the pinned files,

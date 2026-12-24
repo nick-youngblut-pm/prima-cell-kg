@@ -18,7 +18,7 @@ from prima_cell_kg.consensus import build_consensus
 from prima_cell_kg.development import development_plan
 from prima_cell_kg.export import export_release
 from prima_cell_kg.images import ContainerImage
-from prima_cell_kg.provision import Target, plan_digest
+from prima_cell_kg.provision import Target, VerifiedPostgres, plan_digest
 from prima_cell_kg.schema import Database, verify_revision
 from prima_cell_kg.schema import Target as History
 from tests import test_export
@@ -59,10 +59,11 @@ def pin(tmp_path: Path) -> Path:
     for value in (
         PROJECT,
         "cloudsqliamserviceaccount",
-        "test-provisioner",
-        "test-working",
-        "test-protected",
-        "test-serving",
+        "test-admin",
+        "app_provisioner",
+        "app_working",
+        "app_protected",
+        "app_serving",
         "w001_base",
         "p001_authority",
         "s000_base",
@@ -82,9 +83,42 @@ def plan(settings: Path, pin: Path) -> dict[str, Any]:
     )
 
 
-def expected_logins(settings: Path, field: str = "accounts") -> dict[str, str]:
-    accounts = tomllib.loads(settings.read_text())[field]
+def expected_logins(settings: Path) -> dict[str, str]:
+    accounts = tomllib.loads(settings.read_text())["accounts"]
     return {duty: f"{account}@{PROJECT}.iam" for duty, account in accounts.items()}
+
+
+def opt_in(pin: Path) -> None:
+    pin.write_text(
+        pin.read_text().replace(
+            "allow_postgres_creator = false", "allow_postgres_creator = true"
+        )
+    )
+
+
+def test_creator_opt_in(settings: Path, pin: Path) -> None:
+    original = pin.read_text()
+    strict = plan(settings, pin)
+    assert strict["sql"]["allow_postgres_creator"] is False
+    pin.write_text(original.replace("allow_postgres_creator = false", ""))
+    assert plan(settings, pin) == strict
+    pin.write_text(original)
+    opt_in(pin)
+    enabled = plan(settings, pin)
+    assert enabled["sql"]["allow_postgres_creator"] is True
+    assert plan_digest(enabled) != plan_digest(strict)
+    for invalid in ('"true"', "1", '"postgres"'):
+        pin.write_text(original.replace("= false", f"= {invalid}"))
+        with pytest.raises(ValueError):
+            plan(settings, pin)
+    pin.write_text(original.replace("cloudsqliamserviceaccount", ""))
+    opt_in(pin)
+    with pytest.raises(ValueError):
+        plan(settings, pin)
+    pin.write_text(original)
+    settings.write_text("allow_postgres_creator = true\n" + settings.read_text())
+    with pytest.raises(ValueError):
+        plan(settings, pin)
 
 
 def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -94,7 +128,7 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert result["service_accounts"] == {
         duty: f"{login}.gserviceaccount.com"
         for duty, login in (
-            expected_logins(settings) | expected_logins(pin, "administrators")
+            expected_logins(settings) | {"administrator": f"test-admin@{PROJECT}.iam"}
         ).items()
     }
     assert result["project"] == PROJECT
@@ -127,6 +161,8 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
             maximum_usd_micros=1,
         )
     database = result["sql"]
+    assert database["administrator"] == f"test-admin@{PROJECT}.iam"
+    assert database["roles"] == tomllib.loads(pin.read_text())["roles"]
     assert database["restores"] == {}
     assert set(database["databases"]) == {"private", "snapshot", "sibling"}
     assert database["services"] == {
@@ -265,8 +301,15 @@ def test_invalid_config(settings: Path, pin: Path, old: str, new: str) -> None:
 @pytest.mark.parametrize(
     ("old", "new"),
     [
-        ("test-provisioner", "test-publisher"),
-        ("test-working", "test-protected"),
+        ("test-admin", "test-publisher"),
+        ("test-admin", ""),
+        ("app_working", "app_protected"),
+        ("app_working", "pg_read_all_data"),
+        ("app_working", "cloudsqlsuperuser"),
+        ("app_serving", "none"),
+        ("app_working", "test-working"),
+        ("app_provisioner", "a" * 64),
+        ("[roles]", "[administrators]"),
         ("p001_authority", "s000_base"),
         ("model-a", "model-b"),
         ("cloudsqliamserviceaccount", "other-marker"),
@@ -295,6 +338,63 @@ def test_independent_inputs(settings: Path, pin: Path) -> None:
         plan(settings, pin)
 
 
+def _owners(
+    root: Database, cleanup: ExitStack, target: Target, config: dict[str, Any]
+) -> Target:
+    """The CI initdb identity is separate from the synthetic postgres login."""
+    creator = root
+    if config["allow_postgres_creator"]:
+        root.execute("CREATE ROLE cloudsqlsuperuser NOLOGIN")
+        cleanup.callback(root.execute, "DROP ROLE cloudsqlsuperuser")
+        root.execute("CREATE ROLE postgres LOGIN CREATEROLE CREATEDB NOSUPERUSER")
+        cleanup.callback(root.execute, "DROP ROLE postgres")
+        root.execute("GRANT cloudsqlsuperuser TO postgres")
+        creator = cleanup.enter_context(
+            psycopg.connect(
+                os.environ["TEST_DATABASE_URL"], user="postgres", autocommit=True
+            )
+        )
+
+        assert creator.execute("SHOW createrole_self_grant").fetchone() == ("",)
+    for duty, name in config["roles"].items():
+        role = sql.Identifier(name)
+        creator.execute(
+            sql.SQL("CREATE ROLE {} NOLOGIN {}").format(
+                role, sql.SQL("CREATEDB" if duty == "provisioner" else "NOCREATEDB")
+            )
+        )
+        cleanup.callback(root.execute, sql.SQL("DROP ROLE {}").format(role))
+        creator.execute(
+            sql.SQL("GRANT {} TO {} WITH INHERIT FALSE, SET TRUE, ADMIN FALSE").format(
+                role, sql.Identifier(config["administrator"])
+            )
+        )
+
+    if creator is root:
+        return target
+    for name in config["roles"].values():
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            creator.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(name)))
+    creator.close()
+
+    def oid(name: str) -> int:
+        row = root.execute(
+            "SELECT oid FROM pg_roles WHERE rolname=%s", (name,)
+        ).fetchone()
+        assert row and isinstance(row[0], int)
+        return row[0]
+
+    evidence = VerifiedPostgres(
+        target.connection_name,
+        target.approved_digest,
+        oid("postgres"),
+        root.info.user,
+        oid(config["administrator"]),
+        {duty: oid(name) for duty, name in config["roles"].items()},
+    )
+    return replace(target, verified_postgres=evidence)
+
+
 @contextmanager
 def _database(
     settings: Path,
@@ -302,6 +402,8 @@ def _database(
     tier: str,
     history: History,
 ) -> Iterator[tuple[Target, Database]]:
+    if os.getenv("GITHUB_ACTIONS") != "true":
+        pytest.skip("Maintenance ACL changes require the disposable CI cluster")
     dsn = os.environ.get("TEST_DATABASE_URL")
     if not dsn:
         pytest.fail("Set TEST_DATABASE_URL or select -m 'not postgres'")
@@ -320,55 +422,49 @@ def _database(
         tier,
     )
     logins = expected_logins(settings)
-    admins = expected_logins(pin, "administrators")
-    creator = admins["provisioner"]
-    owner = admins[history]
-    owners = (
-        [owner] if history == "serving" else [admins["working"], admins["protected"]]
-    )
+    roles = result["sql"]["roles"]
+    administrator = result["sql"]["administrator"]
+    account = sql.Identifier(administrator)
+    owner = sql.Identifier(roles[history])
     with psycopg.connect(dsn, autocommit=True) as root, ExitStack() as cleanup:
         marker = result["sql"]["iam_marker"]
         if marker:
             root.execute("CREATE ROLE cloudsqliamserviceaccount NOLOGIN")
             cleanup.callback(root.execute, "DROP ROLE cloudsqliamserviceaccount")
-        for login in [*logins.values(), creator, *owners]:
-            privileges = (
-                sql.SQL("CREATEDB") if login == creator else sql.SQL("NOCREATEDB")
-            )
-            root.execute(
-                sql.SQL("CREATE ROLE {} LOGIN {}").format(
-                    sql.Identifier(login), privileges
-                )
-            )
-            cleanup.callback(
-                root.execute, sql.SQL("DROP ROLE {}").format(sql.Identifier(login))
-            )
-
+        for login in [*logins.values(), administrator]:
+            role = sql.Identifier(login)
+            root.execute(sql.SQL("CREATE ROLE {} LOGIN").format(role))
+            cleanup.callback(root.execute, sql.SQL("DROP ROLE {}").format(role))
             if marker:
                 root.execute(
-                    sql.SQL("GRANT cloudsqliamserviceaccount TO {}").format(
-                        sql.Identifier(login)
-                    )
+                    sql.SQL("GRANT cloudsqliamserviceaccount TO {}").format(role)
                 )
+        target = _owners(root, cleanup, target, result["sql"])
 
-        # Check the maintenance ACL without persisting server-wide changes.
-        with root.transaction(force_rollback=True):
-            root.execute("REVOKE CONNECT ON DATABASE postgres FROM PUBLIC")
-            root.execute(
-                sql.SQL("GRANT CONNECT ON DATABASE postgres TO {}").format(
-                    sql.Identifier(creator)
-                )
-            )
-            for login in [*logins.values(), creator, *owners]:
-                assert root.execute(
-                    "SELECT has_database_privilege(%s::name, 'postgres', 'CONNECT')",
-                    (login,),
-                ).fetchone() == (login == creator,)
+        # The disposable cluster starts with the stock PUBLIC grants.
+        root.execute("REVOKE ALL ON DATABASE postgres FROM PUBLIC")
+        cleanup.callback(
+            root.execute, "GRANT CONNECT, TEMP ON DATABASE postgres TO PUBLIC"
+        )
+        revoke = sql.SQL("REVOKE CONNECT ON DATABASE postgres FROM {}").format(account)
+        cleanup.callback(root.execute, revoke)
+        root.execute(
+            sql.SQL("GRANT CONNECT ON DATABASE postgres TO {}").format(account)
+        )
+        for login in [*logins.values(), administrator, *roles.values()]:
+            assert root.execute(
+                "SELECT has_database_privilege(%s::name, 'postgres', 'CONNECT')",
+                (login,),
+            ).fetchone() == (login == administrator,)
         with pytest.raises(PermissionError):
             target.create_empty(root)
         with psycopg.connect(
-            dsn, dbname="postgres", user=creator, autocommit=True
+            dsn, dbname="postgres", user=administrator, autocommit=True
         ) as admin:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                admin.execute(
+                    sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name))
+                )
             for bad in (
                 replace(target, effective_project="other-project"),
                 replace(target, resource_project=""),
@@ -387,38 +483,475 @@ def _database(
             creator_target = (
                 replace(target, tier="working") if tier == "authority" else target
             )
+            creator_target.verify_bootstrap(admin, maintenance=True)
+            assert_reset(admin)
             creator_target.create_empty(admin)
             cleanup.callback(
                 root.execute, sql.SQL("DROP DATABASE {}").format(sql.Identifier(name))
             )
-        with psycopg.connect(dsn, dbname=name, user=creator) as db:
+            assert_reset(admin)
+            with pytest.raises(psycopg.errors.DuplicateDatabase):
+                creator_target.create_empty(admin)
+            assert_reset(admin)
+        with (
+            psycopg.connect(dsn, dbname=name, user=administrator) as db,
+            pytest.raises(PermissionError, match="privileges"),
+        ):
+            creator_target.prepare(db)
+        root.execute(revoke)
+        with pytest.raises(
+            psycopg.OperationalError, match="permission denied for database"
+        ):
+            psycopg.connect(dsn, dbname="postgres", user=administrator).close()
+        for role_name in roles.values():
+            with pytest.raises(
+                psycopg.OperationalError, match="not permitted to log in"
+            ):
+                psycopg.connect(dsn, dbname=name, user=role_name).close()
+        with psycopg.connect(dsn, dbname=name, user=administrator) as db:
             with db.transaction(), pytest.raises(ValueError, match="Idle"):
                 target.prepare(db)
+            creator_target.verify_bootstrap(db, maintenance=False)
             creator_target.prepare(db)
-            with pytest.raises(PermissionError):
+            assert_reset(db)
+            with db.transaction():
+                db.execute(sql.SQL("SET ROLE {}").format(owner))
+            with pytest.raises(PermissionError, match="administrator"):
                 target.migrate(db)
-        with psycopg.connect(dsn, dbname=name, user=owner) as db:
+            with db.transaction():
+                db.execute("SET ROLE NONE")
+        with psycopg.connect(dsn, dbname=name, user=administrator) as db:
             for step in (target.migrate, target.grant_authority):
                 with db.transaction(), pytest.raises(ValueError, match="Idle"):
                     step(db)
-            root.execute(
-                sql.SQL("GRANT {} TO {}").format(
-                    sql.Identifier(creator), sql.Identifier(owner)
+            for privilege in (
+                "LOGIN",
+                "CREATEDB",
+                "CREATEROLE",
+                "BYPASSRLS",
+                "REPLICATION",
+            ):
+                root.execute(
+                    sql.SQL("ALTER ROLE {} {}").format(owner, sql.SQL(privilege))
                 )
-            )
-            for step in (target.migrate, target.grant_authority):
-                with pytest.raises(PermissionError):
-                    step(db)
-            root.execute(
-                sql.SQL("REVOKE {} FROM {}").format(
-                    sql.Identifier(creator), sql.Identifier(owner)
+                with pytest.raises(PermissionError, match="attributes"):
+                    target.migrate(db)
+                root.execute(
+                    sql.SQL("ALTER ROLE {} NO{}").format(owner, sql.SQL(privilege))
                 )
-            )
+            if target.verified_postgres:
+                root.execute("SET ROLE postgres")
+            for option in ("INHERIT TRUE", "ADMIN TRUE", "SET FALSE"):
+                root.execute(
+                    sql.SQL("GRANT {} TO {} WITH {}").format(
+                        owner, account, sql.SQL(option)
+                    )
+                )
+                with pytest.raises(PermissionError, match="membership"):
+                    target.migrate(db)
+                root.execute(
+                    sql.SQL(
+                        "GRANT {} TO {} WITH INHERIT FALSE, SET TRUE, ADMIN FALSE"
+                    ).format(owner, account)
+                )
+            root.execute("SET ROLE NONE")
+            for member in (owner, account):
+                root.execute(sql.SQL("GRANT pg_read_all_data TO {}").format(member))
+                with pytest.raises(PermissionError, match="membership"):
+                    target.migrate(db)
+                root.execute(sql.SQL("REVOKE pg_read_all_data FROM {}").format(member))
+            assert_reset(db)
             assert_closed(db, logins)
             yield target, db
 
 
+@pytest.mark.postgres
+@pytest.mark.skipif(os.getenv("GITHUB_ACTIONS") != "true", reason="CI cluster only")
+def test_non_superuser_bootstrap_stays_closed(settings: Path, pin: Path) -> None:
+    """An ordinary role creator retains ADMIN. Do not repair or accept the graph."""
+    dsn = os.environ["TEST_DATABASE_URL"]
+    pin.write_text(pin.read_text().replace("cloudsqliamserviceaccount", ""))
+    result = plan(settings, pin)
+    config = result["sql"]
+    target = Target(
+        settings,
+        pin,
+        plan_digest(result),
+        PROJECT,
+        PROJECT,
+        config["connection_name"],
+        "working",
+    )
+    login = config["administrator"]
+    creator = "test_creator"
+    account = sql.Identifier(login)
+    with psycopg.connect(dsn, autocommit=True) as root, ExitStack() as cleanup:
+        root.execute("CREATE ROLE test_creator LOGIN NOSUPERUSER CREATEROLE CREATEDB")
+        cleanup.callback(root.execute, "DROP ROLE test_creator")
+        root.execute(sql.SQL("CREATE ROLE {} LOGIN").format(account))
+        cleanup.callback(root.execute, sql.SQL("DROP ROLE {}").format(account))
+        with psycopg.connect(dsn, user=creator, autocommit=True) as bootstrap:
+            for duty, name in config["roles"].items():
+                role = sql.Identifier(name)
+                bootstrap.execute(
+                    sql.SQL("CREATE ROLE {} NOLOGIN {}").format(
+                        role,
+                        sql.SQL("CREATEDB" if duty == "provisioner" else "NOCREATEDB"),
+                    )
+                )
+                cleanup.callback(root.execute, sql.SQL("DROP ROLE {}").format(role))
+                bootstrap.execute(
+                    sql.SQL(
+                        "GRANT {} TO {} WITH INHERIT FALSE, SET TRUE, ADMIN FALSE"
+                    ).format(role, account)
+                )
+
+        root.execute("REVOKE ALL ON DATABASE postgres FROM PUBLIC")
+        cleanup.callback(
+            root.execute, "GRANT CONNECT, TEMP ON DATABASE postgres TO PUBLIC"
+        )
+        root.execute(
+            sql.SQL("GRANT CONNECT ON DATABASE postgres TO {}").format(account)
+        )
+        cleanup.callback(
+            root.execute,
+            sql.SQL("REVOKE CONNECT ON DATABASE postgres FROM {}").format(account),
+        )
+
+        memberships = """SELECT g.rolname, r.rolname, m.admin_option, m.inherit_option, m.set_option,
+                                pg_get_userbyid(m.grantor)
+                         FROM pg_auth_members m JOIN pg_roles g ON g.oid=m.roleid
+                         JOIN pg_roles r ON r.oid=m.member WHERE g.rolname=ANY(%s)"""
+        owners = list(config["roles"].values())
+        before = sorted(root.execute(memberships, (owners,)).fetchall())
+        assert before == sorted(
+            row
+            for role in owners
+            for row in (
+                (role, creator, True, False, False, root.info.user),
+                (role, login, False, False, True, creator),
+            )
+        )
+        with psycopg.connect(dsn, user=login, autocommit=True) as admin:
+            with pytest.raises(PermissionError, match="owner membership"):
+                target.create_empty(admin)
+            assert_reset(admin)
+        assert sorted(root.execute(memberships, (owners,)).fetchall()) == before
+        assert (
+            root.execute(
+                "SELECT FROM pg_database WHERE datname=%s",
+                (config["databases"]["private"],),
+            ).fetchone()
+            is None
+        )
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(os.getenv("GITHUB_ACTIONS") != "true", reason="CI cluster only")
+def test_creator_exception_before_creation(
+    settings: Path, pin: Path, creator_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject drift on either grant before switching roles or creating anything."""
+    monkeypatch.setenv("TEST_DATABASE_URL", creator_dsn)
+    dsn = creator_dsn
+    strict = pin.read_text()
+    opt_in(pin)
+    enabled = pin.read_text()
+    result = plan(settings, pin)
+    config = result["sql"]
+    target = Target(
+        settings,
+        pin,
+        plan_digest(result),
+        PROJECT,
+        PROJECT,
+        config["connection_name"],
+        "working",
+    )
+    login = config["administrator"]
+    account = sql.Identifier(login)
+    with psycopg.connect(dsn, autocommit=True) as root, ExitStack() as cleanup:
+        root.execute("CREATE ROLE cloudsqliamserviceaccount NOLOGIN")
+        cleanup.callback(root.execute, "DROP ROLE cloudsqliamserviceaccount")
+        root.execute(sql.SQL("CREATE ROLE {} LOGIN").format(account))
+        cleanup.callback(root.execute, sql.SQL("DROP ROLE {}").format(account))
+        root.execute(sql.SQL("GRANT cloudsqliamserviceaccount TO {}").format(account))
+        target = _owners(root, cleanup, target, config)
+        record = target.verified_postgres
+        assert record is not None
+        root.execute("REVOKE ALL ON DATABASE postgres FROM PUBLIC")
+        cleanup.callback(
+            root.execute, "GRANT CONNECT,TEMP ON DATABASE postgres TO PUBLIC"
+        )
+        root.execute(
+            sql.SQL("GRANT CONNECT ON DATABASE postgres TO {}").format(account)
+        )
+        cleanup.callback(
+            root.execute,
+            sql.SQL("REVOKE CONNECT ON DATABASE postgres FROM {}").format(account),
+        )
+        db = cleanup.enter_context(psycopg.connect(dsn, user=login, autocommit=True))
+        target.verify_bootstrap(db, maintenance=True)
+
+        def refused(attempt: Target = target) -> None:
+            snapshot = "SELECT * FROM pg_auth_members ORDER BY oid"
+            before = root.execute(snapshot).fetchall()
+            with pytest.raises(PermissionError):
+                attempt.create_empty(db)
+            assert_reset(db)
+            assert root.execute(snapshot).fetchall() == before
+            assert (
+                root.execute(
+                    "SELECT FROM pg_database WHERE datname=%s",
+                    (config["databases"]["private"],),
+                ).fetchone()
+                is None
+            )
+
+        original_ids = dict(record.role_oids)
+        saved = replace(record, role_oids=original_ids)
+        original_ids.clear()
+        assert saved == record
+        for bad in (
+            None,
+            replace(record, connection_name="other"),
+            replace(record, approved_digest="other"),
+            replace(record, postgres_oid=10),
+            replace(record, bootstrap_name="postgres"),
+            replace(record, administrator_oid=record.postgres_oid),
+            replace(record, role_oids={}),
+            replace(record, role_oids=dict(record.role_oids) | {"extra": 123}),
+            replace(
+                record,
+                role_oids=dict(record.role_oids)
+                | {"working": record.role_oids["protected"]},
+            ),
+        ):
+            refused(replace(target, verified_postgres=bad))
+        pin.write_text(strict)
+        default = replace(target, approved_digest=plan_digest(plan(settings, pin)))
+        refused(default)
+        refused(replace(default, verified_postgres=None))
+        pin.write_text(enabled)
+
+        for drift, restore in (
+            (
+                "ALTER ROLE cloudsqlsuperuser LOGIN",
+                "ALTER ROLE cloudsqlsuperuser NOLOGIN",
+            ),
+            (
+                "ALTER ROLE cloudsqlsuperuser CREATEDB",
+                "ALTER ROLE cloudsqlsuperuser NOCREATEDB",
+            ),
+            (
+                "ALTER ROLE cloudsqlsuperuser CREATEROLE",
+                "ALTER ROLE cloudsqlsuperuser NOCREATEROLE",
+            ),
+            ("ALTER ROLE postgres NOCREATEROLE", "ALTER ROLE postgres CREATEROLE"),
+            ("ALTER ROLE postgres SUPERUSER", "ALTER ROLE postgres NOSUPERUSER"),
+            (
+                "ALTER ROLE postgres RENAME TO other_creator",
+                "ALTER ROLE other_creator RENAME TO postgres",
+            ),
+            (
+                "GRANT app_working TO postgres WITH SET TRUE",
+                "GRANT app_working TO postgres WITH SET FALSE",
+            ),
+            (
+                "GRANT app_serving TO postgres WITH INHERIT TRUE",
+                "GRANT app_serving TO postgres WITH INHERIT FALSE",
+            ),
+            (
+                "GRANT pg_read_all_data TO postgres",
+                "REVOKE pg_read_all_data FROM postgres",
+            ),
+            (
+                "GRANT cloudsqlsuperuser TO postgres WITH ADMIN TRUE",
+                "GRANT cloudsqlsuperuser TO postgres WITH ADMIN FALSE",
+            ),
+            ("GRANT postgres TO {}", "REVOKE postgres FROM {}"),
+            (
+                "GRANT pg_read_all_data TO cloudsqlsuperuser",
+                "REVOKE pg_read_all_data FROM cloudsqlsuperuser",
+            ),
+            (
+                "GRANT cloudsqliamserviceaccount TO {} WITH SET FALSE",
+                "GRANT cloudsqliamserviceaccount TO {} WITH SET TRUE",
+            ),
+            (
+                "GRANT cloudsqliamserviceaccount TO {} WITH INHERIT FALSE",
+                "GRANT cloudsqliamserviceaccount TO {} WITH INHERIT TRUE",
+            ),
+            (
+                "GRANT cloudsqliamserviceaccount TO {} WITH ADMIN TRUE",
+                "GRANT cloudsqliamserviceaccount TO {} WITH ADMIN FALSE",
+            ),
+        ):
+            root.execute(sql.SQL(drift).format(account))
+            refused()
+            root.execute(sql.SQL(restore).format(account))
+
+        # ADMIN lets the creator regrant, including to itself. These are extra
+        # memberships under a different grantor, not edits to the bootstrap row.
+        root.execute("CREATE ROLE extra_workload LOGIN")
+        cleanup.callback(root.execute, "DROP ROLE extra_workload")
+        for grant, revoke in (
+            (
+                "GRANT app_working TO postgres WITH SET TRUE, INHERIT FALSE, ADMIN FALSE",
+                "REVOKE app_working FROM postgres",
+            ),
+            (
+                "GRANT app_serving TO extra_workload",
+                "REVOKE app_serving FROM extra_workload",
+            ),
+        ):
+            root.execute("SET ROLE postgres")
+            root.execute(grant)
+            root.execute("SET ROLE NONE")
+            refused()
+            root.execute("SET ROLE postgres")
+            root.execute(revoke)
+            root.execute("SET ROLE NONE")
+            target.verify_bootstrap(db, maintenance=True)
+
+        # An unauthorized ADMIN capability also makes an unrelated grant possible.
+        root.execute("CREATE ROLE extra_group NOLOGIN")
+        cleanup.callback(root.execute, "DROP ROLE extra_group")
+        for issuer in (account, sql.Identifier("app_working")):
+            root.execute(
+                sql.SQL("GRANT extra_group TO {} WITH ADMIN TRUE").format(issuer)
+            )
+            root.execute(sql.SQL("SET ROLE {}").format(issuer))
+            root.execute("GRANT extra_group TO extra_workload")
+            root.execute("SET ROLE NONE")
+            refused()
+            root.execute(sql.SQL("REVOKE extra_group FROM {} CASCADE").format(issuer))
+            target.verify_bootstrap(db, maintenance=True)
+
+        # Replace just the grantor, keeping the member and all flags identical.
+        root.execute("CREATE ROLE marker_manager NOLOGIN")
+        cleanup.callback(root.execute, "DROP ROLE marker_manager")
+        root.execute(
+            "GRANT cloudsqliamserviceaccount TO marker_manager WITH ADMIN TRUE"
+        )
+        root.execute(
+            sql.SQL("REVOKE cloudsqliamserviceaccount FROM {}").format(account)
+        )
+        root.execute("SET ROLE marker_manager")
+        root.execute(sql.SQL("GRANT cloudsqliamserviceaccount TO {}").format(account))
+        root.execute("SET ROLE NONE")
+        refused()
+        root.execute("SET ROLE marker_manager")
+        root.execute(
+            sql.SQL("REVOKE cloudsqliamserviceaccount FROM {}").format(account)
+        )
+        root.execute("SET ROLE NONE")
+        root.execute(sql.SQL("GRANT cloudsqliamserviceaccount TO {}").format(account))
+        target.verify_bootstrap(db, maintenance=True)
+
+        root.execute("SET ROLE postgres")
+        root.execute(sql.SQL("REVOKE app_working FROM {}").format(account))
+        root.execute("SET ROLE NONE")
+        refused()
+        root.execute(
+            sql.SQL(
+                "GRANT app_working TO {} WITH INHERIT FALSE, SET TRUE, ADMIN FALSE"
+            ).format(account)
+        )
+        refused()
+        # A valid delegated row depends on creator ADMIN. PostgreSQL rejects
+        # its removal before our verifier can observe that isolated mutation.
+        root.execute(sql.SQL("REVOKE app_working FROM {}").format(account))
+        root.execute("SET ROLE postgres")
+        root.execute(
+            sql.SQL(
+                "GRANT app_working TO {} WITH INHERIT FALSE, SET TRUE, ADMIN FALSE"
+            ).format(account)
+        )
+        root.execute("SET ROLE NONE")
+        target.verify_bootstrap(db, maintenance=True)
+        with pytest.raises(psycopg.errors.DependentObjectsStillExist):
+            root.execute("REVOKE ADMIN OPTION FOR app_working FROM postgres RESTRICT")
+        target.verify_bootstrap(db, maintenance=True)
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(os.getenv("GITHUB_ACTIONS") != "true", reason="CI cluster only")
+def test_admin_drift_and_unverifiable_reset(settings: Path, pin: Path) -> None:
+    dsn = os.environ["TEST_DATABASE_URL"]
+    with (
+        _database(settings, pin, "working", "working") as (target, db),
+        psycopg.connect(dsn, autocommit=True) as root,
+    ):
+        admin = sql.Identifier(db.info.user)
+        for role, flag, undo in (
+            (admin, "CREATEDB", "NOCREATEDB"),
+            (admin, "CREATEROLE", "NOCREATEROLE"),
+            (sql.Identifier("app_provisioner"), "NOCREATEDB", "CREATEDB"),
+        ):
+            root.execute(sql.SQL("ALTER ROLE {} {}").format(role, sql.SQL(flag)))
+            with pytest.raises(PermissionError, match="attributes"):
+                target.migrate(db)
+            root.execute(sql.SQL("ALTER ROLE {} {}").format(role, sql.SQL(undo)))
+        database = sql.Identifier(db.info.dbname)
+        root.execute(sql.SQL("GRANT TEMP ON DATABASE {} TO {}").format(database, admin))
+        with pytest.raises(PermissionError, match="privileges"):
+            target.migrate(db)
+        root.execute(
+            sql.SQL("REVOKE TEMP ON DATABASE {} FROM {}").format(database, admin)
+        )
+        other = sql.Identifier("test_" + uuid4().hex)
+        root.execute(sql.SQL("CREATE DATABASE {} OWNER {}").format(other, admin))
+        try:
+            with pytest.raises(PermissionError, match="privileges"):
+                target.migrate(db)
+        finally:
+            root.execute(sql.SQL("DROP DATABASE {}").format(other))
+
+        for peer in (db.info.user, root.info.user):
+            with (
+                psycopg.connect(dsn, dbname=db.info.dbname, user=peer),
+                pytest.raises(PermissionError, match="closed"),
+            ):
+                target.migrate(db)
+            assert_reset(db)
+        workload = sql.Identifier(expected_logins(settings)["reader"])
+        root.execute(
+            sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(database, workload)
+        )
+        with pytest.raises(PermissionError, match="closed"):
+            target.migrate(db)
+        root.execute(
+            sql.SQL("REVOKE CREATE ON DATABASE {} FROM {}").format(database, workload)
+        )
+        assert target.migrate(db) == "w001_base"
+        assert_reset(db)
+
+        for fail in (True, False):
+            with psycopg.connect(
+                dsn, dbname=db.info.dbname, user=db.info.user
+            ) as selected:
+                with (
+                    pytest.raises(ValueError, match="Idle"),
+                    target._selected(selected, across_transactions=True),
+                ):
+                    selected.execute("SELECT 1")
+                    if fail:
+                        raise RuntimeError("interrupted load")
+                assert selected.closed
+
+
+def assert_reset(db: Database) -> None:
+    assert db.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+    with db.transaction():
+        assert db.execute("SELECT session_user, current_user").fetchone() == (
+            db.info.user,
+            db.info.user,
+        )
+
+
 def assert_closed(db: Database, logins: dict[str, str]) -> None:
+    assert_reset(db)
     with db.transaction():
         for login in logins.values():
             assert db.execute(
@@ -447,6 +980,12 @@ def test_migration_grants(settings: Path, pin: Path, tier: str, revision: str) -
     with _database(settings, pin, tier, history) as (target, db):
         assert target.migrate(db) == revision
         assert target.migrate(db) == revision
+        assert_reset(db)
+        with db.transaction():
+            assert db.execute(
+                "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relname=%s",
+                ("alembic_" + history,),
+            ).fetchone() == (plan(settings, pin)["sql"]["roles"][history],)
         with pytest.raises(ValueError, match="authority"):
             target.grant_authority(db)
         assert_closed(db, logins)
@@ -528,6 +1067,25 @@ def check_access(
                         "SELECT * FROM projection.reporting",
                     ]
                 )
+            for role in (
+                "app_provisioner",
+                "app_working",
+                "app_protected",
+                "app_serving",
+                db.info.user,
+                *(
+                    ["postgres"]
+                    if reader.execute(
+                        "SELECT 1 FROM pg_roles WHERE rolname='postgres'"
+                    ).fetchone()
+                    else []
+                ),
+            ):
+                with (
+                    pytest.raises(psycopg.errors.InsufficientPrivilege),
+                    reader.transaction(),
+                ):
+                    reader.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
             for query in denied:
                 with (
                     pytest.raises(psycopg.errors.InsufficientPrivilege),
@@ -547,6 +1105,7 @@ def test_restore_grants(
     tmp_path: Path,
     tier: str,
     reader: str,
+    creator_dsn: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     test_export._freeze(graph)
@@ -554,6 +1113,9 @@ def test_restore_grants(
     with test_export._closed_database() as source:
         release = export_release(graph, source, tmp_path, "example")
     graph.close()
+    if tier == "sibling":
+        monkeypatch.setenv("TEST_DATABASE_URL", creator_dsn)
+        opt_in(pin)
     logins = expected_logins(settings)
     pin.write_text(
         pin.read_text()
@@ -590,18 +1152,32 @@ def test_restore_grants(
             with pytest.raises(ValueError, match="Unapproved"):
                 target.restore_and_grant(db, release.directory)
             wrong = replace(target, approved_digest=plan_digest(plan(settings, pin)))
+            if target.verified_postgres:
+                wrong = replace(
+                    wrong,
+                    verified_postgres=replace(
+                        target.verified_postgres, approved_digest=wrong.approved_digest
+                    ),
+                )
             with pytest.raises(ValueError):
                 wrong.restore_and_grant(db, release.directory)
             assert_closed(db, logins)
         pin.write_text(original)
         assert target.restore_and_grant(db, release.directory) == "s001_projection"
+        assert_reset(db)
+        with db.transaction():
+            assert (
+                db.execute("""SELECT has_database_privilege('app_serving',current_database(),'CREATE'),
+                has_schema_privilege('app_serving','public','CREATE')""").fetchone()
+                == (False, False)
+            )
         check_access(db, logins, "serving", "s001_projection", {reader})
         with pytest.raises(PermissionError, match="closed"):
             target.restore_and_grant(db, release.directory)
 
     # An unexpected default grant must leave even a successfully loaded copy closed.
     with _database(settings, pin, tier, "serving") as (target, db):
-        with db.transaction():
+        with target._selected(db):
             db.execute(
                 sql.SQL("ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO {}").format(
                     sql.Identifier(logins[reader])
@@ -610,13 +1186,20 @@ def test_restore_grants(
         with pytest.raises(PermissionError, match="projection"):
             target.restore_and_grant(db, release.directory)
         assert_closed(db, logins)
-        with pytest.raises(RuntimeError, match="empty"):
+        with pytest.raises(PermissionError, match="closed"):
             target.restore_and_grant(db, release.directory)
 
     restore = export.restore_release
 
-    def corrupt(db: Database, path: Path, digest: str) -> export.VerifiedRelease:
-        loaded = restore(db, path, digest)
+    def corrupt(
+        db: Database, path: Path, digest: str, *, _administrator: str
+    ) -> export.VerifiedRelease:
+        with db.transaction():
+            assert db.execute("SELECT session_user, current_user").fetchone() == (
+                _administrator,
+                "app_serving",
+            )
+        loaded = restore(db, path, digest, _administrator=_administrator)
         with db.transaction():
             db.execute("UPDATE projection.evidence SET locator='changed'")
         return loaded

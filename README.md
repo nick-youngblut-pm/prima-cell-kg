@@ -28,9 +28,12 @@ uv run --locked pytest -m 'not postgres'
 
 ## PostgreSQL checks
 
-The [protected accounting](docs/authority.md) role tests create separate logins
-and a database. They run only in GitHub Actions. A local pass skips those
-checks and does not validate the ledger.
+The [protected accounting](docs/authority.md), private database, development
+provisioning and restore grant tests run only in GitHub Actions. A local
+pass skips ledger, role selection, maintenance access and reader grant
+checks. The [development bootstrap](development/README.md#restricted-database-script)
+requires independent Cloud SQL verification even if both synthetic
+bootstrap modes pass.
 
 Use a disposable local database only. Tests may change schema and roles.
 On an isolated development machine with Docker, start PostgreSQL 16 and
@@ -90,11 +93,13 @@ verify_revision(connection, "working", revision)
   revision table in `public` by default. A custom rights ledger tracks its own
   working revision in its selected namespace. For [development](development/README.md),
   co-locate working and [protected](docs/authority.md) histories in one fresh
-  private database under separate owners and independent administration.
+  private database under separate NOLOGIN owners. One development
+  administrator can select all four roles.
   Live accounting still requires independent authorization and verification.
   Use an empty, separate database for serving. Its reader only
   checks compatibility. Never run migrations from a reader.
-- Only a designated administrator runs the protected history. Supply
+- Only a designated administrator runs the protected history. Outside the
+  restricted development script, supply
   `protected_admin` from independent configuration. The helper requires
   matching session and current roles. Restrict PostgreSQL creation rights,
   table ownership and migration access separately. Keep the search path and
