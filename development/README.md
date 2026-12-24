@@ -113,6 +113,10 @@ contents, service keys or static database passwords in configuration or logs.
   marker without ADMIN option. Only the administrator gets the four
   additional memberships below. Reject inverse grants, onward memberships,
   administrative attributes and object dependencies of the marker.
+  The opt-in checks the administrator's marker grantor and all three
+  flags before each role switch. For strict administration and for workloads
+  under either policy, the script leaves marker grantor, SET and INHERIT
+  verification to the operator. Record these checks separately.
   Keep deployment on hold if the provider requires incompatible access.
   Never modify a system role. Audit effective rights independently, including
   PUBLIC access on all databases. The script cannot repair existing grants.
@@ -193,10 +197,49 @@ owners as role, member or grantor. The opt-in expects exactly ten rows.
 Bootstrap means the distinct superuser at [PostgreSQL 16 OID 10](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/include/catalog/pg_authid.dat)
 with its independently verified name. Assume both provider groups have
 NOLOGIN, no elevated role attributes and no onward memberships. Check
-the IAM marker restrictions above. These grantors, flags, provider roles
+the IAM marker restrictions above. [Google's documentation](https://docs.cloud.google.com/sql/docs/postgres/users)
+associates LOGIN, CREATEDB and CREATEROLE with `cloudsqlsuperuser`
+membership. Verify where these attributes reside before relying on this
+policy. Elevated attributes on the group itself block setup.
+These grantors, flags, provider roles
 and catalog visibility are **unverified Cloud SQL assumptions**. Hold on
 any discrepancy, missing record or inability to inspect. Never modify
 provider roles or infer actual grants from the configuration.
+
+**Before creating roles under the opt-in**, obtain separate approval and
+authenticate the creator and instance independently. In that creator
+session check the following read-only inventory, substituting the approved
+login and role names. Record the results privately.
+
+```sql
+SHOW createrole_self_grant;
+SELECT oid, rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
+       rolreplication, rolbypassrls
+FROM pg_catalog.pg_roles
+WHERE oid = 10 OR rolname IN (
+    'postgres', 'test-admin@example-test.iam', 'cloudsqlsuperuser',
+    'cloudsqliamserviceaccount', 'app_provisioner', 'app_working',
+    'app_protected', 'app_serving'
+);
+WITH actors AS (
+    SELECT oid FROM pg_catalog.pg_roles
+    WHERE rolname IN ('postgres', 'test-admin@example-test.iam')
+)
+SELECT g.rolname, r.rolname, m.grantor, m.admin_option, m.set_option, m.inherit_option
+FROM pg_catalog.pg_auth_members m
+JOIN pg_catalog.pg_roles g ON g.oid = m.roleid
+JOIN pg_catalog.pg_roles r ON r.oid = m.member
+WHERE m.roleid IN (SELECT oid FROM actors) OR m.member IN (SELECT oid FROM actors)
+   OR m.grantor IN (SELECT oid FROM actors)
+   OR r.rolname IN ('cloudsqlsuperuser', 'cloudsqliamserviceaccount');
+```
+
+Require exactly the five expected identities, no existing owner roles,
+and only the last two rows of the table above. Verify the attributes
+of each group separately from its login. Stop if
+[`createrole_self_grant`](https://www.postgresql.org/docs/16/runtime-config-client.html#GUC-CREATEROLE-SELF-GRANT)
+is unavailable or nonempty. It can add a self-grant alongside the automatic
+ADMIN membership. Recheck in the same session immediately before creation.
 
 **Synthetic illustration.** Only the provisioner has CREATEDB among
 the four owners. The administrative login and the working, protected and
@@ -225,6 +268,10 @@ the approved change record. Confirm the grants came from that built-in
 creator, with no role replacement or intervening regrant. Names and current
 catalog rows alone cannot prove this history. Keep authenticated evidence
 and independent signoffs outside the launcher and checkout.
+The verifier compares all flags. In the disposable PostgreSQL 16 test,
+revoking creator ADMIN with RESTRICT fails while its delegated grant
+exists. CASCADE would remove that grant too. This tests the dependency
+but cannot demonstrate a rejection with only the ADMIN flag changed.
 
 For the opt-in only, the trusted launcher supplies a fresh
 `verified_postgres` argument to `Target` on each call. Use
@@ -343,15 +390,20 @@ step, target, time and result in restricted audit evidence.
 
 **End every access window**, including after preparation alone, either
 grant step or any failure. Close administrator sessions and the proxy.
+For the opt-in, also close built-in `postgres` sessions and end temporary
+creator access. Disable the access path or rotate the creator credential
+under the approved procedure and verify the previous access fails.
 Have the authorized operator withdraw temporary impersonation, instance
 connection and IAM database login permissions. Verify that new connections
 and impersonation fail. Have the authorized operator check
-`pg_stat_activity` across the entire instance for the administrative
-login, drain or terminate remaining sessions under the approved procedure
-and record a verified zero count. Hold if visibility or termination
-authority is insufficient. Preserve the target CONNECT and four PostgreSQL
-memberships required by later steps. Maintenance CONNECT must already be
-revoked. For another approved window, independently verify unchanged grants
+`pg_stat_activity` across the entire instance for the administrator and,
+under the opt-in, the creator. Drain or terminate remaining sessions under
+the approved procedure and record a verified zero count per login. Hold if
+visibility or termination authority is insufficient. Preserve target
+CONNECT and recheck all memberships against the approved record, including
+the marker when pinned and all ten rows under the opt-in. Hold on any
+drift. Maintenance CONNECT must already be revoked. For another approved
+window, independently verify unchanged grants
 and restore only the temporary external permissions for that window.
 
 Record each committed revision and serving generation privately. Verify

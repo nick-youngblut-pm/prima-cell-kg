@@ -1,13 +1,11 @@
 """Private configuration contract using only synthetic inputs."""
 
 import os
-import subprocess
 import tomllib
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
-from time import monotonic, sleep
 from typing import Any
 from uuid import uuid4
 
@@ -340,54 +338,6 @@ def test_independent_inputs(settings: Path, pin: Path) -> None:
         plan(settings, pin)
 
 
-@pytest.fixture(scope="session")
-def creator_dsn() -> Iterator[str]:
-    """The normal CI cluster names its superuser postgres. Leave it untouched."""
-    if os.getenv("GITHUB_ACTIONS") != "true":
-        pytest.skip("CI cluster only")
-    image = "postgres@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa"
-    container = subprocess.check_output(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "-d",
-            "--pull=never",
-            "--log-driver=none",
-            "-p",
-            "127.0.0.1::5432",
-            "-e",
-            "POSTGRES_HOST_AUTH_METHOD=trust",
-            "-e",
-            "POSTGRES_USER=ci_bootstrap",
-            "-e",
-            "POSTGRES_DB=postgres",
-            image,
-        ],
-        text=True,
-    ).strip()
-    try:
-        addr = subprocess.check_output(
-            ["docker", "port", container, "5432/tcp"], text=True
-        ).strip()
-        assert addr.startswith("127.0.0.1:")
-        dsn = f"postgresql://ci_bootstrap@{addr}/postgres"
-        deadline = monotonic() + 60
-        while True:
-            try:
-                with psycopg.connect(dsn, connect_timeout=2):
-                    break
-            except psycopg.OperationalError:
-                if monotonic() >= deadline:
-                    raise
-                sleep(0.5)
-        yield dsn
-    finally:
-        subprocess.run(
-            ["docker", "stop", container], check=True, stdout=subprocess.DEVNULL
-        )
-
-
 def _owners(
     root: Database, cleanup: ExitStack, target: Target, config: dict[str, Any]
 ) -> Target:
@@ -405,6 +355,7 @@ def _owners(
             )
         )
 
+        assert creator.execute("SHOW createrole_self_grant").fetchone() == ("",)
     for duty, name in config["roles"].items():
         role = sql.Identifier(name)
         creator.execute(
@@ -757,6 +708,10 @@ def test_creator_exception_before_creation(
                 is None
             )
 
+        original_ids = dict(record.role_oids)
+        saved = replace(record, role_oids=original_ids)
+        original_ids.clear()
+        assert saved == record
         for bad in (
             None,
             replace(record, connection_name="other"),
@@ -765,10 +720,11 @@ def test_creator_exception_before_creation(
             replace(record, bootstrap_name="postgres"),
             replace(record, administrator_oid=record.postgres_oid),
             replace(record, role_oids={}),
-            replace(record, role_oids=record.role_oids | {"extra": 123}),
+            replace(record, role_oids=dict(record.role_oids) | {"extra": 123}),
             replace(
                 record,
-                role_oids=record.role_oids | {"working": record.role_oids["protected"]},
+                role_oids=dict(record.role_oids)
+                | {"working": record.role_oids["protected"]},
             ),
         ):
             refused(replace(target, verified_postgres=bad))
@@ -779,6 +735,18 @@ def test_creator_exception_before_creation(
         pin.write_text(enabled)
 
         for drift, restore in (
+            (
+                "ALTER ROLE cloudsqlsuperuser LOGIN",
+                "ALTER ROLE cloudsqlsuperuser NOLOGIN",
+            ),
+            (
+                "ALTER ROLE cloudsqlsuperuser CREATEDB",
+                "ALTER ROLE cloudsqlsuperuser NOCREATEDB",
+            ),
+            (
+                "ALTER ROLE cloudsqlsuperuser CREATEROLE",
+                "ALTER ROLE cloudsqlsuperuser NOCREATEROLE",
+            ),
             ("ALTER ROLE postgres NOCREATEROLE", "ALTER ROLE postgres CREATEROLE"),
             ("ALTER ROLE postgres SUPERUSER", "ALTER ROLE postgres NOSUPERUSER"),
             (
@@ -823,6 +791,43 @@ def test_creator_exception_before_creation(
             refused()
             root.execute(sql.SQL(restore).format(account))
 
+        # ADMIN lets the creator regrant, including to itself. These are extra
+        # memberships under a different grantor, not edits to the bootstrap row.
+        root.execute("CREATE ROLE extra_workload LOGIN")
+        cleanup.callback(root.execute, "DROP ROLE extra_workload")
+        for grant, revoke in (
+            (
+                "GRANT app_working TO postgres WITH SET TRUE, INHERIT FALSE, ADMIN FALSE",
+                "REVOKE app_working FROM postgres",
+            ),
+            (
+                "GRANT app_serving TO extra_workload",
+                "REVOKE app_serving FROM extra_workload",
+            ),
+        ):
+            root.execute("SET ROLE postgres")
+            root.execute(grant)
+            root.execute("SET ROLE NONE")
+            refused()
+            root.execute("SET ROLE postgres")
+            root.execute(revoke)
+            root.execute("SET ROLE NONE")
+            target.verify_bootstrap(db, maintenance=True)
+
+        # An unauthorized ADMIN capability also makes an unrelated grant possible.
+        root.execute("CREATE ROLE extra_group NOLOGIN")
+        cleanup.callback(root.execute, "DROP ROLE extra_group")
+        for issuer in (account, sql.Identifier("app_working")):
+            root.execute(
+                sql.SQL("GRANT extra_group TO {} WITH ADMIN TRUE").format(issuer)
+            )
+            root.execute(sql.SQL("SET ROLE {}").format(issuer))
+            root.execute("GRANT extra_group TO extra_workload")
+            root.execute("SET ROLE NONE")
+            refused()
+            root.execute(sql.SQL("REVOKE extra_group FROM {} CASCADE").format(issuer))
+            target.verify_bootstrap(db, maintenance=True)
+
         # Replace just the grantor, keeping the member and all flags identical.
         root.execute("CREATE ROLE marker_manager NOLOGIN")
         cleanup.callback(root.execute, "DROP ROLE marker_manager")
@@ -854,8 +859,20 @@ def test_creator_exception_before_creation(
             ).format(account)
         )
         refused()
-        root.execute("GRANT app_working TO postgres WITH ADMIN FALSE")
-        refused()
+        # A valid delegated row depends on creator ADMIN. PostgreSQL rejects
+        # its removal before our verifier can observe that isolated mutation.
+        root.execute(sql.SQL("REVOKE app_working FROM {}").format(account))
+        root.execute("SET ROLE postgres")
+        root.execute(
+            sql.SQL(
+                "GRANT app_working TO {} WITH INHERIT FALSE, SET TRUE, ADMIN FALSE"
+            ).format(account)
+        )
+        root.execute("SET ROLE NONE")
+        target.verify_bootstrap(db, maintenance=True)
+        with pytest.raises(psycopg.errors.DependentObjectsStillExist):
+            root.execute("REVOKE ADMIN OPTION FOR app_working FROM postgres RESTRICT")
+        target.verify_bootstrap(db, maintenance=True)
 
 
 @pytest.mark.postgres

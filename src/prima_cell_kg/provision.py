@@ -2,11 +2,12 @@
 
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Literal
 
 import psycopg
 from psycopg import sql
@@ -46,7 +47,15 @@ class VerifiedPostgres:
     postgres_oid: int
     bootstrap_name: str
     administrator_oid: int
-    role_oids: dict[str, int]
+    role_oids: Mapping[str, int]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.role_oids, Mapping):
+            raise TypeError("Expected owner OID mapping")
+        object.__setattr__(self, "role_oids", MappingProxyType(dict(self.role_oids)))
+
+
+_Step = Literal["bootstrap", "migrate", "stage", "enroll", "grant", "restore"]
 
 
 @dataclass(frozen=True)
@@ -86,7 +95,6 @@ class Target:
                 not isinstance(evidence, VerifiedPostgres)
                 or evidence.connection_name != self.connection_name
                 or evidence.approved_digest != self.approved_digest
-                or not isinstance(evidence.role_oids, dict)
                 or evidence.role_oids.keys() != config["roles"].keys()
             ):
                 raise PermissionError("Verified postgres creator records required")
@@ -112,11 +120,35 @@ class Target:
             db.execute("SET TRANSACTION READ ONLY")
             self._preflight(db, config, maintenance)
 
+    def _check_step(self, step: _Step, config: dict[str, Any]) -> None:
+        """Reject the wrong tier, revisions or restore before selecting an owner."""
+        revisions = config["revisions"]
+        if step == "bootstrap" and self.tier == "authority":
+            raise ValueError("Bootstrap the private database once through working")
+        if step == "migrate" and HISTORIES[self.tier] == "serving":
+            raise ValueError("Only the restore loader may migrate serving")
+        if step == "stage" and (
+            self.tier != "working" or revisions["working"] != WORKING
+        ):
+            raise ValueError("Unsupported working target")
+        if step in ("enroll", "grant") and (
+            self.tier != "authority"
+            or revisions["protected"] != PROTECTED
+            or (step == "grant" and revisions["working"] != WORKING)
+        ):
+            raise ValueError("Unsupported authority target")
+        if step == "restore":
+            from prima_cell_kg.export import SERVING
+
+            if not config["restores"].get(self.tier) or revisions["serving"] != SERVING:
+                raise ValueError("Approved serving restore required")
+
     @contextmanager
     def _selected(
         self,
         db: Database,
         *,
+        step: _Step | None = None,
         provisioner: bool = False,
         maintenance: bool = False,
         across_transactions: bool = False,
@@ -130,6 +162,8 @@ class Target:
         try:
             with db.transaction():
                 database = self._preflight(db, config, maintenance)
+                if step is not None:
+                    self._check_step(step, config)
                 command = "SET ROLE {}" if across_transactions else "SET LOCAL ROLE {}"
                 db.execute(sql.SQL(command).format(sql.Identifier(role)))
                 switched = True
@@ -154,13 +188,15 @@ class Target:
         if not admin.autocommit:
             raise ValueError("Idle autocommit session required")
         with self._selected(
-            admin, provisioner=True, maintenance=True, across_transactions=True
+            admin,
+            step="bootstrap",
+            provisioner=True,
+            maintenance=True,
+            across_transactions=True,
         ) as config:
             self._create(admin, config)
 
     def _create(self, admin: Database, config: dict[str, Any]) -> None:
-        if self.tier == "authority":
-            raise ValueError("Create the private database once through working")
         database = sql.Identifier(config["databases"][self.physical])
         owner = sql.Identifier(config["roles"][HISTORIES[self.tier]])
         admin.execute(
@@ -196,10 +232,8 @@ class Target:
 
     def prepare(self, db: Database) -> None:
         """Provisioner only, on the newly created target."""
-        with self._selected(db, provisioner=True) as config:
+        with self._selected(db, step="bootstrap", provisioner=True) as config:
             owner = sql.Identifier(config["roles"][HISTORIES[self.tier]])
-            if self.tier == "authority":
-                raise ValueError("Prepare the private database once through working")
             if (
                 db.execute("""SELECT FROM pg_namespace n WHERE nspname !~ '^pg_' AND
                   (nspname NOT IN ('information_schema','public') OR
@@ -223,10 +257,8 @@ class Target:
 
     def migrate(self, db: Database) -> str:
         """Select the pinned NOLOGIN owner for this history."""
-        with self._selected(db) as config:
+        with self._selected(db, step="migrate") as config:
             history = HISTORIES[self.tier]
-            if history == "serving":
-                raise ValueError("Only the restore loader may migrate serving")
             _closed(db, config, private=True, bootstrap=True)
             revision = config["revisions"][history]
             db.execute(
@@ -251,7 +283,7 @@ class Target:
 
     def _seal(self, db: Database) -> None:
         private = self.physical == "private"
-        with self._selected(db, provisioner=True) as config:
+        with self._selected(db, step="bootstrap", provisioner=True) as config:
             _closed(db, config, private=private, bootstrap=True)
             duties = ("working", "protected") if private else ("serving",)
             owners = sql.SQL(", ").join(
@@ -267,9 +299,7 @@ class Target:
 
     def stage_working(self, db: Database) -> None:
         """Prepare only the working side. No CONNECT or protected grants."""
-        with self._selected(db) as config:
-            if self.tier != "working" or config["revisions"]["working"] != WORKING:
-                raise ValueError("Unsupported working target")
+        with self._selected(db, step="stage") as config:
             _closed(db, config, private=True)
             verify_revision(db, "working", WORKING)
             for login in config["services"].values():
@@ -278,12 +308,7 @@ class Target:
 
     def enroll(self, db: Database) -> None:
         """Enroll the exact pinned principals while private access remains closed."""
-        with self._selected(db) as config:
-            if (
-                self.tier != "authority"
-                or config["revisions"]["protected"] != PROTECTED
-            ):
-                raise ValueError("Unsupported authority target")
+        with self._selected(db, step="enroll") as config:
             _closed(db, config, private=True)
             verify_revision(db, "protected", PROTECTED)
             for duty, login in config["principals"].items():
@@ -296,13 +321,7 @@ class Target:
 
     def grant_authority(self, db: Database) -> str:
         """Verify both histories and all grants before opening the private database."""
-        with self._selected(db) as config:
-            if (
-                self.tier != "authority"
-                or config["revisions"]["protected"] != PROTECTED
-                or config["revisions"]["working"] != WORKING
-            ):
-                raise ValueError("Unsupported authority target")
+        with self._selected(db, step="grant") as config:
             _closed(db, config, private=True)
             db.execute("SET LOCAL row_security = off")
             verify_revision(db, "protected", PROTECTED)
@@ -340,12 +359,10 @@ class Target:
 
     def restore_and_grant(self, db: Database, directory: Path) -> str:
         """Restore a fresh target and reverify before granting its dedicated reader."""
-        from prima_cell_kg.export import SERVING, restore_release, verify_restore
+        from prima_cell_kg.export import restore_release, verify_restore
 
-        with self._selected(db) as config:
-            job = config["restores"].get(self.tier)
-            if not job or config["revisions"]["serving"] != SERVING:
-                raise ValueError("Approved serving restore required")
+        with self._selected(db, step="restore") as config:
+            job = config["restores"][self.tier]
             _closed(db, config, bootstrap=True)
             _isolated(db, job["reader"], config)
             db.execute(
@@ -353,12 +370,12 @@ class Target:
             )
         # The loader owns migration and commits the private load independently.
         digest = job["manifest_sha256"]
-        with self._selected(db, across_transactions=True):
+        with self._selected(db, step="restore", across_transactions=True):
             loaded = restore_release(
                 db, directory, digest, _administrator=config["administrator"]
             )
         self._seal(db)
-        with self._selected(db) as config:
+        with self._selected(db, step="restore") as config:
             _closed(db, config)
             login = job["reader"]
             _isolated(db, login, config)
@@ -391,8 +408,6 @@ def _verify_creator(
     identities: dict[str, int],
 ) -> None:
     """Match the independent record to a distinct non-superuser and bootstrap."""
-    if db.info.server_version // 10000 != 16:
-        raise PermissionError("PostgreSQL 16 required for creator exception")
     expected = {**evidence.role_oids, "administrator": evidence.administrator_oid}
     if (
         any(type(oid) is not int for oid in (*expected.values(), evidence.postgres_oid))
@@ -423,6 +438,8 @@ def _administration(
     evidence: VerifiedPostgres | None,
 ) -> None:
     """Check all four roles and both directions of membership before switching."""
+    if db.info.server_version // 10000 != 16:
+        raise PermissionError("PostgreSQL 16 required for development")
     login = config["administrator"]
     roles = config["roles"]
     owners = list(roles.values())

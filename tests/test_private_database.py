@@ -27,7 +27,6 @@ from tests.test_evidence_review_postgres import Sessions
 pytestmark = ledger.pytestmark
 settings = dev.settings
 pin = dev.pin
-creator_dsn = dev.creator_dsn
 
 
 @contextmanager
