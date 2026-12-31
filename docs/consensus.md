@@ -41,8 +41,10 @@ lineages with `verify_lineage`. Publication requires its own current checks.
 Score observed `regulates` reports with an explicit pass under `assay-v1`,
 an activity readout, known conditions and exact or explicitly independent
 scope. A qualified null requires the evidence interval inside the assay's
-predefined bounds of −0.1 and 0.1. Reject mixed readouts or conditions on
-one assertion. Keep method-specific estimates and intervals on the evidence.
+predefined bounds of −0.1 and 0.1. Refuse the snapshot if eligible reports on
+one assertion mix conditions. A report that fails the rule is counted as
+excluded and cannot cause this refusal, whatever its readout or conditions.
+Keep method-specific estimates and intervals on the evidence.
 Inferred effects and hypotheses cannot establish observed effects.
 
 Compare signs only for the exclusive direct binding assay with the same
