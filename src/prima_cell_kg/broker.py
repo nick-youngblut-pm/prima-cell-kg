@@ -1,7 +1,8 @@
 """Durable single-writer broker over the checkpoint journal.
 
-The trusted process running this holds the accountant session, the private
-bucket and one submitter. Never expose any of them to the agent.
+The trusted process running this holds the broker's database session, the
+private bucket and one submitter. That login can reserve but not settle.
+Never expose any of them to the agent.
 """
 
 from contextlib import suppress
@@ -46,7 +47,7 @@ class Fence(Protocol):
 
 @dataclass(frozen=True)
 class LedgerFence:
-    """Serialize acceptance with takeover on the accountant's own session.
+    """Serialize acceptance with takeover on the broker's own ledger session.
 
     A paused holder keeps the lock, so nobody can take over while it submits.
     If its session drops, the next protected time read fails before submission.
@@ -55,7 +56,7 @@ class LedgerFence:
     db: Connection
     run_id: str
     database: str
-    accountant: str
+    login: str
 
     @property
     def _key(self) -> int:
@@ -64,9 +65,7 @@ class LedgerFence:
 
     def now(self) -> int:
         try:
-            return server_time(
-                self.db, database=self.database, accountant=self.accountant
-            )
+            return server_time(self.db, database=self.database, accountant=self.login)
         except psycopg.Error:
             raise Hold("protected time unavailable") from None
 

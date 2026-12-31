@@ -8,7 +8,7 @@ Never use a manifest, a local fixture or a recovered result as authorization.
 
 import re
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from threading import Lock
@@ -282,7 +282,8 @@ class RestrictedStore(Protocol):
     Persist the lease, manifest and submission intents across sessions, using
     server time and conditional writes against the object generation.
     Record inspection intent before lookup. If the writer disappears before
-    saving its observations, require independent resolution before proceeding.
+    saving its observations, only a complete new inspection may replace them,
+    and only while no attempt could be retried.
     Serialize acceptance with takeover and reject stale leases at acceptance.
     A client-side check followed by a network call cannot provide that fence.
     """
@@ -597,11 +598,12 @@ class StateMachine:
         )
         return replace(attempt, state="cancelled")
 
-    def _inspect(self, current: Checkpoint) -> Checkpoint:
+    def _inspect(self, current: Checkpoint, *, repeat: bool = False) -> Checkpoint:
         self._guard(current)
         # A stale holder cannot save what it saw. Leave an explicit hold if
         # takeover happens before the observations can be committed together.
-        _require(not current.manifest.inspecting, "interrupted inspection")
+        interrupted = current.manifest.inspecting
+        _require(repeat or not interrupted, "interrupted inspection")
         if current.manifest.attempts or current.manifest.preparing is not None:
             current = self._write(current, replace(current.manifest, inspecting=True))
 
@@ -625,11 +627,16 @@ class StateMachine:
             except Hold as exc:
                 problems.append(exc)
             observed.append(record)
+        # The lost observations may have contradicted a failure seen now. Only a
+        # failed or cancelled attempt permits another submission, so keep the
+        # hold in that case. Otherwise this complete inspection replaces them.
+        held = interrupted and any(a.state in ("failed", "cancelled") for a in observed)
         if current.manifest.inspecting:
             current = self._write(
                 current,
-                replace(current.manifest, attempts=tuple(observed), inspecting=False),
+                replace(current.manifest, attempts=tuple(observed), inspecting=held),
             )
+        _require(not held, "interrupted inspection of a finished attempt")
         if problems:
             raise problems[0]
         budget = self._budget(current, current.manifest).balances
@@ -640,8 +647,9 @@ class StateMachine:
         return current
 
     def recover(self, current: Checkpoint) -> Checkpoint:
+        """Inspect saved work without submitting. Also repeats a lost inspection."""
         with self._lock:
-            return self._inspect(current)
+            return self._inspect(current, repeat=True)
 
     def dispatch(self, current: Checkpoint, work: Work) -> Checkpoint:
         with self._lock:
@@ -659,7 +667,10 @@ class StateMachine:
                 fresh = self._accounting.reserve(manifest, intent, self._guard(current))
                 _require(fresh is True, "reservation replay")
             except Hold:
-                self._resolve_preparation(current)
+                # Report why the ledger refused. If the cleanup also holds, the
+                # next inspection repeats it against the ledger and backend.
+                with suppress(Hold):
+                    self._resolve_preparation(current)
                 raise
             pending = Attempt(intent, intent.intended_id)
             planned = replace(manifest, attempts=(*manifest.attempts, pending))

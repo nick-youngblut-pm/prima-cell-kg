@@ -9,7 +9,7 @@ from prima_cell_kg.schema import Target as History
 from prima_cell_kg.schema import _history
 
 _READERS = {"snapshot": "reader", "sibling": "sibling_reader"}
-_AUTHORITY = ("approver", "accountant", "reviewer", "producer")
+_AUTHORITY = ("approver", "accountant", "broker", "reviewer", "producer")
 _SERVICES = ("admission", "publication")
 _ACCOUNTS = {
     *_AUTHORITY,
@@ -287,12 +287,12 @@ def development_plan(
                 "retention_seconds": config["retention_seconds"],
                 "retention_lock": "pending separate approval",
             },
-            # The broker holds the accountant session and is the only client.
+            # The broker is the only client.
             "checkpoint": {
                 "bucket": config["checkpoint_bucket"],
                 "object_prefix": "checkpoints/",
-                "create": "accountant",
-                "get": ["accountant"],
+                "create": "broker",
+                "get": ["broker"],
             },
         },
         "max_parallel_jobs": config["max_parallel_jobs"],

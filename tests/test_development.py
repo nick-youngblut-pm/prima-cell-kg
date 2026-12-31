@@ -186,7 +186,7 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     }
     assert database["principals"] == {
         duty: expected_logins(settings)[duty]
-        for duty in ("reviewer", "approver", "producer", "accountant")
+        for duty in ("reviewer", "approver", "producer", "accountant", "broker")
     }
     assert database["connection_name"] == f"{PROJECT}:test-region:test-instance"
     assert database["connector"] == {"ip_type": "PRIVATE", "enable_iam_auth": True}
@@ -214,8 +214,8 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         "checkpoint": {
             "bucket": "test-checkpoint-bucket",
             "object_prefix": "checkpoints/",
-            "create": "accountant",
-            "get": ["accountant"],
+            "create": "broker",
+            "get": ["broker"],
         },
     }
     for channel, unit in (
@@ -1021,7 +1021,8 @@ PROTECTED_FUNCTIONS = {
         "authority.approve_scope",
     ],
     "reviewer": ["authority.record_verdict"],
-    "accountant": ["authority.reserve", "authority.settle", "rehearsal.confirm"],
+    "accountant": ["authority.settle", "rehearsal.confirm"],
+    "broker": ["authority.reserve"],
     "admission": [],
     "publication": ["rehearsal.begin_change", "rehearsal.record"],
 }
@@ -1067,11 +1068,17 @@ def check_access(
                 )
                 if duty in ("admission", "publication"):
                     assert reader.execute(
-                        "SELECT duty, login FROM authority.principal WHERE enabled ORDER BY duty"
-                    ).fetchall() == [
-                        (role, logins[role])
-                        for role in ("accountant", "approver", "producer", "reviewer")
-                    ]
+                        "SELECT login, duty FROM authority.principal WHERE enabled ORDER BY login"
+                    ).fetchall() == sorted(
+                        (logins[role], "accountant" if role == "broker" else role)
+                        for role in (
+                            "accountant",
+                            "approver",
+                            "broker",
+                            "producer",
+                            "reviewer",
+                        )
+                    )
                 else:
                     assert reader.execute(
                         "SELECT has_any_column_privilege('authority.principal', 'SELECT')"

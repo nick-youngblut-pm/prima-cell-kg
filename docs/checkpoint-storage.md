@@ -29,8 +29,8 @@ Never reuse an ID or delete and recreate a checkpoint to resolve a hold.
 4. Any error is a hold. A write timeout can follow a successful commit.
    Re-read the current object and reconcile the attempt against independent
    accounting, scheduler and artifact records before deciding what to do.
-   Missing or invalid objects, an interrupted inspection or contradictory
-   evidence require independent resolution. Never infer absence of work
+   Missing or invalid objects or contradictory evidence require independent
+   resolution. The [broker](#broker) can repeat an interrupted inspection. Never infer absence of work
    from a missing acknowledgement.
 
 Keep records below the one MiB limit. Store references to restricted
@@ -55,17 +55,23 @@ the in-memory rehearsal on this journal. It alone may write the object.
 - A lease has one holder, a random fencing token and an expiry of at most
   five minutes. A holder can renew or release it. Others wait for the expiry.
 - A generation check alone cannot fence a submission. The broker therefore
-  also holds an exclusive lock on the accountant's database session, from the
+  also holds an exclusive lock on its own ledger session, from the
   last lease check until the scheduler has answered. Acquiring a lease needs
   the same lock. The database also supplies the time.
 - It saves the attempt, reserves its maximum and saves again before it submits
   once. A missing answer leaves the attempt unknown. Later sessions look for
   that exact attempt and never submit it again.
-- A crash during an inspection or a reservation leaves a marker. That needs
-  independent resolution. No command clears it.
+- A crash during an inspection leaves a marker that blocks submission. A new
+  complete inspection by the current holder replaces it and never submits.
+  Only failed or cancelled work can be submitted again, so the marker stays if
+  an attempt shows either state. The lost look might have contradicted it.
+- A crash or refusal during a reservation leaves the prepared attempt. The next
+  inspection drops it only if the ledger holds no reservation and the backend
+  has no such job. Otherwise it becomes an attempt with an unknown outcome.
 
 Open the bucket with [open_bucket](../src/prima_cell_kg/cloud_storage.py). It
 requires the project ID and number from the owner pin and checks who owns the
-bucket and that it is private before returning a handle. It ignores the active
-gcloud project. Test with `uv run --locked pytest tests/test_broker.py
+bucket and that it is private before returning a handle. It acts as the
+planned `broker` account, not as the active login, and ignores the active
+gcloud project and any endpoint override. Test with `uv run --locked pytest tests/test_broker.py
 tests/test_cloud_storage.py`.

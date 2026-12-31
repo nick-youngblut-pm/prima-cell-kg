@@ -14,6 +14,14 @@ data_class = "synthetic"
 recipe = "sha256:" # from the conversion record
 squashfs = "sha256:"
 
+# For this run only. Subtract what earlier runs spent or still hold from the
+# shared ceilings. Use 1 for a route that this run does not need.
+[limits]
+slurm_cpu_seconds = 0
+slurm_gpu_seconds = 0
+batch_usd_micros = 0
+model_tokens = 0
+
 # Keep exactly one of the two sections.
 [slurm]
 max_seconds = 0 # per phase, from acceptance: queue + 300 + kill grace

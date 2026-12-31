@@ -25,7 +25,13 @@ compute = [
 ]
 
 [dependency-groups]
-dev = ["mypy>=1.15,<2", "pytest>=8.3,<10", "ruff>=0.11,<1"]
+# Include the cloud clients, so that CI tests against them.
+dev = [
+    "mypy>=1.15,<2",
+    "prima-cell-kg[compute]",
+    "pytest>=8.3,<10",
+    "ruff>=0.11,<1",
+]
 
 [tool.mypy]
 strict = true

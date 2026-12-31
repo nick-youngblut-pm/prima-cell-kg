@@ -28,7 +28,8 @@ generation. Omitting it disables requests.
    same scope and policy. A different configuration requires a fresh
    decision. Carry forward outstanding liabilities across scopes. Never
    duplicate a budget by issuing another schedule.
-2. Use a dedicated, idle autocommit accountant connection. Supply fresh
+2. Use a dedicated, idle autocommit connection whose login may reserve. In the
+   development plan this is `broker`, which cannot settle. Supply fresh
    synthetic `Meter` observations covering the exact scope, units, limits,
    sources and enforcement window. Compute bounds independently using
    `slurm_bound`, `batch_bound` and `model_bound`. Include wall time and
@@ -114,15 +115,15 @@ models, prompts and policy, plus approved recovery and spending evidence.
 A trusted broker can call `ScheduledAccounting.recover_journal` with a
 [checkpoint journal](../src/prima_cell_kg/checkpoint_storage.py), the lease
 it already holds, independent job and artifact observations, and the expected
-database and accountant login. Supply the pins and lease independently of
+database and `broker` login. Supply the pins and lease independently of
 the checkpoint. Authenticate the database endpoint, bucket, broker caller
-and observation sources outside this method. Use an exclusive idle accountant
+and observation sources outside this method. Use an exclusive idle broker
 connection and a broker-only bucket. Never expose them to the agent.
 
 Recovery checks the database, login, lease, protected session and complete
 reservation set. It writes an inspection marker before matching job IDs and
 tokens, then rechecks recorded charges, outstanding reservations, enforcement
-and outputs. The accountant takes its normal scope lock by replaying the
+and outputs. The broker takes its normal scope lock by replaying the
 model reservation. Object writes require the exact previous generation.
 Treat the result as a point-in-time observation. Repeat authority and lease
 checks at any later action.

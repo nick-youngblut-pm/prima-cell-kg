@@ -36,10 +36,12 @@ synthetic records. Submit or resume the probe only through the
 [authorized live path](../../../containers/README.md#run-the-authorized-probe)
 after the owner approved its exact scope.
 
-Before dispatch, have the independent accountant use
+Before dispatch, have the trusted broker use
 [protected accounting](../../../docs/authority.md) to check limits against
 settled usage and outstanding reservations and reserve the maximum for
-each attempt, including retries and model sessions with delegates.
+each attempt, including retries and model sessions with delegates. It has its
+own login, which cannot settle. The independent accountant settles and cannot
+reserve.
 Bound resources and wall time.
 
 - Acquire an expiring single-writer lease through the trusted broker.

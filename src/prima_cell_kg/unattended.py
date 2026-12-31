@@ -392,6 +392,10 @@ class ScheduledAccounting:
                     "session reservation mismatch",
                 )
                 yield
+        except psycopg.errors.RaiseException as error:
+            # The ledger functions raise fixed texts without private values.
+            reason = error.diag.message_primary
+            raise Hold(f"protected accounting refused: {reason}") from error
         except psycopg.Error as error:
             raise Hold("protected accounting unavailable or denied") from error
 

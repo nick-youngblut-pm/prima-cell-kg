@@ -71,6 +71,7 @@ def build(
 ) -> str:
     """Submit one Cloud Build of a reviewed commit and return its pushed digest.
 
+    Take the commit from the review record, never from the checkout itself.
     The request record is created first, so an interrupted build is inspected
     by its tag and never started twice.
     """
@@ -115,12 +116,19 @@ def build(
         ]
     )
     _write(records / "build.json", output.encode())
-    result = json.loads(output)
+    return pushed(records, revision)
+
+
+def pushed(records: Path, revision: str) -> str:
+    """Return the digest that the recorded build of this commit pushed."""
+    request = json.loads((records / "build-request.json").read_bytes())
+    result = json.loads((records / "build.json").read_bytes())
     images = result.get("results", {}).get("images", [])
     _require(
-        result.get("status") == "SUCCESS"
+        request["revision"] == revision
+        and result.get("status") == "SUCCESS"
         and len(images) == 1
-        and images[0]["name"] == tag
+        and [images[0]["name"]] == request["config"]["images"]
         and re.fullmatch(_SHA, images[0]["digest"]) is not None,
         "unverified build result",
     )
@@ -151,10 +159,9 @@ def _verified(fetch: Fetch, kind: str, reference: str) -> tuple[bytes, dict[str,
     return data, json.loads(data)
 
 
-def resolve(fetch: Fetch, pushed: str) -> tuple[str, bytes]:
+def resolve(fetch: Fetch, reference: str) -> tuple[str, bytes]:
     """Return the linux/amd64 platform manifest behind a pushed digest."""
-    raw, manifest = _verified(fetch, "manifests", pushed)
-    reference = pushed
+    raw, manifest = _verified(fetch, "manifests", reference)
     if manifest.get("mediaType") in _INDEX or "manifests" in manifest:
         # Build attestations appear as children for an unknown platform.
         children = [
@@ -257,8 +264,7 @@ def main() -> None:
     parser.add_argument("--settings", type=Path, required=True)
     parser.add_argument("--owner-pin", type=Path, required=True)
     parser.add_argument("--records", type=Path, required=True)
-    parser.add_argument("--revision", help="full reviewed commit to build")
-    parser.add_argument("--pushed", help="digest returned by the build")
+    parser.add_argument("--revision", help="full commit named by its review record")
     options = parser.parse_args()
     plan = development_plan(
         options.settings,
@@ -275,7 +281,8 @@ def main() -> None:
     token = access_token(plan["service_accounts"]["converter"])
     if options.action == "resolve":
         fetch = registry(reference.split("@")[0], token)
-        resolved, raw = resolve(fetch, options.pushed or "")
+        built = pushed(records, options.revision or "")
+        resolved, raw = resolve(fetch, built)
         _write(records / "manifest.json", raw)
         print(resolved)
     else:

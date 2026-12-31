@@ -229,6 +229,76 @@ def test_refused_reservation_leaves_no_attempt(env: Env) -> None:
     assert not env.backend.jobs
 
 
+def test_refusal_keeps_its_reason_when_cleanup_also_holds(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unavailable(intent: Intent, job_id: str | None) -> tuple[Observation, ...]:
+        raise Hold("backend unavailable")
+
+    ceiling = env.ledger.ceilings["batch"]
+    env.ledger.ceilings["batch"] = Amount(1)
+    with monkeypatch.context() as broken:
+        broken.setattr(env.backend, "lookup", unavailable)
+        with pytest.raises(Hold, match="insufficient"):
+            env.store().dispatch(begin(env), BATCH)
+    saved = env.journal.read()
+    assert saved.manifest.preparing is not None and not saved.manifest.attempts
+    env.ledger.ceilings["batch"] = ceiling
+    current = env.store().recover(env.store().read(saved.lease))
+    assert current.manifest.preparing is None and not current.manifest.attempts
+    env.store().dispatch(current, BATCH)
+    assert len(env.backend.jobs) == len(env.ledger.reserved) == 1
+
+
+class Crash(BaseException):
+    """The process ends without another write."""
+
+
+def crash_during_inspection(env: Env, monkeypatch: pytest.MonkeyPatch) -> Checkpoint:
+    def crash(intent: Intent, job_id: str | None) -> tuple[Observation, ...]:
+        raise Crash
+
+    current = env.store().dispatch(begin(env), SLURM)
+    with monkeypatch.context() as broken, pytest.raises(Crash):
+        broken.setattr(env.backend, "lookup", crash)
+        env.store().recover(current)
+    env.fence.time = 11
+    assert env.journal.read().manifest.inspecting
+    return env.store().acquire(RUN.run_id, "scheduled", 10)
+
+
+def test_interrupted_inspection_repeats_without_submission(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    current = crash_during_inspection(env, monkeypatch)
+    with pytest.raises(Hold, match="interrupted"):
+        env.store().dispatch(current, SLURM)
+    recovered = env.store().recover(current)
+    assert not recovered.manifest.inspecting
+    assert recovered.manifest.attempts[0].state == "pending"
+    with pytest.raises(Hold, match="duplicate"):
+        env.store().dispatch(recovered, SLURM)
+    assert len(env.backend.jobs) == len(env.ledger.reserved) == 1
+
+
+def test_interrupted_inspection_of_a_failure_stays_on_hold(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    current = crash_during_inspection(env, monkeypatch)
+    # The lost observation may have been a success. Only a failure permits a
+    # second submission, and this backend could still have changed its mind.
+    env.backend.jobs = [replace(env.backend.jobs[0], state="failed")]
+    for _ in range(2):
+        with pytest.raises(Hold, match="interrupted inspection of a finished"):
+            env.store().recover(current)
+        current = env.store().read(current.lease)
+        assert current.manifest.inspecting
+        assert current.manifest.attempts[0].state == "failed"
+        with pytest.raises(Hold, match="interrupted"):
+            env.store().dispatch(current, SLURM)
+    assert len(env.backend.jobs) == len(env.ledger.reserved) == 1
+
+
 def test_notes_never_replace_saved_work(env: Env) -> None:
     store = env.store()
     current = store.dispatch(begin(env), SLURM)

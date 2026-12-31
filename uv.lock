@@ -1025,6 +1025,7 @@ compute = [
 [package.dev-dependencies]
 dev = [
     { name = "mypy" },
+    { name = "prima-cell-kg", extra = ["compute"] },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -1045,6 +1046,7 @@ provides-extras = ["compute"]
 [package.metadata.requires-dev]
 dev = [
     { name = "mypy", specifier = ">=1.15,<2" },
+    { name = "prima-cell-kg", extras = ["compute"] },
     { name = "pytest", specifier = ">=8.3,<10" },
     { name = "ruff", specifier = ">=0.11,<1" },
 ]

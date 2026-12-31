@@ -35,19 +35,23 @@ Row = dict[str, str]
 
 @dataclass
 class Cluster:
-    """Answer the four commands and run the probe as the scheduler would."""
+    """Answer the five commands and run the probe as the scheduler would."""
 
     rows: dict[str, Row] = field(default_factory=dict)
     queue: dict[str, str] = field(default_factory=dict)
     calls: list[tuple[list[str], str]] = field(default_factory=list)
     lose_ack: bool = False
     accounting: bool = True
+    config: str = "KillWait                = 120 sec\nOverTimeLimit           = 0 min\n"
 
     def __call__(self, argv: Sequence[str], *, stdin: str, timeout: int) -> str:
         assert 0 < timeout <= 60
         self.calls.append((list(argv), stdin))
         options = dict(o.lstrip("-").partition("=")[::2] for o in argv[1:])
         command = argv[0].removeprefix("/usr/bin/")
+        if command == "scontrol":
+            assert argv[1:] == ["show", "config"]
+            return self.config
         if command == "sbatch":
             job_id = str(100 + len(self.rows))
             self.rows[job_id] = {
@@ -148,6 +152,24 @@ def test_bound_uses_allocated_cpus_and_kill_grace(env: Env) -> None:
     assert replace(env.probe.site, allocation_cpus=1).bound == Amount(450)
     with pytest.raises(Hold, match="queue"):
         replace(env.probe, max_seconds=450)
+
+
+@pytest.mark.parametrize(
+    ("config", "reason"),
+    [
+        ("KillWait = 150 sec\nOverTimeLimit = 0 min\n", "does not exceed"),
+        ("KillWait = 120 sec\nOverTimeLimit = 1 min\n", "does not exceed"),
+        ("KillWait = 120 sec\nOverTimeLimit = UNLIMITED\n", "unknown"),
+        ("", "unknown"),
+    ],
+)
+def test_grace_must_cover_the_scheduler_delay(
+    env: Env, config: str, reason: str
+) -> None:
+    env.probe.ready(Manifest(RUN, NOTES), "write")
+    env.cluster.config = config
+    with pytest.raises(Hold, match=reason):
+        env.probe.ready(Manifest(RUN, NOTES), "write")
 
 
 def test_submission_is_one_exact_vector(env: Env) -> None:

@@ -6,12 +6,14 @@ protected ledger must already hold the owner's approval for the exact scope.
 
 import argparse
 import json
+import os
 import re
+import stat
 import sys
 import tomllib
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
@@ -19,7 +21,6 @@ from uuid import UUID
 
 import msgspec
 import psycopg
-from psycopg.conninfo import conninfo_to_dict
 
 from prima_cell_kg.authority import batch_bound, model_bound
 from prima_cell_kg.broker import Fence, JournalStore, LedgerFence
@@ -35,7 +36,7 @@ from prima_cell_kg.checkpoint import (
     Work,
 )
 from prima_cell_kg.checkpoint_storage import Bucket, Journal
-from prima_cell_kg.cloud_storage import open_bucket
+from prima_cell_kg.cloud_storage import impersonate, open_bucket
 from prima_cell_kg.development import development_plan
 from prima_cell_kg.images import ContainerImage
 from prima_cell_kg.unattended import (
@@ -56,10 +57,26 @@ class Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     settings: str
     owner_pin: str
     runs: str
-    accounting: str
+    database_socket: str
     writers: tuple[str, ...]
     lease_seconds: int
     slurm: slurm_probe.Site
+
+
+class Limits(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """What the owner approves for this run alone, within the shared ceilings."""
+
+    slurm_cpu_seconds: int
+    slurm_gpu_seconds: int
+    batch_usd_micros: int
+    model_tokens: int
+
+    def amount(self, route: Route) -> Amount:
+        return {
+            "slurm": Amount(self.slurm_cpu_seconds, self.slurm_gpu_seconds),
+            "batch": Amount(self.batch_usd_micros),
+            "model": Amount(self.model_tokens),
+        }[route]
 
 
 class SlurmRun(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -90,6 +107,7 @@ class RunFile(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     data_class: str
     recipe: str
     squashfs: str
+    limits: Limits
     slurm: SlurmRun | None = None
     batch: BatchRun | None = None
 
@@ -117,18 +135,44 @@ def _load[T](path: Path, kind: type[T]) -> T:
 class Clients:
     """External connections. Tests replace all of them."""
 
-    connect: Callable[[str], Connection]
+    connect: Callable[[str, str, str], Connection]
+    identity: Callable[[str, str], Any] = impersonate
     bucket: Callable[..., Bucket] = open_bucket
     run: slurm_probe.Runner = slurm_probe.run
-    jobs: Callable[[str], Jobs] = GoogleJobs
-    logs: Callable[[str], Logs] = GoogleLogs
+    jobs: Callable[[Any], Jobs] = GoogleJobs
+    logs: Callable[[str, Any], Logs] = GoogleLogs
 
 
-def connect(conninfo: str) -> Connection:
-    """Open the accountant's session through its IAM-authenticated proxy."""
-    if "password" in conninfo_to_dict(conninfo):
-        raise Hold("static database password refused")
-    return psycopg.connect(conninfo, autocommit=True)
+def connect(directory: str, database: str, login: str) -> Connection:
+    """Open the broker's session through its proxy's Unix socket.
+
+    The proxy authenticates whoever reaches the socket as the broker, so only
+    the current user may enter its directory.
+    """
+    if any(name.startswith("PG") for name in os.environ):
+        raise Hold("unset every PG* variable, they redirect the connection")
+    try:
+        found = os.lstat(directory)
+    except OSError:
+        raise Hold("missing database socket directory") from None
+    if (
+        not directory.startswith("/")
+        or not stat.S_ISDIR(found.st_mode)
+        or found.st_uid != os.getuid()
+        or found.st_mode & 0o077
+    ):
+        raise Hold("database socket needs an absolute, owner-only directory")
+    try:
+        return psycopg.connect(
+            host=directory,
+            port=5432,
+            dbname=database,
+            user=login,
+            connect_timeout=10,
+            autocommit=True,
+        )
+    except psycopg.Error:
+        raise Hold("database unavailable") from None
 
 
 @dataclass(frozen=True)
@@ -146,6 +190,24 @@ class Approved:
         return self.schedule.run(self.file.policy).require_container()
 
 
+def _controls(plan: Mapping[str, Any], limits: Limits) -> Controls:
+    """Bind this run's own limits. The shared ceilings only cap them.
+
+    The scope ID covers the run's limits but not the shared ceilings, so the
+    limits of a later run cannot invalidate an earlier checkpoint.
+    """
+    shared = Controls.from_plan(plan)
+    own = []
+    for limit in shared.limits:
+        amount = limits.amount(limit.route)
+        if not amount.fits(Amount(limit.ceiling, limit.gpu_seconds_ceiling)):
+            raise Hold("run limit exceeds the shared ceiling")
+        own.append(
+            replace(limit, ceiling=amount.units, gpu_seconds_ceiling=amount.gpu_seconds)
+        )
+    return replace(shared, limits=tuple(own))
+
+
 def approved(config: Config, project: str, run_id: str) -> Approved:
     """Derive the exact scope. Any changed setting changes its identifier."""
     if not re.fullmatch("[a-z0-9][a-z0-9-]{0,62}", run_id):
@@ -160,7 +222,7 @@ def approved(config: Config, project: str, run_id: str) -> Approved:
     if file.run_id != run_id or (file.slurm is None) == (file.batch is None):
         raise Hold("invalid run configuration")
     container = ContainerImage(plan["gar"]["image"], file.recipe, file.squashfs)
-    controls = Controls.from_plan(plan)
+    controls = _controls(plan, file.limits)
     caps = (file.main_cap, *file.delegate_caps)
     request = json.dumps(["session-v1", run_id, str(file.session), file.model, caps])
     session = Work("session", "model", sha256(request.encode()).hexdigest())
@@ -217,8 +279,10 @@ def approved(config: Config, project: str, run_id: str) -> Approved:
     return Approved(config, plan, file, schedule, probe)
 
 
-def scope(item: Approved) -> dict[str, Any]:
-    """Describe what the owner is asked to approve. Reads local files only."""
+def scope(item: Approved, clients: Clients) -> dict[str, Any]:
+    """Describe what the owner is asked to approve. Opens no session."""
+    if item.file.slurm is not None:
+        slurm_probe.check_grace(item.config.slurm, clients.run)
     return {
         "scope_id": item.schedule.scope_id,
         "policy": item.file.policy,
@@ -248,6 +312,19 @@ def _slurm(item: Approved, clients: Clients, fence: Fence) -> SlurmProbe:
     )
 
 
+def _unspent(item: Approved, earlier: Manifest) -> None:
+    """Refuse limits that would approve the first run's budget a second time."""
+    shared = {b.route: b for b in Controls.from_plan(item.plan).limits}
+    own = {limit.route: limit for limit in item.schedule.controls.limits}
+    if {b.route for b in earlier.last_budget} != shared.keys():
+        raise Hold("inspect the Slurm run first")
+    for balance in earlier.last_budget:
+        limit, ceiling = own[balance.route], shared[balance.route]
+        total = balance.charged + Amount(limit.ceiling, limit.gpu_seconds_ceiling)
+        if not total.fits(Amount(ceiling.ceiling, ceiling.gpu_seconds_ceiling)):
+            raise Hold(f"{balance.route} limit includes what the Slurm run spent")
+
+
 def _slurm_result(
     item: Approved, clients: Clients, bucket: Bucket, fence: Fence
 ) -> SlurmResult:
@@ -261,6 +338,7 @@ def _slurm_result(
     job_id = attempt.job_id
     if attempt.state != "succeeded" or job_id != item.file.batch.slurm_job_id:
         raise Hold("no verified Slurm result")
+    _unspent(item, manifest)
     backend = _slurm(source, clients, fence)
     result = backend.output(attempt.intent, job_id)
     checkpoint = slurm_probe._read(
@@ -310,15 +388,17 @@ class Session:
 @contextmanager
 def session(item: Approved, clients: Clients) -> Iterator[Session]:
     plan = item.plan
+    credentials = clients.identity(plan["service_accounts"]["broker"], plan["project"])
     bucket = clients.bucket(
         plan["storage"]["checkpoint"]["bucket"],
+        credentials=credentials,
         project=plan["project"],
         project_number=plan["project_number"],
     )
-    with clients.connect(item.config.accounting) as db:
-        database = plan["sql"]["databases"]["private"]
-        accountant = plan["sql"]["principals"]["accountant"]
-        fence = LedgerFence(db, item.file.run_id, database, accountant)
+    database = plan["sql"]["databases"]["private"]
+    login = plan["sql"]["principals"]["broker"]
+    with clients.connect(item.config.database_socket, database, login) as db:
+        fence = LedgerFence(db, item.file.run_id, database, login)
         fence.now()
         backend: SlurmProbe | BatchProbe
         if item.probe is None or item.file.batch is None:
@@ -326,11 +406,12 @@ def session(item: Approved, clients: Clients) -> Iterator[Session]:
         else:
             backend = BatchProbe(
                 item.probe,
+                plan["project_number"],
                 item.container,
                 item.file.batch.max_seconds,
                 _slurm_result(item, clients, bucket, fence),
-                clients.jobs(plan["project"]),
-                clients.logs(plan["project"]),
+                clients.jobs(credentials),
+                clients.logs(plan["project"], credentials),
             )
         accounting = ScheduledAccounting(
             db,
@@ -429,6 +510,24 @@ class Billing:
     observed_at: int
 
 
+def _first(path: Path, receipt: dict[str, Any]) -> dict[str, Any]:
+    """Save the first output and return it on every repeat.
+
+    The ledger holds the scope if a settled attempt gets a second observation
+    time. Usage that changed since then needs the accountant, not a new file.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    with suppress(FileExistsError), open(os.open(path, flags, 0o600), "w") as f:
+        f.write(json.dumps(receipt))
+    try:
+        saved: dict[str, Any] = json.loads(path.read_text())
+    except ValueError:
+        raise Hold("unreadable saved receipt") from None
+    if saved | {"observed_at": receipt["observed_at"]} != receipt:
+        raise Hold("usage differs from the saved receipt")
+    return saved
+
+
 def settle(live: Session, name: str, billing: Billing | None) -> dict[str, Any]:
     """Print arguments for the accountant's `authority.settle`. Settles nothing."""
     attempt = _latest(live.journal.read().manifest, name)
@@ -461,7 +560,7 @@ def settle(live: Session, name: str, billing: Billing | None) -> dict[str, Any]:
         )
         units = final.charged_usd_micros
         receipt_id, observed_at = billing.receipt_id, billing.observed_at
-    return {
+    result = {
         "attempt": str(attempt.intent.attempt_id),
         "source_id": limit.source_id,
         "receipt_id": receipt_id,
@@ -470,6 +569,8 @@ def settle(live: Session, name: str, billing: Billing | None) -> dict[str, Any]:
         "gpu_seconds": gpu_seconds,
         "cancelled": cancelled,
     }
+    file = f"{live.item.file.run_id}.{attempt.intent.attempt_id.hex}.receipt.json"
+    return _first(Path(live.item.config.runs) / file, result)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -478,7 +579,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--project", required=True, help="explicit development project")
     parser.add_argument("--run-id", required=True)
     actions = parser.add_subparsers(dest="action", required=True)
-    actions.add_parser("scope", help="print the scope to approve, offline")
+    actions.add_parser("scope", help="print the scope to approve")
     for name in ("start", "submit", "inspect"):
         action = actions.add_parser(name)
         action.add_argument("--holder", default="manual")
@@ -497,7 +598,7 @@ def execute(argv: list[str], clients: Clients) -> dict[str, Any]:
     config = _load(options.config, Config)
     item = approved(config, options.project, options.run_id)
     if options.action == "scope":
-        return scope(item)
+        return scope(item, clients)
     with session(item, clients) as live:
         if options.action == "start":
             return start(live, options.holder)

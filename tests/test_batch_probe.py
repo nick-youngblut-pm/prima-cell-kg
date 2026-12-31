@@ -4,6 +4,7 @@ import json
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -20,7 +21,13 @@ from prima_cell_kg.checkpoint import (
 )
 from tests.test_batch_handoff import PROBE, PROJECT, REGION, SLURM
 from tests.test_checkpoint import NOTES, RUN
-from tools.batch_probe import BatchProbe, GoogleJobs, _effective, specification
+from tools.batch_probe import (
+    BatchProbe,
+    GoogleJobs,
+    GoogleLogs,
+    _effective,
+    specification,
+)
 
 LINE = "prima_cell_kg 3.2.1 sum=55"
 
@@ -33,6 +40,7 @@ class Service:
     output: list[str] = field(default_factory=lambda: [LINE])
     created: int = 0
     lose_ack: bool = False
+    refuse: bool = False
     error: Exception | None = None
 
     def create(
@@ -47,6 +55,8 @@ class Service:
         assert 0 < timeout <= 60 and job_id == f"job-{request.replace('-', '')}"
         name = f"{parent}/jobs/{job_id}"
         assert name not in self.jobs
+        if self.refuse:
+            raise PermissionError("diagnostic with private metadata")
         self.created += 1
         self.jobs[name] = json.loads(json.dumps(spec)) | {
             "name": name,
@@ -68,7 +78,7 @@ class Service:
         return self.output
 
     def finish(self, state: str = "SUCCEEDED") -> None:
-        (job,) = self.jobs.values()
+        *_, job = self.jobs.values()
         job["status"]["state"] = state
 
 
@@ -78,7 +88,7 @@ class Env:
 
     def __post_init__(self) -> None:
         self.backend = BatchProbe(
-            PROBE, PROBE.container, 330, SLURM, self.service, self.service
+            PROBE, 42, PROBE.container, 330, SLURM, self.service, self.service
         )
         work = Work(
             "probe", "batch", PROBE.request_digest, BatchTarget(PROJECT, REGION)
@@ -140,8 +150,44 @@ def test_lost_acknowledgement_finds_the_same_job(env: Env) -> None:
 
 
 def test_missing_job_is_a_hold(env: Env) -> None:
-    with pytest.raises(Hold, match="unverified"):
+    # Nothing was looked up yet, so the accountant has no evidence either.
+    cancelled = replace(env.attempt, state="cancelled")
+    with pytest.raises(ValueError, match="unverified Batch cancellation"):
+        env.backend(cancelled)
+    with pytest.raises(Hold, match="missing or ambiguous"):
         reconcile(env.attempt, env.backend)
+    with pytest.raises(ValueError, match="no verified execution"):
+        env.backend(env.attempt)
+    # An exact empty search only agrees with a cancellation in the ledger.
+    assert env.backend(cancelled) == ("cancelled", None)
+    env.submit()
+    env.backend.lookup(env.intent, env.intent.intended_id)
+    with pytest.raises(ValueError, match="unverified Batch cancellation"):
+        env.backend(cancelled)
+
+
+def test_service_may_name_the_project_by_number(env: Env) -> None:
+    env.submit()
+    env.service.finish()
+    for project, known in (("42", True), ("43", False)):
+        env.job["name"] = env.backend._job(env.intent).resource.replace(
+            f"projects/{PROJECT}/", f"projects/{project}/"
+        )
+        if known:
+            assert reconcile(env.attempt, env.backend).state == "succeeded"
+            continue
+        with pytest.raises(Hold):
+            reconcile(env.attempt, env.backend)
+
+
+def test_owner_cancellation_counts_as_a_failed_run(env: Env) -> None:
+    env.submit()
+    env.service.finish("CANCELLATION_IN_PROGRESS")
+    running = reconcile(env.attempt, env.backend)
+    env.service.finish("CANCELLED")
+    done = reconcile(running, env.backend)
+    assert (running.state, done.state) == ("running", "failed")
+    assert env.backend(done) == ("failed", None)
 
 
 def _set(*path: Any, value: Any) -> Any:
@@ -205,7 +251,7 @@ def test_success_needs_the_logged_result(env: Env, output: list[str]) -> None:
         reconcile(env.attempt, env.backend)
 
 
-@pytest.mark.parametrize("state", ["CANCELLED", "DELETION_IN_PROGRESS", "OTHER"])
+@pytest.mark.parametrize("state", ["DELETION_IN_PROGRESS", "OTHER"])
 def test_unexpected_states_are_unknown(env: Env, state: str) -> None:
     env.submit()
     env.service.finish(state)
@@ -260,7 +306,62 @@ def test_official_client_round_trip(env: Env) -> None:
     google._client.error = errors.PermissionDenied("private")
     with pytest.raises(errors.PermissionDenied):
         google.get("missing")
-    assert api.BatchServiceClient(
-        credentials=credentials.AnonymousCredentials(),
-        client_options={"quota_project_id": PROJECT},
-    )
+    # The adapter's own construction, without any request.
+    adapter = GoogleJobs(credentials.AnonymousCredentials())
+    assert adapter._client.api_endpoint == "batch.googleapis.com"
+
+
+def test_official_create_request(env: Env) -> None:
+    """The one request that spends money, as the official client receives it."""
+    api = pytest.importorskip("google.cloud.batch_v1")
+    errors = pytest.importorskip("google.api_core.exceptions")
+    calls: list[tuple[Any, dict[str, Any]]] = []
+
+    class Client:
+        def create_job(self, request: Any, **options: Any) -> Any:
+            calls.append((request, options))
+            return SimpleNamespace(name=f"{request.parent}/jobs/{request.job_id}")
+
+    google = object.__new__(GoogleJobs)
+    google._api, google._errors, google._client = api, errors, Client()
+    env.backend.jobs = google
+    job = env.backend._job(env.intent)
+    assert env.submit() == env.intent.intended_id
+    ((request, options),) = calls
+    assert type(request) is api.CreateJobRequest
+    assert request.parent == f"projects/{PROJECT}/locations/{REGION}"
+    assert request.job_id == f"job-{env.intent.attempt_id.hex}"
+    assert request.request_id == str(env.intent.attempt_id)
+    # None turns off the client's own retries. The task has none either.
+    assert options == {"retry": None, "timeout": 60}
+    sent = api.Job.to_dict(request.job, use_integers_for_enums=False)
+    assert _effective(sent) == _effective(specification(PROBE, job))
+    assert sent["labels"] == {"attempt": env.intent.attempt_id.hex}
+    assert sent["task_groups"][0]["task_spec"]["max_retry_count"] == 0
+    # A lease that ends sooner shortens the request.
+    env.backend.submit(Manifest(RUN, NOTES), env.intent, 90, 100)
+    assert calls[-1][1]["timeout"] == 10
+
+
+def test_log_filter_reads_one_job_only() -> None:
+    calls: list[dict[str, Any]] = []
+
+    class Client:
+        def list_entries(self, **options: Any) -> list[Any]:
+            calls.append(options)
+            return [
+                SimpleNamespace(payload=f"first\n{LINE}"),
+                SimpleNamespace(payload={"other": 1}),
+            ]
+
+    google = object.__new__(GoogleLogs)
+    google._client = Client()
+    since = "2020-01-01T00:00:00Z"
+    assert list(google.lines(PROJECT, "uid-1", since)) == ["first", LINE]
+    assert calls == [
+        {
+            "resource_names": [f"projects/{PROJECT}"],
+            "filter_": f'logName="projects/{PROJECT}/logs/batch_task_logs"'
+            f' AND labels.job_uid="uid-1" AND timestamp>="{since}"',
+        }
+    ]

@@ -22,13 +22,17 @@ Require the approved scope in the protected ledger, private configuration
 outside the checkout and a passing offline rehearsal. Then follow the
 [ordered live steps](../../../containers/README.md#run-the-authorized-probe).
 
+- **Who runs it.** An operator whom the owner allows to act as the plan's
+  `broker` account. An agent may prepare the files and read the output, but
+  never holds that permission. The broker reserves. It cannot settle.
 - **Submit** with `tools.live ... submit probe`. The broker takes the lease,
   saves the UUID and intended job ID, reserves the maximum and only then sends
   one request without retries.
 - **Resume in a fresh session** with `tools.live ... --run-id <run-id> inspect`.
   It needs only the run ID and private configuration. It never submits.
 - **Settle** by giving the printed arguments to the independent accountant.
-- On any `Hold`, stop and report it. A disabled Batch service is the owner's
+- On any `Hold`, stop, report it and follow the
+  [hold table](../../../containers/README.md#when-a-run-is-on-hold). A disabled Batch service is the owner's
   decision. Never enable it. The rules below apply to both paths.
 
 ## Prepare one submission
@@ -54,7 +58,7 @@ outside the checkout and a passing offline rehearsal. Then follow the
    as `/work/checkpoint` on a fresh isolated volume. Run the same image
    default command once. Keep the volume private and preserve the output.
 4. Model one task, one CPU, 512 MiB, 300 seconds, no external IP, no retries.
-   Have an independent accountant verify and reserve the maximum in USD
+   Have the broker, on its own login, verify and reserve the maximum in USD
    micros against current limits, including machine allocation, startup,
    storage, transfers, logging, billing increments and applicable rates.
    Check concurrency, outstanding commitments and separate model limits.
@@ -96,9 +100,11 @@ outside the checkout and a passing offline rehearsal. Then follow the
   `inspect_batch` adapter. Supply new evidence on every refresh. The adapter
   cannot authenticate the records or settle billing. A cancellation requires
   a separate independent nonexecution record and accountant reconciliation.
-  Use `verified_empty` only in the in-memory rehearsal to clean up an
-  unreserved preparation after an independently confirmed empty search
-  for that exact job. Missing evidence is never an empty search. An empty
+  Use `verified_empty` only to clean up an unreserved preparation after an
+  independently confirmed empty search for that exact job. In the live path
+  the service itself must deny that the job exists. The same answer lets
+  `inspect` accept a cancellation that the accountant already settled after
+  finding no creation in the audit log. Missing evidence is never an empty search. An empty
   search cannot prove execution or cancellation or release a reservation.
 - A duplicate refusal can leave a new UUID in `preparing`. Keep the original
   job and charge separate. Have the accountant check the new UUID for a
@@ -116,7 +122,9 @@ outside the checkout and a passing offline rehearsal. Then follow the
   hold or uncertain write, re-read the object. The error alone cannot tell
   which write committed. Preserve any inspection marker and prior attempt.
   Retain the observation snapshot independently and stop for resolution.
-  Never remove the marker to force a refresh.
+  Never remove the marker by hand. The live `inspect` replaces a lost
+  inspection with a complete new one, unless an attempt then shows as failed
+  or cancelled.
 - Reconnect to active work, reuse verified success and record failures.
   Hold on any exception, uncertainty, missing or conflicting evidence.
   Preserve partial output. Never resubmit. Save the verified state and

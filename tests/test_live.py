@@ -1,12 +1,16 @@
 """One action per process, recovering from the run ID and private files only."""
 
-from collections.abc import Callable
+import os
+import socket
+import tempfile
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
+from threading import Thread
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -18,6 +22,7 @@ from prima_cell_kg.checkpoint import (
     Manifest,
     MemoryAccounting,
 )
+from prima_cell_kg.checkpoint_storage import Journal
 from prima_cell_kg.unattended import Schedule
 from tests import test_development
 from tests.test_batch_probe import Service
@@ -64,8 +69,15 @@ class World:
         options = ["--config", str(self.root / "live.toml"), "--project", PROJECT]
         return live.execute([*options, "--run-id", run_id, *action], self.clients)
 
-    def configure(self, run_id: str, section: str, values: dict[str, object]) -> Result:
+    def configure(
+        self,
+        run_id: str,
+        section: str,
+        values: dict[str, object],
+        limits: tuple[int, int, int] | None = None,
+    ) -> Result:
         """Write a run file, then return the scope that needs approval."""
+        caps = limits or LIMITS[section]
         common: dict[str, object] = {
             "run_id": run_id,
             "objective": "Sum integers",
@@ -79,6 +91,9 @@ class World:
             "acceptance_seconds": 60,
             "recipe": "sha256:" + "c" * 64,
             "squashfs": "sha256:" + sha256(SQUASHFS).hexdigest(),
+            "slurm_cpu_seconds": caps[0],
+            "batch_usd_micros": caps[1],
+            "model_tokens": caps[2],
         }
         text = (CONTAINERS / "run.example.toml").read_text()
         text = text.replace('inputs = [""]', f'inputs = ["{"d" * 64}"]')
@@ -110,10 +125,11 @@ def build(
         settings.read_text()
         .replace("usd_micros = 10", "usd_micros = 1000")
         .replace("cpu_seconds = 10", "cpu_seconds = 5000")
+        .replace("tokens = 10", "tokens = 30")
         .replace("max_parallel_jobs = 10", "max_parallel_jobs = 1")
         .replace("max_age_seconds = 10", "max_age_seconds = 120")
     )
-    pin.write_text(pin.read_text().replace("p000_base", AUTHORITY_REVISION))
+    pin.write_text(pin.read_text().replace("p001_authority", AUTHORITY_REVISION))
     squashfs = root / "image.sqsh"
     squashfs.write_bytes(SQUASHFS)
     (root / "attempts").mkdir()
@@ -124,7 +140,7 @@ def build(
                 "settings": str(settings),
                 "owner_pin": str(pin),
                 "runs": str(root),
-                "accounting": "service=example",
+                "database_socket": "/example",
                 "account": "test-account",
                 "qos": "test-qos",
                 "allocation_cpus": 2,
@@ -136,17 +152,32 @@ def build(
     )
     cluster, service, bucket = Cluster(), Service(), Bucket()
 
-    def open_bucket(name: str, *, project: str, project_number: int) -> Bucket:
+    broker = (f"test-broker@{PROJECT}.iam.gserviceaccount.com", PROJECT)
+
+    def open_bucket(
+        name: str, *, credentials: object, project: str, project_number: int
+    ) -> Bucket:
         assert (name, project) == ("test-checkpoint-bucket", PROJECT)
-        assert project_number == 42
+        assert project_number == 42 and credentials == broker
         return bucket
 
+    def jobs(credentials: object) -> Service:
+        assert credentials == broker
+        return service
+
+    def logs(project: str, credentials: object) -> Service:
+        assert (project, credentials) == (PROJECT, broker)
+        return service
+
     clients = live.Clients(
-        connect, open_bucket, cluster, lambda _: service, lambda _: service
+        connect, lambda *identity: identity, open_bucket, cluster, jobs, logs
     )
     return World(root, clients, cluster, service, bucket, now)
 
 
+# CPU-seconds, USD millionths and tokens per run, below the shared 5000, 1000
+# and 30. A run keeps one unit on the route it does not use.
+LIMITS = {"slurm": (1800, 1, 10), "batch": (1, 690, 10)}
 BATCH: dict[str, object] = {
     "slurm_run": "compute",
     "slurm_job_id": "101",
@@ -187,15 +218,26 @@ def rehearse_slurm(world: World, approve: Approve, apply: Apply) -> None:
     for name in ("write", "resume"):
         receipt = world.execute("compute", "settle", name)
         assert (receipt["units"], receipt["cancelled"]) == (40, False)
+        assert world.execute("compute", "settle", name) == receipt
         apply("compute", receipt)
+        assert world.execute("compute", "settle", name) == receipt
     world.execute("compute", "inspect")
 
 
 def rehearse_batch(world: World, approve: Approve, apply: Apply) -> None:
     """Continue under a second scope, which names the finished Slurm job."""
     first = world.execute("compute", "scope")
-    later = world.configure("cloud", "batch", dict(BATCH))
+    # The Slurm run spent 80 CPU-seconds and still holds 10 tokens.
+    world.configure("greedy", "batch", dict(BATCH), (4921, 690, 20))
+    with pytest.raises(Hold, match="what the Slurm run spent"):
+        world.execute("greedy", "start")
+    later = world.configure("cloud", "batch", dict(BATCH), (4920, 690, 20))
+    caps = {r["route"]: r["ceiling"] for r in later["routes"]}
+    assert caps == {"slurm": 4920, "batch": 690, "model": 20}
+    # Lower limits belong to the new scope only. The first one stays valid.
     assert later["scope_id"] != first["scope_id"]
+    assert world.execute("compute", "scope") == first
+    assert len(world.execute("compute", "inspect")["attempts"]) == 2
     with pytest.raises(Hold):
         world.execute("cloud", "submit", "probe")
     approve("cloud")
@@ -203,6 +245,7 @@ def rehearse_batch(world: World, approve: Approve, apply: Apply) -> None:
     world.service.lose_ack = True
     with pytest.raises(Hold, match="unconfirmed"):
         world.execute("cloud", "submit", "probe")
+    world.service.lose_ack = False
     assert world.execute("cloud", "inspect")["attempts"][0]["state"] == "pending"
     world.service.finish()
     world.execute("cloud", "inspect")
@@ -224,6 +267,73 @@ def rehearse_batch(world: World, approve: Approve, apply: Apply) -> None:
     with pytest.raises(Hold):
         world.execute("cloud", "submit", "probe")
     assert world.service.created == 1 and len(world.cluster.rows) == 2
+
+
+def rehearse_problems(world: World, approve: Approve, apply: Apply) -> None:
+    """Resolve refused and cancelled jobs after the finished Slurm run."""
+    created = world.service.created
+    # The scheduler cancels a job before it starts.
+    world.configure("early", "slurm", {"max_seconds": 1000, "max_attempts": 1})
+    approve("early")
+    world.execute("early", "start")
+    world.execute("early", "submit", "write")
+    world.cluster.queue.pop("102")
+    world.cluster.rows["102"] |= {"State": "CANCELLED", "End": "2020-01-01T00:00:00"}
+    with pytest.raises(Hold, match="cancellation evidence"):
+        world.execute("early", "inspect")
+    receipt = world.execute("early", "settle", "write")
+    assert (receipt["units"], receipt["cancelled"]) == (0, True)
+    apply("early", receipt)
+    (attempt,) = world.execute("early", "inspect")["attempts"]
+    assert attempt["state"] == "cancelled"
+
+    # The service refuses the only request.
+    world.configure("refused", "batch", dict(BATCH))
+    approve("refused")
+    world.execute("refused", "start")
+    world.service.refuse = True
+    with pytest.raises(Hold, match="unconfirmed Batch"):
+        world.execute("refused", "submit", "probe")
+    world.service.refuse = False
+    for action in (("inspect",), ("submit", "probe")):
+        with pytest.raises(Hold, match="missing submission or cancellation"):
+            world.execute("refused", *action)
+    # Only the accountant can say that nothing ran, from the audit log.
+    (attempt,) = live_status(world, "refused")["attempts"]
+    cancelled = receipt | {
+        "attempt": str(UUID(attempt["attempt"])),
+        "receipt_id": "refused",
+        "observed_at": world.now(),
+    }
+    apply("refused", cancelled)
+    (attempt,) = world.execute("refused", "inspect")["attempts"]
+    assert attempt["state"] == "cancelled"
+    with pytest.raises(Hold):
+        world.execute("refused", "submit", "probe")
+
+    # The owner cancels a job that already ran and cost something.
+    world.configure("stopped", "batch", dict(BATCH))
+    approve("stopped")
+    world.execute("stopped", "start")
+    world.execute("stopped", "submit", "probe")
+    world.service.finish("CANCELLED")
+    (attempt,) = world.execute("stopped", "inspect")["attempts"]
+    assert attempt["state"] == "failed"
+    bill = ["--usage-usd-micros", "40", "--billed-usd-micros", "40"]
+    bill += ["--receipt-id", "bill-2", "--observed-at", str(world.now())]
+    receipt = world.execute("stopped", "settle", "probe", *bill)
+    assert (receipt["units"], receipt["cancelled"]) == (40, False)
+    apply("stopped", receipt)
+    world.execute("stopped", "inspect")
+    assert world.service.created == created + 1
+
+
+def live_status(world: World, run_id: str) -> Result:
+    """Read the saved checkpoint of a run that is on hold."""
+    config = live._load(world.root / "live.toml", live.Config)
+    item = live.approved(config, PROJECT, run_id)
+    journal = Journal(world.bucket, item.schedule.run(item.file.policy))
+    return live.status(journal.read().manifest)
 
 
 class Ledger(MemoryAccounting):
@@ -267,6 +377,8 @@ class Local:
             for key in ledger.reserved:
                 if str(key) == receipt["attempt"]:
                     ledger.settled[key] = Amount(receipt["units"])
+                    if receipt["cancelled"]:
+                        ledger.cancelled.add(key)
 
 
 @pytest.fixture
@@ -285,13 +397,65 @@ def local(
 
     monkeypatch.setattr(live, "LedgerFence", lambda *_: fence)
     monkeypatch.setattr(live, "ScheduledAccounting", accounting)
-    world = build(root, settings, pin, fence.now, lambda _: nullcontext())
+    world = build(root, settings, pin, fence.now, lambda *_: nullcontext())
     return Local(world, fence, ledgers)
 
 
 def test_documented_order(local: Local) -> None:
     rehearse_slurm(local.world, local.approve, local.apply)
     rehearse_batch(local.world, local.approve, local.apply)
+
+
+def test_refused_and_cancelled_jobs(local: Local) -> None:
+    rehearse_slurm(local.world, local.approve, local.apply)
+    rehearse_problems(local.world, local.approve, local.apply)
+
+
+def test_refused_batch_reservation_recovers(local: Local) -> None:
+    world = local.world
+    rehearse_slurm(world, local.approve, local.apply)
+    scope = world.configure("cloud", "batch", dict(BATCH))
+    local.approve("cloud")
+    world.execute("cloud", "start")
+    ledger = local.ledgers[scope["scope_id"]]
+    ledger.ceilings["batch"] = Amount(1)
+    with pytest.raises(Hold, match="insufficient budget"):
+        world.execute("cloud", "submit", "probe")
+    assert not ledger.reserved and not live_status(world, "cloud")["attempts"]
+    ledger.ceilings["batch"] = Amount(690)
+    assert not world.execute("cloud", "inspect")["attempts"]
+    world.execute("cloud", "submit", "probe")
+    assert world.service.created == 1
+
+
+def test_run_limits_stay_below_the_shared_ceilings(local: Local) -> None:
+    compute = {"max_seconds": 1000, "max_attempts": 1}
+    for limits in ((5001, 1, 10), (1800, 1001, 10), (1800, 1, 31)):
+        with pytest.raises(Hold, match="shared ceiling"):
+            local.world.configure("run", "slurm", dict(compute), limits)
+
+
+def test_scope_refuses_a_short_kill_grace(local: Local) -> None:
+    local.world.cluster.config = "KillWait = 150 sec\nOverTimeLimit = 0 min\n"
+    with pytest.raises(Hold, match="kill grace"):
+        started(local)
+
+
+def test_repeated_settle_returns_the_first_output(local: Local) -> None:
+    world = started(local)
+    world.execute("run", "submit", "write")
+    world.cluster.finish(world.root / "attempts", "100")
+    first = world.execute("run", "settle", "write")
+    local.fence.time += 5
+    assert world.execute("run", "settle", "write") == first
+    (path,) = world.root.glob("run.*.receipt.json")
+    assert path.stat().st_mode & 0o777 == 0o600
+    world.cluster.rows["100"] |= {"ElapsedRaw": "30", "CPUTimeRAW": "60"}
+    with pytest.raises(Hold, match="differs"):
+        world.execute("run", "settle", "write")
+    path.write_text("{")
+    with pytest.raises(Hold, match="unreadable"):
+        world.execute("run", "settle", "write")
 
 
 def started(local: Local) -> World:
@@ -364,9 +528,51 @@ def test_project_must_match_the_owner_pin(local: Local) -> None:
         live.execute([*options, "inspect"], world.clients)
 
 
-def test_static_database_password_is_refused() -> None:
-    with pytest.raises(Hold, match="password"):
-        live.connect("host=localhost password=" + "x" * 3)
+@pytest.fixture
+def proxy(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A short, owner-only directory, because socket paths are limited."""
+    for name in list(os.environ):
+        if name.startswith("PG"):
+            monkeypatch.delenv(name)
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        yield Path(directory)
+
+
+def test_database_session_uses_only_the_forwarded_socket(proxy: Path) -> None:
+    """The real client library sends the planned names to the Unix socket."""
+    received = []
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(proxy / ".s.PGSQL.5432"))
+        server.listen()
+        server.settimeout(5)
+
+        def answer() -> None:
+            peer, _ = server.accept()
+            with peer:
+                received.append(peer.recv(4096))
+
+        thread = Thread(target=answer)
+        thread.start()
+        with pytest.raises(Hold, match="^database unavailable$"):
+            live.connect(str(proxy), "private", "test-broker@example-test.iam")
+        thread.join()
+    (startup,) = received
+    assert b"user\0test-broker@example-test.iam\0" in startup
+    assert b"database\0private\0" in startup
+
+
+def test_database_settings_cannot_be_redirected(
+    proxy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("PGHOSTADDR", "PGSERVICE", "PGPASSWORD", "PGOPTIONS"):
+        with monkeypatch.context() as changed:
+            changed.setenv(name, "x")
+            with pytest.raises(Hold, match="PG"):
+                live.connect(str(proxy), "private", "broker")
+    proxy.chmod(0o750)
+    for directory in (str(proxy), "relative", "localhost", str(proxy / "missing")):
+        with pytest.raises(Hold, match="socket"):
+            live.connect(directory, "private", "broker")
 
 
 def test_first_phase_cannot_repeat_after_success(local: Local) -> None:

@@ -113,7 +113,7 @@ class Site:
     # CPUs the scheduler allocates to a one-CPU request, for example 2 where it
     # hands out whole cores.
     allocation_cpus: int
-    # KillWait plus OverTimeLimit plus the interval between limit checks.
+    # More than KillWait plus OverTimeLimit, to cover the time between checks.
     kill_grace_seconds: int
     attempts: str
     squashfs: str
@@ -141,6 +141,19 @@ class Site:
                 seconds=WALL_SECONDS + self.kill_grace_seconds,
             )
         )
+
+
+def check_grace(site: Site, run: Runner = run) -> None:
+    """Compare the approved kill grace with the scheduler's own setting."""
+    argv = [f"{site.bin}/scontrol", "show", "config"]
+    output = run(argv, stdin="", timeout=COMMAND_SECONDS)
+    kill = re.findall(r"^KillWait\s*= (\d+) sec$", output, re.MULTILINE)
+    over = re.findall(r"^OverTimeLimit\s*= (\d+) min$", output, re.MULTILINE)
+    _require(len(kill) == len(over) == 1, "unknown scheduler kill delay")
+    _require(
+        site.kill_grace_seconds > int(kill[0]) + 60 * int(over[0]),
+        "kill grace does not exceed the scheduler's kill delay",
+    )
 
 
 def _template() -> dict[str, list[str]]:
@@ -237,6 +250,7 @@ class SlurmProbe:
 
     def ready(self, manifest: Manifest, phase: Phase) -> None:
         """Check inputs before a reservation makes a refusal expensive."""
+        check_grace(self.site, self.run)
         if phase == "resume":
             self._checkpoint(manifest)
         _require(

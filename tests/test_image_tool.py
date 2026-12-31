@@ -120,6 +120,15 @@ def test_build_once(tmp_path: Path) -> None:
         image.build(PLAN, tmp_path, REVISION, run)
     dirty = ""
     assert image.build(PLAN, tmp_path, REVISION, run) == "sha256:" + "b" * 64
+    assert image.pushed(tmp_path, REVISION) == "sha256:" + "b" * 64
+    with pytest.raises(ValueError, match="unverified build"):
+        image.pushed(tmp_path, "b" * 40)
+    record = tmp_path / "build.json"
+    original = record.read_text()
+    for old, new in (("SUCCESS", "FAILURE"), ("build-aaa", "build-bbb")):
+        record.write_text(original.replace(old, new))
+        with pytest.raises(ValueError, match="unverified build"):
+            image.pushed(tmp_path, REVISION)
     config = json.loads((tmp_path / "cloudbuild.json").read_text())
     assert config["serviceAccount"].endswith("/publisher@example")
     assert "--platform=linux/amd64" in config["steps"][0]["args"]

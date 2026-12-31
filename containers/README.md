@@ -20,10 +20,14 @@ reserve the conversion itself. Use a new restricted record directory.
 
 ```sh
 tool="uv run --locked python -m tools.image --project $PROJECT --settings $SETTINGS --owner-pin $PIN --records $RECORDS"
-$tool build --revision "$(git rev-parse HEAD)" # prints the pushed digest
-$tool resolve --pushed "$PUSHED"               # prints the platform digest
-$tool convert                                  # prints the image record
+$tool build --revision "$REVIEWED"   # prints the pushed digest
+$tool resolve --revision "$REVIEWED" # prints the platform digest
+$tool convert                        # prints the image record
 ```
+
+Copy `$REVIEWED` from the approved review, as a full commit ID. Never derive it
+from the checkout. `build` refuses any other checkout. `resolve` reads the
+pushed digest from the `build.json` recorded for that same commit.
 
 Before the first build, set `image_sha256` in the private settings to 64
 zeros. After `resolve`, set it to the printed platform digest and have the
@@ -111,8 +115,10 @@ Disable automatic retries and confirm site policy enforces the bounds.
   against every applicable limit. Require confirmation before dispatch.
   Charge allocated rather than requested CPUs, for the time limit plus the
   time the scheduler takes to end a job. Set both explicitly as
-  `allocation_cpus` and `kill_grace_seconds`. For example, a scheduler that
-  hands out two CPUs and needs 150 seconds to stop a job requires
+  `allocation_cpus` and `kill_grace_seconds`. The grace must exceed
+  `KillWait` plus `OverTimeLimit`. `scope` and every submission read both from
+  `scontrol show config` and refuse a smaller one. For example, a scheduler
+  that hands out two CPUs and a grace of 150 seconds require
   2 x (300 + 150) = 900 CPU-seconds per attempt, not 300.
   Hold if exposure is unbounded or any control is unverified.
 - Include separate model and other charges. Count settled usage and open
@@ -156,13 +162,20 @@ Disable automatic retries and confirm site policy enforces the bounds.
 a schedule or this page grants nothing. Copy
 [live.example.toml](live.example.toml) and one
 [run.example.toml](run.example.toml) per run outside the checkout. Install the
-cloud clients with `uv sync --locked --extra compute`. The process holds the
-accountant session and the checkpoint bucket, so never run it as the agent's
-own identity.
+cloud clients with `uv sync --locked --extra compute`.
+
+An operator whom the owner allows to act as the plan's `broker` account runs
+every command. An agent may prepare the files and read the output, but never
+holds that permission. The process acts only as `broker` for storage, Batch,
+logs and the ledger, whatever login is active, and checks this first. `broker`
+can reserve but not settle. The accountant is a different person or service on
+a different login. It can settle but not reserve. First
+[grant the permissions](#permissions) and
+[open the database route](#database-route).
 
 ```sh
 live="uv run --locked --extra compute python -m tools.live --config $CONFIG --project $PROJECT"
-$live --run-id "$RUN" scope          # offline, prints what the owner approves
+$live --run-id "$RUN" scope          # opens no session, prints what the owner approves
 $live --run-id "$RUN" start          # creates the checkpoint, reserves the session
 $live --run-id "$RUN" submit write   # reconciles first, submits at most once
 $live --run-id "$RUN" inspect        # reconnects after any interruption
@@ -183,10 +196,16 @@ inspect. Never repeat a submission by hand.
 3. **Settle Slurm.** `settle` reads final usage from `sacct` and prints
    `observed_at` in Unix seconds. The accountant
    checks it and calls `authority.settle`. Inspect once more, then settle the
-   model session last.
+   model session last. A repeated `settle` prints the first output again,
+   because a new time for a settled attempt holds the scope. If that output
+   got too old before use, have the accountant confirm that the ledger has no
+   receipt for the attempt. Then remove its `.receipt.json` file and repeat.
 4. **Approve a second scope for Batch.** Its request names the finished
    second-phase job, so it cannot exist earlier. Use a new run ID and session.
-   Lower its limits by what the first scope spent or still holds.
+   Each run file has its own `[limits]`. Subtract what the first run spent or
+   still holds from the shared ceilings. Leave the shared settings unchanged,
+   since they are part of the first scope. The tool refuses Batch limits that
+   exceed what the Slurm run left.
 5. **Run Batch** with `start`, `submit probe`, `inspect` and `settle probe`.
    Settlement needs the final priced usage and billing, which must agree
    exactly.
@@ -195,3 +214,69 @@ inspect. Never repeat a submission by hand.
 reservation. It must still be unsettled, and `session_seconds` must not have
 passed. Allow for the queue, both phases and a later recovery. After it expires
 the accountant reconciles outside this tool.
+
+### When a run is on hold
+
+No case below assumes that a job did not run.
+
+| Situation | What to do |
+| --- | --- |
+| The ledger refused a reservation | Fix the printed reason. `inspect` clears the unused attempt after the ledger and the backend both show nothing. |
+| Batch refused the request or never answered | Wait a minute and `inspect`. If the job is absent, the accountant looks for its creation in the audit log. Only if there is none, the accountant settles it as cancelled with zero use. `inspect` then accepts it. |
+| Someone cancelled a job | `inspect`, then `settle`. A job that never started settles as cancelled. One that started counts as failed and settles with its real usage. |
+| Someone deleted a Batch job | Permanent hold. The accountant settles from billing records, outside this tool. Never delete a job before settlement. |
+| The process died during `inspect` | `inspect` again after the lease expires. This never submits. If an attempt then shows as failed or cancelled, the hold stays and that work needs a new scope. `settle` still works. |
+
+### Permissions
+
+Grant each on the named resource, not on the project, where possible.
+
+| Identity | Permission | Needed by |
+| --- | --- | --- |
+| Operator | Token creator on `converter` and `broker` | `resolve`, `convert`, all live commands |
+| Operator | Cloud Build editor, account user on `image_publisher`, bucket metadata read and object create on the Cloud Build source bucket | `build` |
+| Operator | IAP tunnel user and OS Login on the proxy VM, instance read | Database route |
+| `image_publisher` | Writer on the image repository, object read on the source bucket, log writer | `build` |
+| `converter` | Reader on the image repository | `resolve`, `convert` |
+| `broker` | Bucket metadata read and object read, create and delete on the checkpoint bucket. Replacing an object needs delete | All live commands except `scope` |
+| `broker` | Cloud SQL client and instance user, database login enrolled by the [database script](../development/README.md) | All live commands except `scope` |
+| `broker` | Service usage consumer on the project | Every Google API call |
+| `broker` | Batch job editor, account user on `batch_pull`, log viewer | `submit probe`, `inspect`, `settle probe` |
+| `batch_pull` | Reader on the image repository, Batch agent reporter, log writer | The Batch job |
+| Proxy VM account | Token creator on `broker` | Database route |
+| `accountant` | Cloud SQL client and instance user, enrolled database login, audit log and billing read | Settlement |
+
+The owner enables the Artifact Registry, Batch, Cloud Build, Cloud SQL Admin,
+Compute Engine, IAM Credentials, IAP, Logging and Storage APIs. The tools never
+enable a service. The run needs two buckets, the Cloud Build source bucket and
+the private checkpoint bucket.
+
+### Database route
+
+The instance has no public address. A small VM without an external address, in
+the same private network, runs the
+[Cloud SQL Auth Proxy](https://cloud.google.com/sql/docs/postgres/sql-proxy).
+Its subnetwork needs private Google access. Its firewall admits only SSH from
+Google's Identity-Aware Proxy.
+
+```sh
+# On the VM, as the same user that opens the tunnel
+install -d -m 0700 "$REMOTE"
+cloud-sql-proxy --private-ip --auto-iam-authn \
+  --impersonate-service-account="$BROKER_ACCOUNT" \
+  --unix-socket="$REMOTE" "$CONNECTION_NAME"
+
+# On the broker host
+install -d -m 0700 "$SOCKETS"
+gcloud compute ssh "$VM" --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap -- \
+  -N -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes \
+  -L "$SOCKETS/.s.PGSQL.5432:$REMOTE/$CONNECTION_NAME/.s.PGSQL.5432"
+```
+
+Set `database_socket` to `$SOCKETS`. Keep both paths below about 100
+characters, the limit for a Unix socket. The proxy logs in as `broker` for
+anyone who reaches a socket, so both directories must be owner-only. The tool
+checks its own one. It takes the database and login names from the approved
+plan and the ledger session confirms them. It uses no password and refuses to
+run while any `PG*` variable is set. If the tunnel drops, the broker loses its
+lock and stops before submitting. The accountant uses a separate proxy.

@@ -7,7 +7,7 @@ by the service is compared with the request field by field, never by label.
 import json
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from prima_cell_kg.checkpoint import (
@@ -43,6 +43,9 @@ _STATES = {
     "RUNNING": "running",
     "SUCCEEDED": "succeeded",
     "FAILED": "failed",
+    # A cancelled job may have run and cost something. Its billing decides.
+    "CANCELLATION_IN_PROGRESS": "running",
+    "CANCELLED": "failed",
 }
 
 
@@ -174,6 +177,7 @@ class BatchProbe:
     """Submitter, inspector and accountant adapter over one evidence snapshot."""
 
     probe: Probe
+    project_number: int
     container: ContainerImage
     max_seconds: int
     slurm: SlurmResult
@@ -206,6 +210,12 @@ class BatchProbe:
         except ValueError:
             raise Hold("request outside the approved probe") from None
 
+    def _named(self, job: Job, name: str) -> bool:
+        """The service may name a project by its ID or by its number."""
+        project = f"projects/{self.probe.project}/"
+        numbered = f"projects/{self.project_number}/"
+        return name in (job.resource, job.resource.replace(project, numbered, 1))
+
     def submit(self, manifest: Manifest, intent: Intent, now: int, until: int) -> str:
         job = self._job(intent)
         parent, _, job_id = job.resource.partition("/jobs/")
@@ -221,7 +231,7 @@ class BatchProbe:
             raise
         except Exception:  # noqa: BLE001 - suppress provider diagnostics
             raise Hold("unconfirmed Batch submission") from None
-        if created != job.resource:
+        if not self._named(job, created):
             raise Hold("unexpected Batch resource")
         return job_id
 
@@ -239,7 +249,7 @@ class BatchProbe:
             staged = returned(lines)
         label = (found.get("labels") or {}).get("attempt")
         actual = Job(
-            found["name"],
+            job.resource if self._named(job, found["name"]) else found["name"],
             job.attempt_id,
             job.request_digest if exact else "different configuration",
             str(effective["worker"]),
@@ -264,24 +274,36 @@ class BatchProbe:
             raise
         except Exception:  # noqa: BLE001 - suppress provider diagnostics
             raise Hold("Batch inspection unavailable") from None
-        self.evidence = self._snapshot(matches)
+        # The service denied that this exact job exists. The checkpoint still
+        # requires the ledger to show no reservation or a cancellation.
+        self.evidence = replace(
+            self._snapshot(matches), verified_empty=None if matches else job
+        )
         return self.evidence.lookup(intent, job_id)
 
     def binding(self) -> tuple[BatchTarget, ContainerImage, str, Amount, int]:
         return self.evidence.binding()
 
     def __call__(self, attempt: Attempt) -> tuple[str, str | None]:
-        return self.evidence(attempt)
+        evidence = self.evidence
+        if attempt.state == "cancelled":
+            # Reached only after the accountant's final cancellation. An exact
+            # empty search must agree with it and cannot replace it.
+            evidence = replace(
+                evidence, nonexecution=evidence.verified_empty, verified_empty=None
+            )
+        return evidence(attempt)
 
 
 class GoogleJobs:
     """Official Batch client. Every call names the explicit project."""
 
-    def __init__(self, project: str) -> None:
+    def __init__(self, credentials: Any) -> None:
         self._api = provider("google.cloud.batch_v1")
         self._errors = provider("google.api_core.exceptions")
         self._client = self._api.BatchServiceClient(
-            client_options={"quota_project_id": project}
+            credentials=credentials,
+            client_options={"api_endpoint": "batch.googleapis.com"},
         )
 
     @contextmanager
@@ -327,10 +349,11 @@ class GoogleJobs:
 class GoogleLogs:
     """Official Logging client, limited to one job's task output."""
 
-    def __init__(self, project: str) -> None:
-        logging = provider("google.cloud.logging")
-        self._client = logging.Client(
-            project=project, client_options={"quota_project_id": project}
+    def __init__(self, project: str, credentials: Any) -> None:
+        self._client = provider("google.cloud.logging").Client(
+            project=project,
+            credentials=credentials,
+            client_options={"api_endpoint": "logging.googleapis.com"},
         )
 
     def lines(self, project: str, uid: str, since: str) -> Iterable[str]:
