@@ -208,8 +208,16 @@ inspect. Never repeat a submission by hand.
    since they are part of the first scope. The tool refuses Batch limits that
    exceed what the Slurm run left.
 5. **Run Batch** with `start`, `submit probe`, `inspect` and `settle probe`.
-   Settlement needs the final priced usage and billing, which must agree
-   exactly.
+   Settlement needs the final priced usage and billing, both in USD before
+   credits. Wait until all of the job's billing rows have posted, and count
+   each row once. The tool cannot check this. The two amounts may differ by at
+   most the owner pin's `batch_billing_tolerance_usd_micros`, in either
+   direction, and the billed amount is charged. Neither may exceed the
+   reservation. The output also shows the priced usage, so the accountant can
+   see an accepted difference. A tolerance at or above the reservation accepts
+   any bill within it, even zero, so pin a smaller value for small jobs. The
+   owner approved up to 50,000 millionths (0.05 USD) per job for M1
+   development.
 
 **Recovery needs an open session.** Every inspection checks the original model
 reservation. It must still be unsettled, and `session_seconds` must not have

@@ -569,6 +569,9 @@ def settle(live: Session, name: str, billing: Billing | None) -> dict[str, Any]:
         "gpu_seconds": gpu_seconds,
         "cancelled": cancelled,
     }
+    if billing is not None:
+        # Show the accountant any difference that the tolerance accepted.
+        result["priced_usage_usd_micros"] = billing.usage_usd_micros
     file = f"{live.item.file.run_id}.{attempt.intent.attempt_id.hex}.receipt.json"
     return _first(Path(live.item.config.runs) / file, result)
 

@@ -424,6 +424,14 @@ use it. The [permission list](../containers/README.md#permissions) names what
 each identity needs. Give no other workload access. `development_project_number` in the owner pin proves who owns
 that globally named bucket.
 
+`batch_billing_tolerance_usd_micros` in the owner pin is the most a final Batch
+bill may differ from priced usage, per job and in either direction. It is
+required and the code refuses more than 50,000 millionths (0.05 USD), the limit
+the owner approved for M1 development. Zero demands equality. The billed amount
+is charged. The tolerance never raises a reservation. The workload settings and
+run files cannot set it. Any change alters the Batch request and needs a new
+scope approval.
+
 Release export and restoration checks also require separate approval.
 Keep publication closed until an isolated exporter has verified access to
 the frozen working view and a distinct export staging prefix. Assign and
