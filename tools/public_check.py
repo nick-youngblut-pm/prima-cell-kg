@@ -44,7 +44,13 @@ def file_violation(name: str, data: bytes) -> str | None:
     path = PurePosixPath(name)
     if path.parts[:1] == ("review",):
         return "review report"
-    if path.suffix not in TEXT and path.name not in SPECIAL:
+    terraform = name in {
+        "infrastructure/versions.tf",
+        "infrastructure/imports.tf",
+        "infrastructure/main.tf",
+        "infrastructure/.terraform.lock.hcl",
+    }
+    if not terraform and path.suffix not in TEXT and path.name not in SPECIAL:
         return "file type"
     # Only the writer's exact suffix constant. Keep artifact paths, captured
     # output and every other source string subject to the same checks.
