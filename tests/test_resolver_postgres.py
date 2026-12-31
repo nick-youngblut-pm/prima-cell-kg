@@ -3,13 +3,14 @@
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from psycopg import errors
 
 from prima_cell_kg.adapter_validation import Adapter
 from prima_cell_kg.consensus import SCORING_VERSION
-from prima_cell_kg.promotion import Request
+from prima_cell_kg.promotion import Request, derive_profile
 from prima_cell_kg.resolver import Location, resolve
 from prima_cell_kg.schema import Database
 from prima_cell_kg.snapshot import freeze_default
@@ -89,7 +90,7 @@ def test_only_published_and_ready_releases_resolve(
     )
     # The copy for "one" is ready but nothing has approved its release.
     refused(*draft, *lookups)
-    profile = promotion.profile()
+    profile = derive_profile(owner, "one", uuid4())
     proof = promotion.validate(
         owner, release, reviews, Request(release.manifest_sha256, 0), profile
     )
@@ -130,7 +131,7 @@ def test_only_published_and_ready_releases_resolve(
         newer,
         reviews,
         Request(newer.manifest_sha256, 1),
-        promotion.profile(),
+        derive_profile(owner, "two", uuid4()),
         profile,
     )
     graph["approver"].execute(ledger.PROMOTE, (scope, proof.request.digest))

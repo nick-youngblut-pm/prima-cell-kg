@@ -3,7 +3,7 @@
 Use `prima_cell_kg.calibration` to rehearse a fixed review design on small,
 deliberately incorrect examples. **Every result still requires manual promotion
 approval.** A passing comparison confers no live clearance. There is no
-custodian, hidden evaluation, model call, admission or publication step here.
+hidden evaluation, model call, admission or publication step here.
 
 ## Freeze one design per evidence class and scope
 
@@ -12,11 +12,9 @@ producer and reviewer model versions, both prompt versions and policy version.
 Use distinct canonical model identities. Supply a digest of the synthetic batch,
 a seed independent of outcomes, risk strata with exact sampling rates, an
 acceptable false acceptance limit and a simultaneous one-sided confidence level.
-Compute the batch digest over a canonical serialization of each case ID with
-its complete proposed record, source material and expected error. Recompute
-it before evaluation and stop on any mismatch. The evaluator sees only case
-metadata and checks the supplied digest's format. It cannot detect edits to
-the underlying content if the old digest is reused.
+Compute the batch digest with `challenge_digest`. `measure` recomputes it
+and stops on any mismatch. Calling `evaluate` directly checks only the
+digest's format and cannot detect edits to the underlying content.
 
 All values below are illustrative.
 
@@ -32,7 +30,7 @@ from prima_cell_kg.calibration import (
     evaluate,
 )
 
-scope = Scope("toy", "sign", "support", "p1", "a", "r1", "b", "v1")
+scope = Scope("toy", "sign", "support", "p", "1", "a", "r", "1", "b", "v1")
 cases = tuple(
     Case(f"{risk}-{c}-{i}", f"{risk}-{c}-u{i}", risk, c)
     for risk in ("new", "common")
@@ -47,6 +45,7 @@ plan = Plan(
     cases=cases,
     maximum_false_acceptance=Fraction(1, 2),
     confidence=Fraction(19, 20),
+    controls=tuple(f"control-{i}" for i in range(8)),
 )
 assert plan.minimum_per_cell == 8
 
@@ -57,6 +56,8 @@ rows = [
     for sample in plan.samples
     for i in sample.selected_ids
 ]
+# It must also accept every correct control.
+rows += [Decision(digest, i, True, True) for i in plan.controls]
 report = evaluate(plan, rows)
 assert report.counts.total == 115 and report.within_limit
 ```
@@ -80,6 +81,40 @@ without replacement. The example takes 15 new and 8 common cases per category.
 The immutable plan records the full frame, procedure version, derived minimum,
 cell populations and selected IDs. Its digest binds all of these and the inputs
 above, independent of input order.
+
+## Measure the offline reviewer
+
+`measure` obtains the decisions from
+[simulated review](evidence_review.md) instead of accepting them by hand.
+Stage one deliberately corrupted batch per case, keyed by case ID, and one
+correct batch per control. Put a mirrored experiment and its original in the
+same batch.
+
+```python
+plan = Plan(..., batch_digest=challenge_digest(batches), controls=controls)
+report = measure(plan, batches, adapter, reconstruct, inspect)
+```
+
+The reviewer must accept every control in the same run. One rejected control
+fails the report, so rejecting everything cannot pass. The plan needs at least
+`minimum_per_cell` controls.
+
+The reader returns `Absent` when it searched the source and the record is not
+there. Only a fabricated claim may get that answer. A plain `Unavailable`
+means the reviewer could not answer. It stops the run with no report, as does
+`Absent` for a record that exists. Never return `Absent` for an outage.
+
+`challenge_digest` covers every staged claim, source digest and review access.
+Any change after freezing stops the run. Each batch must also match the
+whole scope: source type, predicate, evidence class, models, versions,
+prompts and policy. `Scope.of` derives it from the staged report, review
+access and adapter rules, exactly as publication does. The producer staged the error and
+counts as accepting it. The reviewer falsely accepts only when every
+verdict on that batch accepts, so here disagreement means the reviewer
+caught the error. Run one plan per evidence class.
+[The test](../tests/test_calibration_review.py) covers all five categories
+and a reviewer that misses two of them. Its cases are public, so it
+measures the procedure and qualifies no reviewer.
 
 ## Interpret the result
 
@@ -112,6 +147,25 @@ targets the process generating examples. It does not estimate defects in a
 fixed batch. Synthetic examples only exercise the arithmetic. IDs cannot
 establish independence or rule out leakage. Confidence applies to this one
 prespecified plan, with no repeated looks, reseeding or pooling across plans.
+
+## Retain the outcome
+
+Wrap the report with the identity of the custodian who holds the cases
+and the producer whose claims it covers. They must differ.
+
+```python
+from prima_cell_kg.calibration import Calibration
+
+record = Calibration(custodian="custodian", producer="producer", report=report)
+saved = record.encode()
+assert Calibration.decode(saved, record.digest) == record
+```
+
+Keep the encoded bytes outside the database, including for failures. Decoding
+repeats the evaluation from the plan and decisions, so edited totals or
+bounds fail even with a matching digest. `scope.coverage` is the
+protected key for this evidence. The
+[publication rehearsal](promotion.md) checks it against the release.
 
 Changes to the frame, scope, models, prompts, policy or design require fresh
 decisions. A digest detects mismatches but cannot prove when a plan was frozen,

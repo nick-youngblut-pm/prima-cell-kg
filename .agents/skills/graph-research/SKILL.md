@@ -82,8 +82,9 @@ systematic errors until corrected and reviewed again.
 
 Individually review every exception, ambiguity and agent interpretation,
 even outside the sample. Reconstruct from source before seeing the proposal.
-Require agreement on all required fields. Adjudicate disagreements
-independently or quarantine. Hold if independent review is unavailable.
+Require agreement on all required fields. Quarantine every
+disagreement. M1 has no adjudication step. Hold if independent review is
+unavailable.
 Require a reviewer-issued verdict bound to scope and digest, with model and
 prompt versions and source-linked reasons for rejection. Distinguish batch
 coverage from individual verification.

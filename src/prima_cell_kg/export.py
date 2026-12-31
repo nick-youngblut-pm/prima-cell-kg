@@ -19,6 +19,7 @@ from pyarrow import parquet
 
 from prima_cell_kg._projection import INTEGERS, LISTS, TABLES, Table
 from prima_cell_kg.consensus import SCORING_VERSION, verify_consensus
+from prima_cell_kg.operations import Stage, measured, observe
 from prima_cell_kg.schema import Database, upgrade, verify_revision
 from prima_cell_kg.snapshot import (
     default_policy,
@@ -507,6 +508,12 @@ def _load(
     if db.info.transaction_status != TransactionStatus.IDLE:
         raise RuntimeError("Restore requires an idle target connection")
     rows, release = _decode(directory, manifest)
+    observe(
+        release.manifest_sha256,
+        release.membership_sha256,
+        release.policy_sha256,
+        len(rows["membership"]),
+    )
     with db.transaction():
         db.execute("SET LOCAL search_path = pg_catalog, public, pg_temp")
         db.execute("SET LOCAL row_security = off")
@@ -526,6 +533,7 @@ def _load(
     return release
 
 
+@measured(Stage.RESTORE)
 def restore_release(
     target: Database,
     directory: Path,
@@ -542,6 +550,7 @@ def restore_release(
     )
 
 
+@measured(Stage.EXPORT)
 def export_release(
     working: Database, target: Database, root: Path, snapshot_id: str
 ) -> VerifiedRelease:

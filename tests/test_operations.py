@@ -11,6 +11,8 @@ from prima_cell_kg.operations import (
     IntegrityChecks,
     ReleaseCosts,
     ReleaseProfile,
+    Removal,
+    Stage,
     compare_releases,
     telemetry_json,
 )
@@ -28,30 +30,41 @@ IDS = {
 
 def test_only_sanitized_fields_reach_payload() -> None:
     encoded = telemetry_json(
-        **IDS, result_count=0, latency_ms=27, error=ErrorClass.DENIED
+        stage=Stage.EXPORT,
+        **IDS,
+        result_count=0,
+        latency_ms=27,
+        error=ErrorClass.DENIED,
     )
     assert json.loads(encoded) == {
+        "stage": "export",
         **{key: sha256(value.bytes).hexdigest() for key, value in IDS.items()},
         "result_count": 0,
         "latency_ms": 27,
         "error_class": "denied",
     }
     assert (
-        json.loads(telemetry_json(**IDS, result_count=1, latency_ms=0, error=None))[
-            "error_class"
-        ]
+        json.loads(
+            telemetry_json(
+                stage=Stage.RESTORE, **IDS, result_count=1, latency_ms=0, error=None
+            )
+        )["error_class"]
         is None
     )
 
 
-@pytest.mark.parametrize("field", [*IDS, "result_count", "latency_ms", "error"])
+@pytest.mark.parametrize(
+    "field", ["stage", *IDS, "result_count", "latency_ms", "error"]
+)
 @pytest.mark.parametrize(
     "value", ["prompt text", "fake-credential", "protected\nevidence"]
 )
 def test_sensitive_values_rejected_without_echo(
     field: str, value: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    args: dict[str, Any] = dict(IDS, result_count=0, latency_ms=27)
+    args: dict[str, Any] = dict(
+        IDS, stage=Stage.PROMOTION, result_count=0, latency_ms=27
+    )
     args[field] = value
     with pytest.raises(ValueError) as caught:
         telemetry_json(**args)
@@ -62,7 +75,9 @@ def test_sensitive_values_rejected_without_echo(
 @pytest.mark.parametrize("value", [True, -1, 2**63, 1.0, float("nan")])
 def test_invalid_measurements(value: Any) -> None:
     with pytest.raises(ValueError):
-        telemetry_json(**IDS, result_count=0, latency_ms=value, error=None)
+        telemetry_json(
+            stage=Stage.RESTORE, **IDS, result_count=0, latency_ms=value, error=None
+        )
     with pytest.raises(ValueError):
         ReleaseCosts(release=CANDIDATE, storage=value)
 
@@ -89,6 +104,36 @@ def test_release_costs_keep_unknowns_and_zeros_separate() -> None:
     assert costs.total_micro_usd is None
     assert replace(costs, transfer=32).total_micro_usd == 63
     assert ReleaseCosts(release=BASE).total_micro_usd is None
+
+
+def test_cost_report_keeps_missing_values_explicit() -> None:
+    costs = ReleaseCosts(release=CANDIDATE, model=1, worker=0)
+    data = costs.encode()
+    assert json.loads(data) == {
+        "format": "release-costs-v1",
+        "unit": "usd_micros",
+        "release": str(CANDIDATE),
+        "components": {
+            "model": 1,
+            "worker": 0,
+            "database": None,
+            "storage": None,
+            "backup": None,
+            "snapshot": None,
+            "transfer": None,
+        },
+        "total": None,
+    }
+    assert ReleaseCosts.decode(data) == costs
+    for before, after in (
+        (b'"total":null', b'"total":1'),
+        (b'"backup":null,', b""),
+        (b"usd_micros", b"usd"),
+        (b"costs-v1", b"costs-v2"),
+        (b'"model":1', b'"model":1.0'),
+    ):
+        with pytest.raises(ValueError, match="cost report"):
+            ReleaseCosts.decode(data.replace(before, after))
 
 
 OLD = ReleaseProfile(
@@ -168,6 +213,26 @@ def test_integrity_blocks_even_without_drift() -> None:
         missing.require_integrity()
 
 
+def test_unexplained_loss_blocks_without_a_threshold() -> None:
+    counts: dict[str, Any] = {name: {"only": 1000} for name in OLD.distributions}
+    before = replace(OLD, accepted=1000, **counts, rights_by_source={"only": "v1"})
+    single: dict[str, Any] = {name: {"only": 1} for name in counts}
+    after = replace(before, release=CANDIDATE, accepted=1, **single)
+
+    def compare(**removed: int) -> tuple[str, ...]:
+        reasons = {Removal[key]: n for key, n in removed.items()}
+        return compare_releases(before, after, PASSED, removed=reasons).blockers
+
+    assert compare() == compare(CORRECTION=998) == ("unexplained_loss",)
+    assert compare(CORRECTION=900, RIGHTS=99) == ()
+    # Additions cannot hide a loss that the publisher could not explain.
+    assert compare(CORRECTION=999, UNEXPLAINED=1) == ("unexplained_loss",)
+    grown = compare_releases(OLD, NEW, PASSED, removed={Removal.UNEXPLAINED: 1})
+    assert grown.accepted_delta > 0 and grown.removed == {"unexplained": 1}
+    with pytest.raises(ValueError, match="integrity"):
+        grown.require_integrity()
+
+
 def test_reject_inconsistent_inputs() -> None:
     with pytest.raises(ValueError, match="different release"):
         compare_releases(OLD, NEW, replace(PASSED, release=BASE))
@@ -182,6 +247,7 @@ def test_reject_inconsistent_inputs() -> None:
 def test_unresolved_failure_fields_stay_unknown() -> None:
     def encode(error: ErrorClass | None) -> str:
         return telemetry_json(
+            stage=Stage.EXPORT,
             run=IDS["run"],
             software=IDS["software"],
             release=None,

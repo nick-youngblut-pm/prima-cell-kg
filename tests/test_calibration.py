@@ -1,22 +1,26 @@
 from dataclasses import fields, replace
 from fractions import Fraction
+from hashlib import sha256
 from math import comb
 from typing import Any
 
 import pytest
 
 from prima_cell_kg.calibration import (
+    Calibration,
     Case,
     Challenge,
     Counts,
     Decision,
+    Drill,
+    DrillKind,
     Plan,
     Scope,
     Stratum,
     evaluate,
 )
 
-SCOPE = Scope("toy", "sign", "support", "p1", "a", "r1", "b", "v1")
+SCOPE = Scope("toy", "sign", "support", "p", "1", "a", "r", "1", "b", "v1")
 
 
 def frame(size: int, *risks: str) -> tuple[Case, ...]:
@@ -38,7 +42,12 @@ def plan() -> Plan:
         frame(15, "new", "common"),
         Fraction(1, 2),
         Fraction(19, 20),
+        controls(8),
     )
+
+
+def controls(size: int) -> tuple[str, ...]:
+    return tuple(f"control-{i}" for i in range(size))
 
 
 def rejections(plan: Plan) -> list[Decision]:
@@ -47,7 +56,7 @@ def rejections(plan: Plan) -> list[Decision]:
         Decision(digest, i, False, False)
         for sample in plan.samples
         for i in sample.selected_ids
-    ]
+    ] + [Decision(digest, i, True, True) for i in plan.controls]
 
 
 def test_replay_and_risk_coverage(plan: Plan) -> None:
@@ -148,6 +157,7 @@ def test_zero_errors_need_59_cases_at_five_percent(plan: Plan) -> None:
         plan,
         strata=(Stratum("new", Fraction(1)),),
         cases=frame(59, "new"),
+        controls=controls(59),
         maximum_false_acceptance=Fraction(1, 20),
         confidence=Fraction(3, 4),
     )
@@ -188,8 +198,11 @@ def test_reject_incomplete_or_reused_frame(plan: Plan) -> None:
         {"strata": (Stratum("new", Fraction(1)),) * 2},
         {"strata": (Stratum("new", Fraction(0)),)},
         {"strata": (Stratum("new", Fraction(2)),)},
-        {"scope": replace(SCOPE, reviewer_model="P1")},
+        {"scope": replace(SCOPE, reviewer_model="P")},
         {"scope": replace(SCOPE, producer_prompt="")},
+        {"controls": controls(7)},
+        {"controls": (*controls(7), "control-0")},
+        {"controls": (*controls(7), "new-flipped_sign-0")},
     ],
 )
 def test_invalid_design(plan: Plan, change: dict[str, Any]) -> None:
@@ -220,6 +233,17 @@ def test_changed_scope_or_procedure_requires_fresh_decisions(plan: Plan) -> None
     for changed in designs:
         with pytest.raises(ValueError, match="exact plan"):
             evaluate(changed, rows)
+
+
+def test_rejecting_a_clean_control_fails_the_run(plan: Plan) -> None:
+    rows = rejections(plan)
+    rows[-1] = replace(rows[-1], reviewer_accepts=False)
+    report = evaluate(plan, rows)
+    assert report.counts == Counts(115, 0, 0)
+    assert report.rejected_controls == ("control-7",)
+    assert not report.within_limit
+    record = Calibration("custodian", "producer", report)
+    assert Calibration.decode(record.encode(), record.digest) == record
 
 
 def test_require_exact_complete_pairs(plan: Plan) -> None:
@@ -260,3 +284,50 @@ def test_unit_labels_must_be_valid_unicode(plan: Plan) -> None:
     malformed = replace(first, unit_id="unit-\ud83c\udf31")
     with pytest.raises(ValueError):
         replace(plan, cases=(malformed, *rest))
+
+
+def test_retained_report_repeats_the_evaluation(plan: Plan) -> None:
+    rows = rejections(plan)
+    record = Calibration("custodian", "producer", evaluate(plan, rows))
+    data = record.encode()
+    assert Calibration.decode(data, record.digest) == record
+    # Decision order cannot change the retained digest.
+    replay = replace(record, report=evaluate(plan, reversed(rows)))
+    assert replay.digest == record.digest
+    failed = replace(
+        record, report=evaluate(plan, [replace(r, reviewer_accepts=True) for r in rows])
+    )
+    assert not Calibration.decode(failed.encode(), failed.digest).report.within_limit
+    with pytest.raises(ValueError, match="calibration"):
+        Calibration.decode(data, failed.digest)
+    # A digest only proves which bytes were kept. The totals must also follow
+    # from the frozen plan and decisions.
+    accepted, rejected = b'"false_acceptances":115', b'"false_acceptances":0'
+    for before, after in (
+        (accepted, rejected),
+        (b'"upper_bound":"1"', b'"upper_bound":"1/4"'),
+        (b'"seed":"demo"', b'"seed":"other"'),
+        (b'"custodian":"custodian"', b'"custodian":"producer"'),
+        (b"calibration-v1", b"calibration-v2"),
+        (b"{", b" {"),
+    ):
+        forged = failed.encode().replace(before, after)
+        assert forged != failed.encode()
+        with pytest.raises(ValueError, match="calibration"):
+            Calibration.decode(forged, sha256(forged).hexdigest())
+
+
+def test_drill_requires_every_check() -> None:
+    checks = (("outside_scope_held", True), ("over_limit_held", True))
+    drill = Drill(DrillKind.DENIAL, "scope", "v1", "operator", checks)
+    assert drill.passed and Drill.decode(drill.encode(), drill.digest) == drill
+    failed = replace(drill, checks=(checks[0], ("over_limit_held", False)))
+    assert not Drill.decode(failed.encode(), failed.digest).passed
+    for invalid in ((), checks[:1], checks[::-1]):
+        with pytest.raises(ValueError, match="every required check"):
+            replace(drill, checks=invalid)
+    with pytest.raises(ValueError, match="every required check"):
+        replace(drill, kind=DrillKind.RECOVERY)
+    forged = failed.encode().replace(b"false", b"1")
+    with pytest.raises(ValueError, match="drill"):
+        Drill.decode(forged, sha256(forged).hexdigest())

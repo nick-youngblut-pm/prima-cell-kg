@@ -12,11 +12,12 @@ from typing import Any, Literal
 import psycopg
 from psycopg import sql
 
+from prima_cell_kg.authority import AUTHORITY_REVISION
 from prima_cell_kg.development import HISTORIES, VIEWS, development_plan
 from prima_cell_kg.schema import Database, _upgrade, verify_revision
 
 WORKING = "w011_report_coverage"
-PROTECTED = "p003_control_lock"
+PROTECTED = AUTHORITY_REVISION
 
 
 def plan_digest(plan: dict[str, Any]) -> str:
