@@ -23,12 +23,17 @@ compute = [
     "google-cloud-logging>=3.11,<4",
     "google-cloud-storage>=3,<4",
 ]
+# Operator commands against the managed database
+live = [
+    "cloud-sql-python-connector[psycopg]>=1.24.4,<2",
+    "google-cloud-storage>=3,<4",
+]
 
 [dependency-groups]
 # Include the cloud clients, so that CI tests against them.
 dev = [
     "mypy>=1.15,<2",
-    "prima-cell-kg[compute]",
+    "prima-cell-kg[compute,live]",
     "pytest>=8.3,<10",
     "ruff>=0.11,<1",
 ]
@@ -36,6 +41,10 @@ dev = [
 [tool.mypy]
 strict = true
 files = ["src", "tests", "tools"]
+
+[[tool.mypy.overrides]]
+module = "google.cloud.storage"
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 addopts = "--strict-markers --import-mode=importlib"

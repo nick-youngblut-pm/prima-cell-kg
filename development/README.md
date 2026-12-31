@@ -1,12 +1,12 @@
 # Development access and verification
 
-**Hold all live work.** This directory produces an offline configuration for
-owner review. The separate restricted script changes databases only when
-called with administrator sessions. No deployment is authorized. Synthetic
-success says nothing about cloud access, spend authority or production.
-Production needs independent configuration and approval.
-**Cloud SQL bootstrap is unverified. Keep even empty setup on hold.**
-See the [role requirements](#restricted-database-script) before planning setup.
+**Every live action needs its own owner approval.** The offline plan and
+the [operator commands](../src/prima_cell_kg/live.py) grant none. They cover
+synthetic development only. Synthetic success says nothing about spend
+authority or production, which needs independent configuration and approval.
+**The Cloud SQL role assumptions are unverified.** Run the
+[inventory](#check-the-roles-first) before creating any role or database and
+hold on every difference.
 
 ## Build the private plan
 
@@ -37,20 +37,20 @@ See the [role requirements](#restricted-database-script) before planning setup.
    by project number against trusted metadata, even on reads. Stop if target
    resolution is unavailable or ambiguous.
 
-```python
-from prima_cell_kg.development import development_plan
-
-plan = development_plan(
-    settings_path,
-    owner_pin=owner_controlled_path,
-    effective_project=resolved_client_project,
-    resource_project=verified_resource_project,
-)
+```bash
+uv sync --locked --no-dev --extra live
+LIVE=(uv run --no-sync python -m prima_cell_kg.live
+      --settings "$SETTINGS" --owner-pin "$OWNER_PIN" --project "$PROJECT")
+"${LIVE[@]}" plan
 ```
+
+This prints the plan and its SHA-256 without contacting a provider. Review
+the plan, then have the owner record that digest under change control. Never
+take the approved digest from the command that uses it.
 
 The plan binds the database names, enrolled identities and permitted restores. It does
 not validate provider availability, authenticate inputs or install grants.
-No plan on error. Keep it in memory. Bind the reviewed revision, canonical
+No plan on error. Keep the output private. Bind the reviewed revision, canonical
 plan digest, owner pin and resource inventory to the change approval.
 
 **Before every operation**, including provisioning, writes and submissions,
@@ -89,8 +89,8 @@ contents, service keys or static database passwords in configuration or logs.
   and verified read-only pulls from the same repository by the selected
   workers. This plan grants no such access.
 - Use a private network with no public SQL endpoint. Require encrypted
-  transport and Cloud SQL PostgreSQL 16 IAM authentication. Use the Python
-  Connector with private IP and automatic IAM authentication for the SDK. Bind only
+  transport, connector enforcement and Cloud SQL PostgreSQL 16 IAM
+  authentication. Run every command from a host inside that network. Bind only
   necessary instance connection and login permissions. Confirm the
   [IAM login name](https://docs.cloud.google.com/sql/docs/postgres/iam-logins)
   for each account by removing the final `.gserviceaccount.com`.
@@ -135,9 +135,37 @@ contents, service keys or static database passwords in configuration or logs.
 
 Use owner-approved GCP infrastructure tooling for the Cloud SQL instance.
 [The script](../src/prima_cell_kg/provision.py) accepts existing psycopg
-sessions only. It has no client factory or credential provider. Keep it
-behind an owner-controlled launcher with workload access denied.
-Never expose these operations to the SDK, main agent or a job manifest.
+sessions. The [session factory](../src/prima_cell_kg/cloudsql.py) opens them
+through the [Cloud SQL Python Connector](https://github.com/GoogleCloudPlatform/cloud-sql-python-connector#readme),
+which supports psycopg 3, with private IP and automatic IAM authentication.
+It takes the project and instance from the operator, never from the active
+gcloud configuration. Before connecting it checks the approved digest and
+compares the provider's instance record with the plan.
+
+Each command impersonates only the service account for its duty. Grant an
+operator permission to impersonate just the accounts for that person's own
+duties, for one approved window. Anyone who can impersonate both the
+approver and the accountant, or the broker and the accountant, defeats the
+separation. A shared host identity must have none of these permissions.
+Never expose these commands to the SDK, main agent or a job manifest.
+
+**Run on the VM, logged in as yourself.** These commands cannot use the
+[SOCKS5 forward](../containers/README.md#database-route) that the compute tool
+uses, because the Python connector ignores `ALL_PROXY`. Run them on that VM,
+which also needs private Google access and HTTPS egress to Google APIs. The VM
+has no identity of its own. Each operator connects as their own user, runs
+`gcloud auth application-default login --disable-quota-project` with their own
+account and **must run `gcloud auth application-default revoke` before
+leaving**, even after a failure. Until then, anyone who controls the VM can act
+as that person. Never share the VM user or that login. The commands refuse a
+service account key or the host's own service account. They ask Google who
+is logged in and write that email to the evidence as `operator`, so a reviewer
+can check that different people approved and accounted. If Google asks for
+a quota project, only the approved project is accepted.
+
+Unset every `PG*` variable, `STORAGE_EMULATOR_HOST`, `API_ENDPOINT_OVERRIDE`
+and `GOOGLE_CLOUD_UNIVERSE_DOMAIN` first. They can redirect a session or a
+token to another host, so the commands stop before creating any client.
 
 **Development exception.** One keyless administrative service account can
 assume all four roles. This separates object ownership and limits accidental
@@ -206,40 +234,30 @@ and catalog visibility are **unverified Cloud SQL assumptions**. Hold on
 any discrepancy, missing record or inability to inspect. Never modify
 provider roles or infer actual grants from the configuration.
 
-**Before creating roles under the opt-in**, obtain separate approval and
-authenticate the creator and instance independently. In that creator
-session check the following read-only inventory, substituting the approved
-login and role names. Record the results privately.
+#### Check the roles first
 
-```sql
-SHOW createrole_self_grant;
-SELECT oid, rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
-       rolreplication, rolbypassrls
-FROM pg_catalog.pg_roles
-WHERE oid = 10 OR rolname IN (
-    'postgres', 'test-admin@example-test.iam', 'cloudsqlsuperuser',
-    'cloudsqliamserviceaccount', 'app_provisioner', 'app_working',
-    'app_protected', 'app_serving'
-);
-WITH actors AS (
-    SELECT oid FROM pg_catalog.pg_roles
-    WHERE rolname IN ('postgres', 'test-admin@example-test.iam')
-)
-SELECT g.rolname, r.rolname, m.grantor, m.admin_option, m.set_option, m.inherit_option
-FROM pg_catalog.pg_auth_members m
-JOIN pg_catalog.pg_roles g ON g.oid = m.roleid
-JOIN pg_catalog.pg_roles r ON r.oid = m.member
-WHERE m.roleid IN (SELECT oid FROM actors) OR m.member IN (SELECT oid FROM actors)
-   OR m.grantor IN (SELECT oid FROM actors)
-   OR r.rolname IN ('cloudsqlsuperuser', 'cloudsqliamserviceaccount');
+After the infrastructure owner creates the administrator's IAM database user
+and before anything else is created, the DBA opens the maintenance window.
+Remove PUBLIC rights from `postgres` and `template1`, then run
+`GRANT CONNECT ON DATABASE postgres TO "test-admin@example-test.iam"`.
+Without both, the inventory cannot connect or cannot come back clean. Then run:
+
+```bash
+APPROVED=(--approved-digest "$DIGEST" --instance "$CONNECTION_NAME" --evidence "$EVIDENCE")
+"${LIVE[@]}" inventory "${APPROVED[@]}"
 ```
 
-Require exactly the five expected identities, no existing owner roles,
-and only the last two rows of the table above. Verify the attributes
-of each group separately from its login. Stop if
-[`createrole_self_grant`](https://www.postgresql.org/docs/16/runtime-config-client.html#GUC-CREATEROLE-SELF-GRANT)
-is unavailable or nonempty. It can add a self-grant alongside the automatic
-ADMIN membership. Recheck in the same session immediately before creation.
+It connects to `postgres` as the administrator, changes nothing and lists
+every difference from the assumptions above at once. It checks the server
+version, role attributes, every member of `cloudsqlsuperuser` and the IAM
+marker, both directions of membership with each grantor and flag, marker dependencies, `createrole_self_grant` defaults and overrides,
+existing owner roles or planned databases (even closed ones), and PUBLIC or login rights on
+each database. Workload logins appear only once they exist. Any difference
+is a hold for the owner to resolve. Never edit a provider role or relax the
+script to clear one. A clean result approves nothing. Revoke the CONNECT grant if creation does
+not follow in the same window. The temporary DBA must
+still run `SHOW createrole_self_grant` in the creator session immediately
+before creation, because a connection option can change it there.
 
 **Synthetic illustration.** Only the provisioner has CREATEDB among
 the four owners. The administrative login and the working, protected and
@@ -260,138 +278,70 @@ GRANT app_provisioner, app_working, app_protected, app_serving
 
 ### Verify before database changes
 
-The script does not create roles or repair memberships. Before any real
+The commands do not create roles or repair memberships. Before any real
 role creation, require separate authorization and verification of the
 instance, built-in identities, initial grants and audit trail. After
 creation, reconcile the creation events, role names, OIDs and grantors with
-the approved change record. Confirm the grants came from that built-in
-creator, with no role replacement or intervening regrant. Names and current
-catalog rows alone cannot prove this history. Keep authenticated evidence
-and independent signoffs outside the launcher and checkout.
-The verifier compares all flags. In the disposable PostgreSQL 16 test,
-revoking creator ADMIN with RESTRICT fails while its delegated grant
-exists. CASCADE would remove that grant too. This tests the dependency
-but cannot demonstrate a rejection with only the ADMIN flag changed.
+the approved change record. Names and current catalog rows alone cannot
+prove this history. Keep authenticated evidence and independent signoffs
+outside the checkout.
 
-For the opt-in only, the trusted launcher supplies a fresh
-`verified_postgres` argument to `Target` on each call. Use
-`prima_cell_kg.provision.VerifiedPostgres` with the verified
+For the opt-in only, write those verified facts to a private TOML file and
+pass it as `--creator-record` on every provisioning call. It holds
 `connection_name`, `approved_digest`, `postgres_oid`, `bootstrap_name`,
-`administrator_oid` and `role_oids`. The latter maps exactly
-`provisioner`, `working`, `protected` and `serving` to integer OIDs in
-any order. Never populate these records from the session being checked.
-The object carries trusted inputs and cannot authenticate them. Omit
-it in strict mode. Evidence for another instance, digest or identity
-must never be reused.
-
-Approve and verify a dedicated
-[Cloud SQL Auth Proxy v2](https://docs.cloud.google.com/sql/docs/postgres/connect-auth-proxy)
-with `--private-ip` and
-[automatic IAM](https://docs.cloud.google.com/sql/docs/postgres/iam-logins)
-(`--auto-iam-authn`). Bind the exact approved instance connection name and
-use a local Unix socket directory accessible only to that administrator.
-Connect psycopg through that socket with the pinned database and login.
-Check the proxy identity, instance, encrypted upstream path, renewal and
-local access denials. Stop if instance or session binding cannot be proven.
-All transport setup and verification remain pending.
+`administrator_oid` and a `[role_oids]` table with `provisioner`, `working`,
+`protected` and `serving`. Never fill it from the session being checked or
+reuse it for another instance, digest or identity.
 
 Pin approved Alembic revision IDs and use three distinct physical names.
-The `working` and `authority` steps both target `databases.private`.
+The `working` and `authority` tiers both target `databases.private`.
 Only `snapshot` and `sibling` use the serving history, one fresh database
-per reader. Split configurations are rejected. Do not copy records,
-rename, combine, stamp or adopt existing installations. Reconcile them
-under a separate approved plan. Use explicit packaged revision IDs. Verify they include
-the required objects before approval. Baselines alone are test inputs.
-Review the exact plan including grants, compute `plan_digest(plan)`, and
-record that SHA-256 separately under change control. Never derive the
-approved digest at execution. Approval must also bind code, expiry, tier,
-instance and identities. Require an authenticated instance binding from the
-connector and independently check the session belongs to that instance.
-PostgreSQL database names alone cannot prove this.
+per reader. Do not copy records, rename, combine, stamp or adopt existing
+installations. Serialize changes to roles, memberships and grants across the
+instance. The migration lock covers only its own database.
 
-For each authorized step, the launcher constructs a fresh
-`prima_cell_kg.provision.Target` with settings and owner pin paths, the
-independently approved digest, current effective and resource projects,
-verified instance connection name and approved tier. Serialize changes to
-roles, memberships and grants across the instance until the final commit.
-The migration lock covers only its own database. Keep external login gates
-closed throughout.
+### Run one step at a time
 
-Use a fresh idle connection per call, with the same pinned login, no
-pooling, startup role, prior role switch or ambient transaction. Close it
-afterward even on failure. The script verifies the database, client login,
-`session_user`, initial `current_user`, role attributes and memberships.
-It selects and checks the effective owner using
-[`SET LOCAL ROLE`](https://www.postgresql.org/docs/16/sql-set-role.html).
-Creation and the restore loader span transactions, so they use session
-selection and return to the login with `SET ROLE NONE`, closing the
-connection if that reset cannot be verified. Record both identities,
-step, target, time and result in restricted audit evidence.
+```bash
+"${LIVE[@]}" provision STEP "${APPROVED[@]}" --tier TIER --creator-record "$CREATOR"
+```
 
-1. For the private database use the `working` step once. For each reader
-   use its own step once. Only during creation may the bootstrap DBA grant
-   `GRANT CONNECT ON DATABASE postgres TO "test-admin@example-test.iam"`.
-   From the keyless login on `postgres`, run the read-only
-   `target.verify_bootstrap(admin, maintenance=True)`. Close the session.
-   Call `create_empty(admin)` on a fresh idle autocommit connection to `postgres`.
-   The provisioner owns the new database, removes PUBLIC access and gives
-   the login plain CONNECT. Only the protected or serving owner can delegate
-   CONNECT on its target. The creation itself cannot roll back. Close the
-   connection and have the DBA immediately run
-   `REVOKE CONNECT ON DATABASE postgres FROM "test-admin@example-test.iam"`
-   even on failure. Verify effective CONNECT is false and test denial with
-   a fresh session. Stop and reconcile any interruption. Never drop or
-   adopt a target on retry.
-2. On the new database run `target.verify_bootstrap(db, maintenance=False)`.
-   This rechecks the role graph and maintenance revocation. Every operation
-   repeats these checks before switching roles. Call `prepare(db)` on a
-   fresh connection to restrict `public` and permit
-   the corresponding owners to install their objects. This and subsequent
-   operations reject lingering maintenance access. **For empty closed setup,
-   stop here.** Keep workloads out and end the access window as described
-   below. Later steps require separate approval.
-3. For the private database call `migrate(db)` once per history.
-   The working owner uses `working` through `w011_report_coverage` and owns
-   `kg`, `snapshot_catalog` and the public rights ledger. The protected owner
-   uses `authority` through the protected head and owns `authority` and
-   `rehearsal`. Each owns only its own revision table. Use
-   `working.seal_private(db)` to revoke both CREATE grants from both owners.
-   Keep the provisioner outside application operations.
-4. On `working` call `stage_working(db)` to grant the private services
-   named working rights and the protected owner revision visibility.
-   On `authority` call `enroll(db)` for the pinned [principals](../docs/authority.md)
-   after independently reconciling model names and versions. Call `grant_authority(db)`
-   under separate approval. This verifies both histories, enrollment and
-   isolation, registers the publication login, checks object ownership and
-   grants and opens CONNECT in one transaction. Withhold external login
-   on any failure. Changes and rotation require a separately approved
-   drain, audit, revocation and re-enrollment procedure.
-5. For **snapshot or sibling**, leave the prepared database empty.
-   Never call `migrate` on serving targets. Keep the independent
-   [export rehearsal](../docs/export.md) on its own separately provisioned
-   target and loader login. Do not pass this administrative session to it.
-   For a separate reader copy the owner pins the approved final manifest SHA-256 in
-   `manifest_sha256`. A blank entry disables that restore. Review the new
-   plan digest and bind approval to the generation, reader, audience,
-   purpose, policy, content, current rights and exact immutable files.
-   Call `restore_and_grant(db, directory)` as the development administrator
-   with an idle, exclusive connection and an independently staged directory.
-   The script calls [`restore_release`](../docs/export.md) on this fresh,
-   closed database. The loader applies the serving revision sealed in the
-   release before copying verified Parquet through `COPY FROM STDIN`. Pin the
-   same revision in the plan (`s002_report_coverage` for new exports). A
-   mismatch leaves the copy closed.
-   After the private load commits, the provisioner revokes serving CREATE
-   on the database and public schema. The script rechecks the target and
-   reader, read-only views, revision, sealed files and restored results
-   under the migration lock before granting access in one transaction.
-   Treat any failure as a hold. A loaded copy can remain closed. Reconcile
-   uncertain commits independently and use a new generation for a rebuild.
-   Use a fresh reader or drain and revoke its previous access first.
-   Explicit database grants outside the plan also block the new grant.
+Each call runs exactly one step on a fresh connection and closes it. No step
+runs another. `EVIDENCE` must be an owner-only directory outside any
+checkout. The command writes the intent there before connecting, then the
+operator, identities, target and result. A file without a `finished` or
+`failed` line means the outcome is unknown. Exit status 0 means success, 1 a completed action that
+did not pass and 2 a hold. On a hold, reconcile before retrying.
+
+| Order | Step | Tier | Effect |
+| --- | --- | --- | --- |
+| 1 | `check-maintenance` | `working`, `snapshot` or `sibling` | Read-only role check on `postgres`, during the temporary CONNECT grant below |
+| 2 | `create` | Same | Create one closed database |
+| 3 | `check` | Same | Repeat the role check on the new database |
+| 4 | `prepare` | Same | Restrict `public` and allow the owners to install objects. **Stop here for empty setup.** |
+| 5 | `migrate` | `working`, then `authority` | Apply `w011_report_coverage` and `p004_calibration` under separate owners |
+| 6 | `seal` | `working` | Revoke CREATE from both owners |
+| 7 | `stage` | `working` | Grant named working rights to the two services |
+| 8 | `enroll` | `authority` | Enroll the pinned [principals](../docs/authority.md) |
+| 9 | `grant` | `authority` | Verify everything and open CONNECT in one transaction |
+| 10 | `restore` | `snapshot` or `sibling` | After steps 1–4 for that tier, load `--directory`, verify it and grant its reader |
+
+The administrator may hold CONNECT on `postgres` only for the
+[inventory](#check-the-roles-first) and steps 1 and 2. Revoke it immediately
+afterwards, even on failure. Creation cannot roll
+back. Never drop or adopt a target on retry.
+
+Never migrate a serving target. Pin the approved manifest SHA-256 in
+`manifest_sha256` first. A blank entry disables that restore. Pin the serving
+revision sealed in the release too (`s002_report_coverage` for new exports).
+A mismatch leaves the copy closed. A new pin needs a new digest and approval. A failed restore can leave a loaded, closed copy.
+Use a new generation for a rebuild. Keep the independent
+[export rehearsal](../docs/export.md) on its own target and login.
+Changes and rotation require a separately approved drain, audit, revocation
+and re-enrollment procedure.
 
 **End every access window**, including after preparation alone, either
-grant step or any failure. Close administrator sessions and the proxy.
+grant step or any failure. Close administrator sessions.
 For the opt-in, also close built-in `postgres` sessions and end temporary
 creator access. Disable the access path or rotate the creator credential
 under the approved procedure and verify the previous access fails.
@@ -519,25 +469,44 @@ policy, target, region, identity, expected and observed outcome, audit
 reference and expiry. Mark each pending until observed. Stop on any failure,
 isolate the target, revoke bindings and drain sessions before investigating.
 
-1. **Accounting before dispatch.** Isolate destructive drills in separately
-   approved disposable verification scopes with unique synthetic receipt
-   namespaces and attempts. Never reuse operational receipts. Have the
-   approver bind a finite scope, policy, expiry and each reviewed route to
-   the independent ledger. Compare
-   stored units, ceilings, receipt sources and maximum ages with the plan.
-   Exercise denial of direct writes to scope, caps, approvals, verdicts,
-   reservations and receipts, and cross-duty calls under real logins.
-   Verify the agent cannot assume any privileged identity. Race reservations
-   at the limit, replay an attempt and receipt, then check expiry, stale and
-   conflicting receipts and interruption. Require atomic charging once,
-   outstanding holds until independent settlement or verified cancellation,
-   and a stop on conflict or unbounded spend. Record transaction outcomes.
-   Only a newly committed true reservation can permit a new dispatch.
-   On false or uncertain commit, reconcile without resubmitting. Settle at
-   READ COMMITTED. Expect `settled` then `replay` for identical receipts.
-   Commit `conflict` or `overrun` to preserve the hold and stop work.
-   Confirm held scopes reject reservations. Independently verify a fresh
-   operational scope and all bounds before any real dispatch.
+1. **Denials and accounting before dispatch.** Run the drill right after
+   `grant` and before any other record exists, once per target:
+
+   ```bash
+   for target in private postgres template1; do
+     "${LIVE[@]}" drill "$target" "${APPROVED[@]}" || break
+   done
+   ```
+
+   After a restore, repeat it with `snapshot` and `sibling`. The drill
+   connects as every planned identity. A login without access must be refused
+   by the database, or refused a connection certificate if it has no database
+   user. Failing to read the instance record proves nothing. A login with
+   access tries every table, sequence, function, schema, role and grant-option
+   action outside its [permissions](#expected-application-permissions).
+   On `private` it also races four reservations for one budget, settles one
+   receipt twice at once and reports a changed receipt. It always ends by
+   holding its own scope, even after a failure, Ctrl-C, SIGHUP or SIGTERM. The
+   evidence names the scope before approving it and keeps every check so far.
+   If the last check is not `held`, or the process was killed outright, the
+   scope accepts work until it expires within 15 minutes. The
+   administrator is listed as `untested`. Verify its closed access separately.
+   Automatic promotion is [withheld here](../docs/promotion.md), so the drill
+   expects the publication login to be denied it. A timeout, missing object or failed impersonation counts as a
+   failure. It refuses a private database with other records and any release
+   except the synthetic fixture. Its operator needs temporary impersonation of
+   every planned account. Withdraw that before anyone approves an operational
+   scope. Check `cloudsqladmin`, late receipts and interrupted sessions
+   separately.
+
+   The designated approver then runs `approve-scope`, `allow-route` and
+   `approve-candidate`. Limits cannot exceed the approved plan. The broker
+   runs `reserve` and the accountant runs `settle`. Neither can do the other. Run each with `--help` for its arguments.
+   Dispatch only after `reserve` exits 0. Status 1 marks a replay.
+   `settle` takes a JSON receipt and the SHA-256 that the metering source
+   confirmed through a separate channel. Status 1 marks a committed `conflict`
+   or `overrun`, which holds the scope. The digest pins the bytes. It cannot
+   show that the source is honest.
 2. **Every attempt, including smoke tests.** Enforce concurrency and attempt
    caps outside the agent. Count concurrent jobs across the run. Count the
    initial attempt and retries per work item across restarts. Apply all
@@ -583,7 +552,16 @@ isolate the target, revoke bindings and drain sessions before investigating.
    and failed reader connections to all other databases, including private,
    sibling, maintenance (`postgres`) and templates. A timeout or
    missing object proves no denial.
-5. **Serving.** Keep generation, audience, purpose, identity and status in a
+5. **Serving.** First [seal the synthetic release](../docs/fixture-regression.md#seal-the-release)
+   away from this instance. `archive` uploads it as the publisher
+   while the builder verifies each object. It writes the pinned generations to
+   a new private file, `--pins`. Before uploading it checks that path, the
+   builder's access and that the release is absent. After a failure follow
+   [the recovery steps](../docs/export.md#recover-a-partial-archive). `fetch` recovers exactly those generations into a fresh directory
+   for `restore`. `storage-denials` confirms that every other identity gets a
+   403 on the pinned manifest. `read` prints sorted relationships and lineage
+   for one exact context under the reader's login.
+   Keep generation, audience, purpose, identity and status in a
    restricted catalog outside immutable manifests. Separate evaluation and
    inference. Activate only after membership, exclusion, digest, SDK parity
    and denial checks. On retirement block new opens, honor holds, drain and
@@ -594,10 +572,10 @@ isolate the target, revoke bindings and drain sessions before investigating.
    rights and exact parity from frozen artifacts. Test working backups and
    point-in-time recovery separately.
 
-Run `uv run --locked pytest tests/test_development.py -m 'not postgres'` for
-offline checks. Run the grant tests only on the fresh, disposable PostgreSQL
-16 CI cluster. A separate disposable container uses the same pinned image
-with a different bootstrap name so a non-superuser can be named `postgres`.
-The tests temporarily change the default maintenance database
-ACL, create and drop test databases and remove the synthetic roles. Real cloud logins, network paths, token renewal,
-provider policies, accounting administration and deployment remain pending.
+Run `uv run --locked pytest -m 'not postgres'` for offline checks. Run the
+grant tests only on the fresh, disposable PostgreSQL 16 CI cluster. They
+change the maintenance database ACL and create and drop roles and databases.
+Never point them at an administered instance. The
+[command tests](../tests/test_operator_postgres.py) replace only the transport.
+Real cloud logins, network paths, token renewal, provider policies and
+deployment remain pending.

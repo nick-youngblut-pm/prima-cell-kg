@@ -5,10 +5,13 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
+
+import msgspec
 
 from prima_cell_kg import export
 from prima_cell_kg.checkpoint_storage import Bucket
+from prima_cell_kg.cloudsql import refuse_overrides
 from prima_cell_kg.export import VerifiedRelease
 
 _LAYOUTS = {
@@ -35,6 +38,60 @@ class ObjectPin:
 class ReleasePin:
     release_id: str
     objects: tuple[ObjectPin, ...]
+
+
+def open_bucket(credentials: Any, *, project: str, name: str) -> Any:
+    """Bind one storage client to an explicit project, identity and bucket."""
+    refuse_overrides()
+    from google.cloud.storage import Client
+
+    return Client(project=project, credentials=credentials).bucket(name)
+
+
+def sealed(directory: Path, manifest_sha256: str) -> VerifiedRelease:
+    """Decode a complete export again from its independently pinned manifest."""
+    manifest = export._checked(directory / "manifest.json", manifest_sha256)
+    return export._decode(directory, manifest)[1]
+
+
+def read_pins(data: bytes) -> ReleasePin:
+    pin = msgspec.json.decode(data, type=ReleasePin)
+    if msgspec.json.encode(pin) != data:
+        raise ValueError("Unexpected release pin fields")
+    return pin
+
+
+def read_denied(reader: NamedBucket, pin: ObjectPin) -> str:
+    """Only the provider's 403 proves a denial. Absence proves nothing."""
+    try:
+        reader.blob(pin.name).download_as_bytes(
+            if_generation_match=pin.generation, raw_download=True
+        )
+    except Exception as error:  # noqa: BLE001 - classify provider failures
+        return "denied" if getattr(error, "code", None) == 403 else "inconclusive"
+    return "allowed"
+
+
+def check_unused(
+    reader: NamedBucket, *, bucket: str, prefix: str, release_id: str
+) -> None:
+    """Show before any upload that the builder works and the release is absent."""
+    name = _prefix(reader, bucket, prefix, release_id) + "manifest.json"
+    try:
+        found = reader.get_blob(name)
+    except Exception as error:  # noqa: BLE001 - suppress provider diagnostics
+        # A reader that may not list gets a 403 for an absent object. Accept it
+        # only if the provider names the list permission as the missing one.
+        text = str(error)
+        if (
+            getattr(error, "code", None) == 403
+            and "storage.objects.list" in text
+            and "storage.objects.get" not in text
+        ):
+            return
+        raise ValueError("The builder cannot read the release prefix") from None
+    if found is not None:
+        raise ValueError("Release already archived")
 
 
 def _prefix(
