@@ -57,9 +57,10 @@ unit pass leaves this integration check pending.
 
 ## Check exact contexts
 
-The [fixture reader](../tests/fixture_reader.py) exposes only
-`lookup(connection, source, scope)` and `lineage(connection, result)`.
-Queries use the named test snapshot and return sorted, signed results.
+The [package reader](../src/prima_cell_kg/reader.py) exposes only
+`lookup(connection, snapshot, source, scope)` and
+`lineage(connection, snapshot, result)`. The caller pins the snapshot,
+release and audience. Results are signed and sorted.
 The fixture maps its toy proteins to synthetic taxon 1. Both restored
 endpoints retain their type and taxon. A changed taxon cannot match the
 original lineage.

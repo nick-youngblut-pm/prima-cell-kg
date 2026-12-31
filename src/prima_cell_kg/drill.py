@@ -34,7 +34,7 @@ _ALLOWED = {
 }
 TARGETS = (*_ALLOWED, "postgres", "template1")
 _DATABASE_DUTIES = set().union(*_ALLOWED.values())
-# Tables filled by migrations, enrollment or an earlier drill
+# Tables filled by migrations and enrollment, or tied to a scope checked below
 _EXPECTED_ROWS = {
     "public.alembic_working",
     "public.alembic_protected",
@@ -51,6 +51,8 @@ _EXPECTED_ROWS = {
             "reservation",
             "receipt",
             "receipt_claim",
+            "promotion",
+            "verdict",
         )
     ),
 }

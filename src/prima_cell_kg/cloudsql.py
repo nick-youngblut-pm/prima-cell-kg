@@ -113,6 +113,7 @@ class Deployment:
             network.get("privateNetwork"),
             network.get("sslMode"),
             flags.get("cloudsql.iam_authentication"),
+            settings.get("connectorEnforcement"),
         ) != (
             plan["project"],
             target["connection_name"],
@@ -122,6 +123,7 @@ class Deployment:
             plan["network"],
             target["ssl_mode"],
             target["cloudsql.iam_authentication"],
+            "REQUIRED",
         ):
             raise ValueError("Instance differs from the approved plan")
 

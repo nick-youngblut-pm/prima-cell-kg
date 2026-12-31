@@ -124,5 +124,7 @@ including the trailing slash. Check retention, access separation and the
    digest to `restore_release`. Discard partial directories after a failure.
    Recheck restore results before any catalog decision.
 
-The adapter assumes trusted clients and an immutable destination. It cannot
+For development, the [operator commands](../development/README.md#verify-before-opening-access)
+`archive` and `fetch` supply both identities and accept only the synthetic
+fixture. The adapter assumes trusted clients and an immutable destination. It cannot
 establish IAM, enable retention, authenticate a callback or move a pointer.
