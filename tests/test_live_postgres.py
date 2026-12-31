@@ -17,23 +17,21 @@ import psycopg
 import pytest
 from psycopg import sql
 
-from prima_cell_kg import drill, inventory, live, release_storage
+from prima_cell_kg import cloudsql, drill, duties, inventory, live, release_storage
 from prima_cell_kg.cloudsql import Deployment
-from prima_cell_kg.consensus import build_consensus
-from prima_cell_kg.export import SERVING, export_release
+from prima_cell_kg.export import SERVING
 from prima_cell_kg.provision import PROTECTED, WORKING, Target, plan_digest
 from prima_cell_kg.schema import Database
-from tests import test_authority, test_export
+from tests import test_authority
 from tests import test_development as dev
 from tests import test_live as unit
 from tests.fixture_storage import Store
+from tools import seal_fixture
 
 pytestmark = test_authority.pytestmark
 settings = dev.settings
 pin = dev.pin
 evidence = unit.evidence
-empty_db = test_export.empty_db
-graph = test_export.graph
 
 
 class Cluster:
@@ -100,6 +98,7 @@ def _cluster(
             yield db
 
     monkeypatch.setattr(Deployment, "session", session)
+    monkeypatch.setattr(cloudsql, "operator", lambda project: (None, unit.OPERATOR))
     with psycopg.connect(dsn, autocommit=True) as root, ExitStack() as cleanup:
         root.execute("CREATE ROLE cloudsqliamserviceaccount NOLOGIN")
         cleanup.callback(root.execute, "DROP ROLE cloudsqliamserviceaccount")
@@ -187,6 +186,7 @@ def test_private_deployment(
 
         for target in ("private", "postgres", "template1"):
             assert run("drill", target) == 0, run.last()["failures"]
+            assert run.last()["untested"] == [f"administrator: connect to {target}"]
         checks = {
             (row["identity"], row["action"])
             for path in unit.records(evidence)
@@ -201,10 +201,13 @@ def test_private_deployment(
             ("publication", "INSERT kg.evidence"),
             ("admission", "assume app_protected"),
             ("accountant", "settle one receipt twice at once"),
+            ("accountant", "hold the drill scope"),
         ):
             assert expected in checks
 
-        _drift(run, dev.plan(settings, pin)["sql"]["databases"]["private"], dsn)
+        database = dev.plan(settings, pin)["sql"]["databases"]["private"]
+        _interruptions(run, database, dsn, monkeypatch)
+        _drift(run, database, dsn)
 
 
 def _duties(run: Cluster, private: Path) -> None:
@@ -249,6 +252,57 @@ def _duties(run: Cluster, private: Path) -> None:
         assert run.last()["result"] == result
 
 
+def _interruptions(
+    run: Cluster, database: str, dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whatever stops the drill, its scope ends held and stays on record."""
+
+    def stop(*args: object, **kwargs: object) -> Any:
+        raise KeyboardInterrupt
+
+    def lose(count: int, race: object) -> list[str]:
+        return ["reserved"] * count
+
+    def once(function: Any) -> Any:
+        """Interrupt the first call only, so the cleanup can still finish."""
+        first = [True]
+
+        def call(*args: Any) -> Any:
+            if first:
+                first.clear()
+                raise KeyboardInterrupt
+            return function(*args)
+
+        return call
+
+    with psycopg.connect(dsn, dbname=database, autocommit=True) as root:
+        for module, name, change, interrupted in (
+            # After approval, with no route yet
+            (drill, "_allow", once(drill._allow), True),
+            # With a route and no reservation
+            (drill, "_together", stop, True),
+            # With a pending reservation
+            (duties, "Receipt", once(duties.Receipt), True),
+            # A race that gives the wrong answer
+            (drill, "_together", lose, False),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(module, name, change)
+                if interrupted:
+                    with pytest.raises(KeyboardInterrupt):
+                        run("drill", "private")
+                else:
+                    assert run("drill", "private") == 1
+            last = run.last()
+            assert last["event"] == ("failed" if interrupted else "finished")
+            assert len(last["checks"]) > 100
+            assert last["checks"][-1]["action"] == "hold the drill scope"
+            assert last["checks"][-1]["observed"] == "held"
+            assert root.execute(
+                "SELECT held FROM authority.scope WHERE scope_id=%s", (last["scope"],)
+            ).fetchone() == (True,)
+
+
 def _drift(run: Cluster, database: str, dsn: str) -> None:
     """Every deliberate defect must fail the drill or stop it."""
     logins = dev.expected_logins(run.settings)
@@ -262,6 +316,14 @@ def _drift(run: Cluster, database: str, dsn: str) -> None:
                 "EXECUTE authority.reserve",
             ),
             ("SELECT (enabled)", "authority.principal", "approver", None),
+            ("REFERENCES", "kg.study", "reviewer", "REFERENCES kg.study"),
+            ("TRIGGER", "kg.study", "reviewer", "TRIGGER kg.study"),
+            (
+                "USAGE",
+                "SEQUENCE kg.study_id_seq",
+                "reviewer",
+                "USAGE kg.study_id_seq",
+            ),
             ("CONNECT", f"DATABASE {database}", "reader", "connect"),
         ):
             values = sql.SQL(right), sql.SQL(name), sql.Identifier(logins[duty])
@@ -271,6 +333,25 @@ def _drift(run: Cluster, database: str, dsn: str) -> None:
                 (row["identity"], row["action"]) for row in run.last()["failures"]
             ] == [(duty, failure or "SELECT authority.principal")]
             root.execute(sql.SQL("REVOKE {} ON {} FROM {}").format(*values))
+
+        # Rights the duty already holds, made transferable
+        for right, name, failure in (
+            ("SELECT", "authority.scope", "GRANT authority.scope"),
+            ("USAGE", "SCHEMA authority", "GRANT authority"),
+            ("EXECUTE", "FUNCTION authority.settle", "GRANT authority.settle"),
+            ("CONNECT", f"DATABASE {database}", "GRANT database"),
+        ):
+            values = sql.SQL(right), sql.SQL(name), sql.Identifier(logins["accountant"])
+            root.execute(
+                sql.SQL("GRANT {} ON {} TO {} WITH GRANT OPTION").format(*values)
+            )
+            assert run("drill", "private") == 1
+            assert [
+                (row["identity"], row["action"]) for row in run.last()["failures"]
+            ] == [("accountant", failure)]
+            root.execute(
+                sql.SQL("REVOKE GRANT OPTION FOR {} ON {} FROM {}").format(*values)
+            )
 
         before = root.execute("SELECT count(*) FROM authority.scope").fetchone()
         root.execute(
@@ -292,24 +373,34 @@ def test_serving_deployment(
     settings: Path,
     pin: Path,
     evidence: Path,
-    graph: Database,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    test_export._freeze(graph)
-    build_consensus(graph, "example")
-    with test_export._closed_database() as source:
-        release = export_release(graph, source, tmp_path, "example")
-    graph.close()
-    digest = release.manifest_sha256
+    dsn = os.environ["TEST_DATABASE_URL"]
+    root = tmp_path / "sealed"
+    # The fixture command sets this variable for its own process.
+    monkeypatch.setenv("TEST_DATABASE_URL", dsn)
+    seal = ["--url", dsn, "--output", str(root)]
+    with psycopg.connect(dsn, autocommit=True) as db:
+        db.execute("CREATE ROLE test_occupant")
+        try:
+            with pytest.raises(ValueError, match="not empty"):
+                seal_fixture.main(seal)
+        finally:
+            db.execute("DROP ROLE test_occupant")
+    assert not root.exists()
+    assert seal_fixture.main(seal) == 0
+    release = json.loads(capsys.readouterr().out)
+    digest = release["manifest_sha256"]
+    assert Path(release["directory"]).parent == root
     pin.write_text(
         pin.read_text()
         .replace("s000_base", SERVING)
         .replace('snapshot = ""', f'snapshot = "{digest}"')
     )
     store = Store(name="test-release-bucket")
-    monkeypatch.setattr(live, "impersonate", lambda account: account)
+    monkeypatch.setattr(live, "impersonate", lambda account, project: account)
     monkeypatch.setattr(
         release_storage,
         "open_bucket",
@@ -317,15 +408,15 @@ def test_serving_deployment(
     )
     pins, output = tmp_path / "pins.json", tmp_path / "fetched"
     output.mkdir()
-    dsn = os.environ["TEST_DATABASE_URL"]
     with _cluster(settings, pin, evidence, dsn, monkeypatch) as run:
         archive = (
-            *("--directory", str(release.directory), "--pins", str(pins)),
+            *("--directory", release["directory"], "--pins", str(pins)),
             *("--manifest-sha256", digest),
         )
-        assert run("archive", *archive) == 2 and not store.objects
-        monkeypatch.setattr(drill, "SYNTHETIC_RELEASE", "reserved")
         assert run("archive", *archive) == 0
+        pins.rename(tmp_path / "first.json")
+        assert run("archive", *archive) == 2 and not pins.exists()
+        (tmp_path / "first.json").rename(pins)
         fetch = ("--pins", str(pins), "--output", str(output), "--manifest-sha256")
         assert run("fetch", *fetch, "0" * 64) == 2
         assert run("fetch", *fetch, digest) == 0
@@ -339,10 +430,11 @@ def test_serving_deployment(
             assert run("drill", target) == 0, run.last()["failures"]
         capsys.readouterr()
         read = (
-            *("--tier", "snapshot", "--snapshot", "example", "--audience", "team"),
+            *("--tier", "snapshot", "--snapshot", release["snapshot_id"]),
+            *("--audience", "team"),
             *("--source", "alpha", "--scope", "rest", "--release"),
         )
-        assert run("read", *read, "reserved") == 0
+        assert run("read", *read, release["release_id"]) == 0
         answers = json.loads(capsys.readouterr().out)
         keys = [(row["target_id"], row["sign"], row["assertion_id"]) for row in answers]
         assert ("beta", 1, "up") in keys and keys == sorted(keys)
@@ -408,6 +500,14 @@ def test_inventory_before_creation(settings: Path, pin: Path, creator_dsn: str) 
             ("ALTER ROLE postgres SET createrole_self_grant='set'", None),
             ("CREATE ROLE app_working", "DROP ROLE app_working"),
             ("GRANT TEMP ON DATABASE postgres TO PUBLIC", None),
+            ("CREATE ROLE stranger", "DROP ROLE stranger"),
+            ("GRANT cloudsqlsuperuser TO stranger", None),
+            ("GRANT cloudsqliamserviceaccount TO stranger", None),
+            (
+                "CREATE DATABASE private ALLOW_CONNECTIONS false",
+                "DROP DATABASE private",
+            ),
+            ("REVOKE ALL ON DATABASE private FROM PUBLIC", None),
         ):
             apply(query, undo)
         lines = found()
@@ -418,6 +518,9 @@ def test_inventory_before_creation(settings: Path, pin: Path, creator_dsn: str) 
             "createrole_self_grant override: postgres",
             "Role app_working: owner role already exists",
             "Database postgres: TEMPORARY granted to PUBLIC",
+            "Unexpected membership: cloudsqlsuperuser to stranger",
+            "Unexpected membership: cloudsqliamserviceaccount to stranger",
+            "Database private: already exists",
         ):
             assert sum(line.startswith(expected) for line in lines) == 1
-        assert len(lines) == 6
+        assert len(lines) == 9

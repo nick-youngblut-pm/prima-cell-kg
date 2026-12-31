@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -13,7 +14,7 @@ import msgspec
 import psycopg
 import pytest
 
-from prima_cell_kg import cloudsql, drill, duties, live
+from prima_cell_kg import cloudsql, drill, duties, live, release_storage
 from prima_cell_kg.cloudsql import AccessDenied, Deployment
 from prima_cell_kg.inventory import Inventory, discrepancies
 from prima_cell_kg.provision import Target, plan_digest
@@ -24,20 +25,24 @@ from prima_cell_kg.release_storage import (
     read_pins,
 )
 from tests import test_development as dev
+from tests.fixture_reader import RELEASE
 from tests.fixture_storage import Store
+from tools import seal_fixture
 
 settings = dev.settings
 pin = dev.pin
 ADMIN = f"test-admin@{dev.PROJECT}.iam"
 READER = f"test-reader@{dev.PROJECT}.iam"
 MARKER = "cloudsqliamserviceaccount"
+OPERATOR = "one@example.org"
 
 
 @pytest.fixture(autouse=True)
 def offline(monkeypatch: pytest.MonkeyPatch) -> None:
     """No test here may look up credentials."""
+    monkeypatch.setattr(cloudsql, "operator", lambda project: (None, OPERATOR))
 
-    def fail(account: str) -> None:
+    def fail(account: str, project: str) -> None:
         raise AssertionError("Credential lookup")
 
     monkeypatch.setattr(cloudsql, "impersonate", fail)
@@ -102,7 +107,10 @@ def test_one_step_per_call(
         self: Deployment, duty: str, database: str, *, autocommit: bool = False
     ) -> Iterator[object]:
         # The intent is durable before the connection opens.
-        assert [row["event"] for row in records(evidence)[-1]] == ["started"]
+        started, identified = records(evidence)[-1]
+        assert started["event"] == "started"
+        assert identified["event"] == "identified"
+        assert identified["operator"] == OPERATOR
         sessions.append((duty, database, autocommit))
         yield object()
 
@@ -119,7 +127,7 @@ def test_one_step_per_call(
     expected, database = STEPS[step]
     assert calls == [expected]
     assert sessions == [("administrator", database, step == "create")]
-    started, finished = records(evidence)[-1]
+    started, _, finished = records(evidence)[-1]
     assert (started["step"], started["tier"]) == (step, "working")
     assert finished["event"] == "finished" and finished["login"] == ADMIN
     assert finished["effective_roles"] == {
@@ -157,8 +165,9 @@ def test_failed_step_keeps_diagnostics_private(
     assert "private detail" not in output.out + output.err
     first, second = records(evidence)
     assert {path.stat().st_mode & 0o777 for path in evidence.iterdir()} == {0o600}
-    assert first[1]["event"] == "failed" and first[1]["message"] == "private detail"
-    assert second[1]["error"] == "ValueError"
+    assert first[-1]["event"] == "failed" and first[-1]["message"] == "private detail"
+    assert first[-1]["operator"] == OPERATOR
+    assert second[-1]["error"] == "ValueError"
 
 
 def test_evidence_must_be_private(settings: Path, pin: Path, evidence: Path) -> None:
@@ -293,6 +302,22 @@ def test_receipt_authentication() -> None:
             read(bad)
 
 
+def test_interrupted_drill_keeps_its_record(
+    settings: Path, pin: Path, evidence: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def stop(connect: object, plan: object, target: str, report: drill.Report) -> None:
+        report.scope = "drill-one"
+        report.checks.append(drill.Check("reader", "connect", "denied", "connected"))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(drill, "run", stop)
+    with pytest.raises(KeyboardInterrupt):
+        run(settings, pin, evidence, "drill", "private")
+    last = records(evidence)[-1][-1]
+    assert (last["event"], last["scope"]) == ("failed", "drill-one")
+    assert [row["identity"] for row in last["failures"]] == ["reader"]
+
+
 def test_refusal_needs_explicit_evidence() -> None:
     def outcome(duty: str, error: Exception | None) -> str:
         @contextmanager
@@ -312,6 +337,8 @@ def test_refusal_needs_explicit_evidence() -> None:
         assert outcome(duty, denied) == "denied"
         for error in (
             TimeoutError(),
+            # The instance record was denied, but a certificate was not.
+            PermissionError(),
             psycopg.OperationalError('database "x" does not exist'),
         ):
             assert outcome(duty, error).startswith("inconclusive")
@@ -341,3 +368,197 @@ def test_release_pins_and_denials() -> None:
             raise Forbidden
 
     assert read_denied(Closed(), item) == "denied"
+
+
+class Forbidden(Exception):
+    code = 403
+
+
+@pytest.fixture
+def buckets(monkeypatch: pytest.MonkeyPatch) -> dict[str, Store]:
+    """One bucket seen by each duty, with a stubbed sealed release."""
+    objects: dict[str, tuple[int, bytes]] = {}
+    seen: dict[str, Store] = {}
+
+    def open_bucket(credentials: str, *, project: str, name: str) -> Store:
+        assert project == dev.PROJECT
+        duty = credentials.partition("@")[0].removeprefix("test-")
+        return seen.setdefault(duty, Store(name=name, objects=objects))
+
+    def archive(writer: Store, release: Any, **target: Any) -> ReleasePin:
+        name = target["prefix"] + "item"
+        writer.blob(name).upload_from_string(
+            b"abc", if_generation_match=0, content_type=""
+        )
+        item = ObjectPin(target["bucket"], name, 10, 3, sha256(b"abc").hexdigest())
+        target["verify"](item)
+        return ReleasePin(release.release_id, (item,))
+
+    monkeypatch.setattr(live, "impersonate", lambda account, project: account)
+    monkeypatch.setattr(release_storage, "open_bucket", open_bucket)
+    monkeypatch.setattr(release_storage, "archive", archive)
+    monkeypatch.setattr(release_storage, "verify_object", lambda *args, **kwargs: "")
+    monkeypatch.setattr(
+        release_storage, "sealed", lambda *args: SimpleNamespace(release_id=RELEASE)
+    )
+    return seen
+
+
+def test_archive_checks_before_upload(
+    settings: Path,
+    pin: Path,
+    evidence: Path,
+    tmp_path: Path,
+    buckets: dict[str, Store],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pins = tmp_path / "pins.json"
+    args = (
+        *("archive", "--directory", "release", "--manifest-sha256", "a" * 64),
+        *("--pins", str(pins)),
+    )
+
+    def uploads() -> int:
+        return sum(len(store.objects) for store in buckets.values())
+
+    # A path that cannot be written, or that holds an earlier receipt
+    assert run(settings, pin, evidence, *args[:-1], str(tmp_path / "no" / "pins")) == 2
+    pins.write_text("earlier")
+    assert run(settings, pin, evidence, *args) == 2
+    assert pins.read_text() == "earlier" and not uploads()
+    pins.unlink()
+
+    for message, code in (
+        ("no storage.objects.get access", 2),
+        ("timeout", 2),
+        ("no storage.objects.list access", 0),
+    ):
+
+        def refuse(self: Store, name: str, message: str = message) -> None:
+            raise Forbidden(message)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Store, "get_blob", refuse)
+            assert run(settings, pin, evidence, *args) == code
+        assert pins.exists() == bool(uploads()) == (code == 0)
+
+    # The receipt is private and the record names every upload.
+    assert pins.stat().st_mode & 0o777 == 0o600
+    receipt = read_pins(pins.read_bytes())
+    assert [row["name"] for row in records(evidence)[-1][-1]["uploaded"]] == [
+        item.name for item in receipt.objects
+    ]
+
+
+def test_failed_archive_keeps_uploads_on_record(
+    settings: Path,
+    pin: Path,
+    evidence: Path,
+    tmp_path: Path,
+    buckets: dict[str, Store],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(*args: object, **kwargs: object) -> str:
+        raise ValueError
+
+    monkeypatch.setattr(release_storage, "verify_object", fail)
+    pins = tmp_path / "pins.json"
+    args = ("archive", "--directory", "release", "--manifest-sha256", "a" * 64)
+    assert run(settings, pin, evidence, *args, "--pins", str(pins)) == 2
+    last = records(evidence)[-1][-1]
+    assert last["event"] == "failed" and len(last["uploaded"]) == 1
+    assert not pins.exists()
+
+
+def test_only_the_synthetic_release_moves(
+    settings: Path,
+    pin: Path,
+    evidence: Path,
+    tmp_path: Path,
+    buckets: dict[str, Store],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert drill.SYNTHETIC_RELEASE == RELEASE
+    monkeypatch.setattr(
+        release_storage, "sealed", lambda *args: SimpleNamespace(release_id="other")
+    )
+    pins = tmp_path / "pins.json"
+    digest = ("--manifest-sha256", "a" * 64, "--pins", str(pins))
+    assert run(settings, pin, evidence, "archive", "--directory", "x", *digest) == 2
+    fetched = []
+
+    def fetch(*args: object, **kwargs: object) -> str:
+        fetched.append(args)
+        return "directory"
+
+    monkeypatch.setattr(release_storage, "fetch", fetch)
+    for name, code in (("other", 2), (RELEASE, 0)):
+        pins.write_bytes(msgspec.json.encode(ReleasePin(name, ())))
+        output = ("--output", str(tmp_path))
+        assert run(settings, pin, evidence, "fetch", *digest, *output) == code
+        assert len(fetched) == (code == 0)
+        assert bool(buckets) == (code == 0)
+
+
+@pytest.mark.parametrize("result", ["denied", "allowed", "inconclusive"])
+def test_storage_denials_need_every_refusal(
+    settings: Path,
+    pin: Path,
+    evidence: Path,
+    tmp_path: Path,
+    buckets: dict[str, Store],
+    result: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope = dev.plan(settings, pin)["storage"]["release"]
+    item = ObjectPin(scope["bucket"], "item", 10, 3, sha256(b"abc").hexdigest())
+    pins = tmp_path / "pins.json"
+    pins.write_bytes(msgspec.json.encode(ReleasePin(RELEASE, (item,))))
+    builder = buckets["builder"] = Store(name=scope["bucket"])
+    builder.objects["item"] = 10, b"abc"
+    calls = []
+
+    def read_denied(reader: Store, pin: ObjectPin) -> str:
+        calls.append(reader)
+        return result if len(calls) == 2 else "denied"
+
+    monkeypatch.setattr(release_storage, "read_denied", read_denied)
+    code = run(settings, pin, evidence, "storage-denials", "--pins", str(pins))
+    assert code == (result != "denied")
+    assert len(calls) == len(dev.plan(settings, pin)["service_accounts"]) - 1
+    assert builder not in calls
+
+
+@pytest.mark.parametrize(
+    ("change", "row"),
+    [
+        ({}, (True, [], [], 0)),
+        ({"host": "/run/postgresql", "hostaddr": ""}, (True, [], [], 0)),
+        ({"hostaddr": "192.0.2.1"}, None),
+        ({"hostaddr": ""}, None),
+        ({"server_version": 170000}, None),
+        ({"dbname": "other"}, None),
+        ({}, (False, [], [], 0)),
+        ({}, (True, ["cloudsqlsuperuser"], [], 0)),
+        ({}, (True, [], ["cloudsqladmin"], 0)),
+        ({}, (True, [], [], 1)),
+    ],
+)
+def test_fixture_needs_a_disposable_cluster(
+    change: dict[str, Any], row: tuple[object, ...] | None
+) -> None:
+    info = {
+        "host": "localhost",
+        "hostaddr": "127.0.0.1",
+        "server_version": 160004,
+        "dbname": "postgres",
+    }
+    db: Any = SimpleNamespace(
+        info=SimpleNamespace(**(info | change)),
+        execute=lambda query: SimpleNamespace(fetchone=lambda: row),
+    )
+    if row == (True, [], [], 0):
+        seal_fixture.require_disposable(db)
+    else:
+        with pytest.raises(ValueError):
+            seal_fixture.require_disposable(db)

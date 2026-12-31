@@ -3,7 +3,7 @@
 import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from threading import Barrier
 from time import monotonic, sleep
 from uuid import UUID, uuid4
@@ -48,8 +48,9 @@ def database() -> str:
     return "fixture_" + uuid4().hex
 
 
-@pytest.fixture(scope="module")
-def logins(database: str) -> Iterator[dict[str, Connection]]:
+@contextmanager
+def enrolled(database: str) -> Iterator[dict[str, Connection]]:
+    """Create one database with separate enrolled logins, then drop everything."""
     roles = {
         duty: database + "_" + duty
         for duty in (
@@ -132,6 +133,12 @@ def logins(database: str) -> Iterator[dict[str, Connection]]:
                 )
             for role in created:
                 admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+@pytest.fixture(scope="module")
+def logins(database: str) -> Iterator[dict[str, Connection]]:
+    with enrolled(database) as sessions:
+        yield sessions
 
 
 @pytest.fixture

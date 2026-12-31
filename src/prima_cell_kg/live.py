@@ -39,12 +39,18 @@ STEPS = (
     "restore",
 )
 _PROVISIONER = {"create", "prepare", "seal"}
+_SUMMARY = ("result", "discrepancies", "failures", "untested")
 type Record = dict[str, Any]
 
 
 @contextmanager
-def _evidence(directory: Path, started: Record) -> Iterator[Record]:
-    """Persist the intent before acting. A lone start line is an unknown outcome."""
+def _evidence(
+    directory: Path, started: Record, operator: Callable[[], str]
+) -> Iterator[Record]:
+    """Persist the intent and the person before acting.
+
+    A record without a finished or failed line is an unknown outcome.
+    """
     root = directory.resolve(strict=True)
     info = root.stat()
     if (
@@ -69,6 +75,8 @@ def _evidence(directory: Path, started: Record) -> Iterator[Record]:
         export._sync_directory(root)
         outcome: Record = {}
         try:
+            outcome["operator"] = operator()
+            write("identified", outcome)
             yield outcome
         except BaseException as error:
             write(
@@ -201,13 +209,22 @@ def _settle(live: Deployment, args: argparse.Namespace, out: Record) -> bool:
 
 
 def _drill(live: Deployment, args: argparse.Namespace, out: Record) -> bool:
-    checks = drill.run(
-        lambda duty, database: live.session(duty, database, autocommit=True),
-        live.plan(),
-        args.target,
-    )
-    out["checks"] = [asdict(check) for check in checks]
-    out["failures"] = [asdict(check) for check in checks if not check.passed]
+    report = drill.Report()
+    try:
+        drill.run(
+            lambda duty, database: live.session(duty, database, autocommit=True),
+            live.plan(),
+            args.target,
+            report,
+        )
+    finally:
+        # Keep what was seen before an error or interruption.
+        out |= {
+            "untested": report.untested,
+            "scope": report.scope,
+            "checks": [asdict(check) for check in report.checks],
+            "failures": [asdict(c) for c in report.checks if not c.passed],
+        }
     return not out["failures"]
 
 
@@ -229,7 +246,7 @@ def _read(live: Deployment, args: argparse.Namespace, out: Record) -> bool:
 
 def _bucket(live: Deployment, plan: dict[str, Any], duty: str) -> Any:
     return release_storage.open_bucket(
-        impersonate(plan["service_accounts"][duty]),
+        impersonate(plan["service_accounts"][duty], live.project),
         project=live.project,
         name=plan["storage"]["release"]["bucket"],
     )
@@ -242,30 +259,47 @@ def _archive(live: Deployment, args: argparse.Namespace, out: Record) -> bool:
     if release.release_id != drill.SYNTHETIC_RELEASE:
         raise ValueError("Only the synthetic release may be archived")
     builder = _bucket(live, plan, "builder")
-    pin = release_storage.archive(
-        _bucket(live, plan, "publisher"),
-        release,
-        bucket=scope["bucket"],
-        prefix=scope["object_prefix"],
-        verify=lambda item: release_storage.verify_object(
-            builder,
-            item,
-            bucket=scope["bucket"],
-            prefix=scope["object_prefix"],
-            release_id=release.release_id,
-        ),
-    )
-    out["pins"] = asdict(pin)
-    export._write(args.pins, msgspec.json.encode(pin))
+    target = {
+        "bucket": scope["bucket"],
+        "prefix": scope["object_prefix"],
+        "release_id": release.release_id,
+    }
+    release_storage.check_unused(builder, **target)
+    out["uploaded"] = []
+
+    def verify(item: release_storage.ObjectPin) -> str:
+        out["uploaded"].append(asdict(item))
+        return release_storage.verify_object(builder, item, **target)
+
+    # Reserve the pins file first. A failure leaves the uploads in the record.
+    fd = os.open(args.pins, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            pin = release_storage.archive(
+                _bucket(live, plan, "publisher"),
+                release,
+                bucket=scope["bucket"],
+                prefix=scope["object_prefix"],
+                verify=verify,
+            )
+            stream.write(msgspec.json.encode(pin))
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        args.pins.unlink()
+        raise
     return True
 
 
 def _fetch(live: Deployment, args: argparse.Namespace, out: Record) -> bool:
     plan = live.plan()
     scope = plan["storage"]["release"]
+    pin = release_storage.read_pins(args.pins.read_bytes())
+    if pin.release_id != drill.SYNTHETIC_RELEASE:
+        raise ValueError("Only the synthetic release may be fetched")
     out["directory"] = release_storage.fetch(
         _bucket(live, plan, "builder"),
-        release_storage.read_pins(args.pins.read_bytes()),
+        pin,
         args.output,
         bucket=scope["bucket"],
         prefix=scope["object_prefix"],
@@ -364,13 +398,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     started = {key: value for key, value in vars(args).items() if key != "run"}
     try:
-        with _evidence(args.evidence, started) as out:
+        with _evidence(args.evidence, started, live.operator) as out:
             passed: bool = args.run(live, args, out)
             out["passed"] = passed
     except Exception as error:  # noqa: BLE001 - keep provider diagnostics private
         print(f"Held: {type(error).__name__}. Check the record.", file=sys.stderr)
         return 2
-    summary = {k: out[k] for k in ("result", "discrepancies", "failures") if k in out}
+    summary = {k: out[k] for k in _SUMMARY if k in out}
     print(json.dumps({"passed": passed, **summary}), file=sys.stderr)
     return 0 if passed else 1
 

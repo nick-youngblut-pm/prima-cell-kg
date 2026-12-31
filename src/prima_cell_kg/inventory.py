@@ -73,9 +73,9 @@ def observe(db: Database, config: dict[str, Any], workloads: list[str]) -> Inven
                FROM pg_auth_members m JOIN pg_roles g ON g.oid=m.roleid
                JOIN pg_roles r ON r.oid=m.member
                WHERE m.roleid IN (SELECT oid FROM actors) OR m.member IN (SELECT oid FROM actors)
-                  OR m.grantor IN (SELECT oid FROM actors) OR r.rolname=ANY(%s)
+                  OR m.grantor IN (SELECT oid FROM actors)
                ORDER BY 1, 2, 3""",
-            ([_CREATOR, *logins], [_GROUP, marker]),
+            ([_CREATOR, _GROUP, marker, *logins],),
         ).fetchall()
         dependencies = db.execute(
             """SELECT count(*) FROM pg_shdepend
@@ -90,7 +90,8 @@ def observe(db: Database, config: dict[str, Any], workloads: list[str]) -> Inven
                       a.privilege_type
                FROM pg_database d
                LEFT JOIN LATERAL aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a ON true
-               WHERE d.datallowconn ORDER BY 1, 3, 4"""
+               WHERE d.datallowconn OR d.datname=ANY(%s) ORDER BY 1, 3, 4""",
+            (list(config["databases"].values()),),
         ).fetchall()
     assert setting is not None and dependencies is not None
     return Inventory(

@@ -132,5 +132,22 @@ including the trailing slash. Check retention, access separation and the
 
 For development, the [operator commands](../development/README.md#verify-before-opening-access)
 `archive` and `fetch` supply both identities and accept only the synthetic
-fixture. The adapter assumes trusted clients and an immutable destination. It cannot
+fixture.
+
+### Recover a partial archive
+
+A failed `archive` leaves its uploads in place and no pins file. The name is
+taken, so a second run stops. The command never deletes or resumes.
+
+1. Keep the evidence file and the sealed directory. `uploaded` in the record
+   lists each object whose upload returned, with its generation and digest. One more may
+   exist if the last acknowledgement was lost.
+2. The bucket owner, not a workload, lists every generation under the release
+   prefix and compares size and content with the sealed files. Treat any other
+   object as an incident and stop.
+3. With separate approval, the owner deletes exactly those generations and
+   confirms the prefix is empty. Then run `archive` again. If a retention lock
+   prevents deletion, approve a plan with a new `object_prefix` instead.
+
+The adapter assumes trusted clients and an immutable destination. It cannot
 establish IAM, enable retention, authenticate a callback or move a pointer.

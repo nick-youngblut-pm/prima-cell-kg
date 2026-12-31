@@ -6,8 +6,8 @@ end in a held scope. The drill refuses any database with other records in it.
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, suppress
+from dataclasses import dataclass, field
 from datetime import datetime
 from threading import Barrier
 from typing import Any
@@ -27,6 +27,7 @@ type Connect = Callable[[str, str], AbstractContextManager[Database]]
 
 PREFIX = "drill-"
 SYNTHETIC_RELEASE = "two-context-release"
+_POLICY, _DIGEST = "drill-v1", "0" * 64
 _ALLOWED = {
     "private": {"approver", "accountant", "reviewer", "admission", "publication"},
     "snapshot": {"reader"},
@@ -74,6 +75,15 @@ class Check:
     @property
     def passed(self) -> bool:
         return self.expected == self.observed
+
+
+@dataclass
+class Report:
+    """Filled in place, so an error keeps every check that came before it."""
+
+    checks: list[Check] = field(default_factory=list)
+    untested: list[str] = field(default_factory=list)
+    scope: str | None = None
 
 
 def _require_synthetic(connect: Connect, target: str, database: str) -> None:
@@ -138,16 +148,18 @@ def _attempt(db: Database, query: sql.Composed) -> str:
 def _objects(db: Database) -> Iterator[tuple[str, str, bool, sql.Composed | None]]:
     """List every privilege on every application object with a safe probe.
 
-    A None probe leaves the catalog answer alone, for actions PostgreSQL rejects
-    for another reason before it checks the privilege.
+    GRANT means any grant option. A None probe leaves the catalog answer alone,
+    for actions with no safe or conclusive statement.
     """
     schemas = """n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'"""
-    for name, usage, create in db.execute(
-        f"""SELECT nspname, has_schema_privilege(oid,'USAGE'), has_schema_privilege(oid,'CREATE')
+    for name, usage, create, grant in db.execute(
+        f"""SELECT nspname, has_schema_privilege(oid,'USAGE'), has_schema_privilege(oid,'CREATE'),
+                   has_schema_privilege(oid,'USAGE WITH GRANT OPTION, CREATE WITH GRANT OPTION')
             FROM pg_namespace n WHERE {schemas} ORDER BY 1"""
     ).fetchall():
         table = sql.Identifier(str(name), "drill_probe")
         yield "USAGE", str(name), bool(usage), None
+        yield "GRANT", str(name), bool(grant), None
         yield (
             "CREATE",
             str(name),
@@ -160,7 +172,15 @@ def _objects(db: Database) -> Iterator[tuple[str, str, bool, sql.Composed | None
                    has_any_column_privilege(c.oid,'SELECT'),
                    has_any_column_privilege(c.oid,'INSERT'),
                    has_any_column_privilege(c.oid,'UPDATE'),
-                   has_table_privilege(c.oid,'DELETE'), has_table_privilege(c.oid,'TRUNCATE')
+                   has_table_privilege(c.oid,'DELETE'), has_table_privilege(c.oid,'TRUNCATE'),
+                   has_any_column_privilege(c.oid,'REFERENCES'), has_table_privilege(c.oid,'TRIGGER'),
+                   CASE c.relkind WHEN 'S' THEN has_sequence_privilege(c.oid,'USAGE') END,
+                   CASE c.relkind WHEN 'S' THEN has_sequence_privilege(c.oid,'USAGE WITH GRANT OPTION,
+                       SELECT WITH GRANT OPTION, UPDATE WITH GRANT OPTION')
+                   ELSE has_any_column_privilege(c.oid,'SELECT WITH GRANT OPTION, INSERT WITH GRANT OPTION,
+                       UPDATE WITH GRANT OPTION, REFERENCES WITH GRANT OPTION')
+                     OR has_table_privilege(c.oid,'DELETE WITH GRANT OPTION, TRUNCATE WITH GRANT OPTION,
+                       TRIGGER WITH GRANT OPTION') END
             FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
             WHERE c.relkind IN ('r','p','v','m','S') AND {schemas} ORDER BY 1, 2"""
     ).fetchall():
@@ -171,13 +191,16 @@ def _objects(db: Database) -> Iterator[tuple[str, str, bool, sql.Composed | None
                 action: sql.SQL(query).format(relation, sql.Identifier(str(column)))
                 for action, query in _WRITES.items()
             }
-        for action, value in zip(("SELECT", *_WRITES), held, strict=True):
-            yield action, f"{schema}.{name}", bool(value), probes.get(action)
-    for schema, name, arguments, execute, probe in db.execute(
+        actions = ("SELECT", *_WRITES, "REFERENCES", "TRIGGER", "USAGE", "GRANT")
+        for action, value in zip(actions, held, strict=True):
+            if value is not None:
+                yield action, f"{schema}.{name}", bool(value), probes.get(action)
+    for schema, name, arguments, execute, grant, probe in db.execute(
         f"""SELECT n.nspname, p.proname,
                    ARRAY(SELECT format_type(t, NULL) FROM unnest(p.proargtypes) WITH ORDINALITY a(t, i)
                          ORDER BY i),
                    has_function_privilege(p.oid,'EXECUTE'),
+                   has_function_privilege(p.oid,'EXECUTE WITH GRANT OPTION'),
                    p.prokind='f' AND NOT p.proisstrict AND p.prorettype <> 'trigger'::regtype
             FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
             WHERE {schemas} ORDER BY 1, 2"""
@@ -189,13 +212,17 @@ def _objects(db: Database) -> Iterator[tuple[str, str, bool, sql.Composed | None
             sql.SQL(", ").join(sql.SQL(f"NULL::{item}") for item in arguments),
         )
         yield "EXECUTE", f"{schema}.{name}", bool(execute), call if probe else None
+        yield "GRANT", f"{schema}.{name}", bool(grant), None
 
 
 def _matrix(
-    db: Database, duty: str, marker: str, granted: set[tuple[str, str]]
-) -> list[Check]:
+    db: Database,
+    duty: str,
+    marker: str,
+    granted: set[tuple[str, str]],
+    checks: list[Check],
+) -> None:
     """Compare every object privilege, then try each forbidden action for real."""
-    checks = []
     seen = set()
     for action, name, held, probe in _objects(db):
         seen.add((action, name))
@@ -209,6 +236,11 @@ def _matrix(
         Check(duty, f"{action} {name}", "allowed", "missing object")
         for action, name in sorted(granted - seen)
     ]
+    row = db.execute(
+        """SELECT has_database_privilege(current_database(), 'CONNECT WITH GRANT OPTION,
+                      CREATE WITH GRANT OPTION, TEMPORARY WITH GRANT OPTION')"""
+    ).fetchone()
+    checks.append(Check(duty, "GRANT database", "(False,)", str(row)))
     statements = {
         "create temporary table": sql.Composed(
             [sql.SQL("CREATE TEMP TABLE drill_probe (id int)")]
@@ -223,10 +255,8 @@ def _matrix(
         statements[f"assume {role}"] = sql.SQL("SET LOCAL ROLE {}").format(
             sql.Identifier(str(role))
         )
-    return checks + [
-        Check(duty, action, "denied", _attempt(db, query))
-        for action, query in statements.items()
-    ]
+    for action, query in statements.items():
+        checks.append(Check(duty, action, "denied", _attempt(db, query)))
 
 
 def _together[T](count: int, run: Callable[[int, Barrier], T]) -> list[T]:
@@ -235,34 +265,79 @@ def _together[T](count: int, run: Callable[[int, Barrier], T]) -> list[T]:
         return list(pool.map(lambda index: run(index, barrier), range(count)))
 
 
-def _accounting(connect: Connect, database: str) -> list[Check]:
-    """Race one budget, settle it twice and finish by holding the scope."""
-    scope, policy, digest = PREFIX + uuid4().hex, "drill-v1", "0" * 64
+def _allow(db: Database, scope: str) -> None:
     bound = {
         "ceiling": 100,
         "gpu_seconds_ceiling": 0,
         "source_id": scope,
         "max_age_seconds": 600,
     }
+    duties.allow_route(
+        db,
+        {"slurm": bound},
+        scope,
+        "slurm",
+        ceiling=100,
+        gpu_seconds=0,
+        source_id=scope,
+        max_age_seconds=600,
+    )
+
+
+def _hold(connect: Connect, database: str, scope: str) -> str:
+    """Overrun a reservation on purpose. A held scope accepts no further work."""
+    held = "SELECT held FROM authority.scope WHERE scope_id=%s"
+    with connect("accountant", database) as db:
+        row = db.execute(held, (scope,)).fetchone()
+        if row is None:
+            return "never approved"
+        if row != (True,):
+            find = (
+                "SELECT attempt_id FROM authority.reservation WHERE scope_id=%s LIMIT 1"
+            )
+            found = db.execute(find, (scope,)).fetchone()
+            attempt = uuid4() if found is None else UUID(str(found[0]))
+            if found is None:
+                with (
+                    connect("approver", database) as approver,
+                    suppress(errors.UniqueViolation),
+                ):
+                    _allow(approver, scope)
+                duties.reserve(db, scope, _POLICY, attempt, "slurm", _DIGEST, 1, 0)
+            now = db.execute("SELECT clock_timestamp()").fetchone()
+            assert now is not None and isinstance(now[0], datetime)
+            # More than the ceiling, so more than any reservation
+            receipt = duties.Receipt(attempt, scope, "hold", now[0], 101, 0, False)
+            duties.settle(db, receipt)
+            row = db.execute(held, (scope,)).fetchone()
+        return "held" if row == (True,) else "open until it expires"
+
+
+def _accounting(connect: Connect, database: str, report: Report) -> None:
+    """Always leave the scope held, whatever stopped the checks."""
+    report.scope = scope = PREFIX + uuid4().hex
+    try:
+        _race(connect, database, scope, report.checks)
+    finally:
+        try:
+            state = _hold(connect, database, scope)
+        except Exception as error:  # noqa: BLE001 - keep the first error
+            state = f"inconclusive: {type(error).__name__}"
+        report.checks.append(Check("accountant", "hold the drill scope", "held", state))
+
+
+def _race(connect: Connect, database: str, scope: str, checks: list[Check]) -> None:
+    """Race one budget, then settle it twice and dispute it."""
     attempts = [uuid4() for _ in range(4)]
     with connect("approver", database) as db:
         row = db.execute("SELECT clock_timestamp() + interval '15 minutes'").fetchone()
         assert row is not None and isinstance(row[0], datetime)
-        duties.approve_scope(db, scope, policy, row[0])
-        duties.allow_route(
-            db,
-            {"slurm": bound},
-            scope,
-            "slurm",
-            ceiling=100,
-            gpu_seconds=0,
-            source_id=scope,
-            max_age_seconds=600,
-        )
+        duties.approve_scope(db, scope, _POLICY, row[0])
+        _allow(db, scope)
 
     def reserve(db: Database, attempt: UUID) -> str:
         try:
-            new = duties.reserve(db, scope, policy, attempt, "slurm", digest, 60, 0)
+            new = duties.reserve(db, scope, _POLICY, attempt, "slurm", _DIGEST, 60, 0)
         except errors.RaiseException as error:
             return error.diag.message_primary or ""
         return "reserved" if new else "replay"
@@ -273,16 +348,15 @@ def _accounting(connect: Connect, database: str) -> list[Check]:
             return reserve(db, attempts[index])
 
     outcomes = _together(len(attempts), contend)
-    checks = [
-        Check(
-            "accountant",
-            "race four reservations for one budget",
-            str(["ceiling exceeded"] * 3 + ["reserved"]),
-            str(sorted(outcomes)),
-        )
-    ]
-    if not checks[0].passed:
-        return checks
+    race = Check(
+        "accountant",
+        "race four reservations for one budget",
+        str(["ceiling exceeded"] * 3 + ["reserved"]),
+        str(sorted(outcomes)),
+    )
+    checks.append(race)
+    if not race.passed:
+        return
     attempt = attempts[outcomes.index("reserved")]
     balance = """SELECT charged::bigint, outstanding, clock_timestamp()
                  FROM authority.exposure WHERE scope_id=%s"""
@@ -332,7 +406,6 @@ def _accounting(connect: Connect, database: str) -> list[Check]:
                 reserve(db, uuid4()),
             )
         )
-    return checks
 
 
 def _granted(config: dict[str, Any], target: str, login: str) -> set[tuple[str, str]]:
@@ -348,25 +421,25 @@ def _granted(config: dict[str, Any], target: str, login: str) -> set[tuple[str, 
     return {(action, name) for who, action, name in grants if who == login}
 
 
-def run(connect: Connect, plan: dict[str, Any], target: str) -> list[Check]:
-    """Return every check. The caller fails the drill unless all of them passed."""
+def run(connect: Connect, plan: dict[str, Any], target: str, report: Report) -> None:
+    """Fill the report. The caller fails the drill unless every check passed."""
     if target not in TARGETS:
         raise ValueError("Unknown drill target")
     config = plan["sql"]
     database = config["databases"].get(target, target)
     allowed = _ALLOWED.get(target, set())
+    # Its access belongs to the setup window, which the operator ends separately.
+    report.untested.append(f"administrator: connect to {target}")
     _require_synthetic(connect, target, database)
-    checks = [
-        Check(duty, "connect", "denied", _refusal(connect, duty, database))
-        for duty in sorted(plan["service_accounts"].keys() - allowed)
-        if duty != "administrator"
-    ]
+    checks = report.checks
+    for duty in sorted(plan["service_accounts"].keys() - allowed - {"administrator"}):
+        checks.append(
+            Check(duty, "connect", "denied", _refusal(connect, duty, database))
+        )
     for duty in sorted(allowed):
         login = plan["service_accounts"][duty].removesuffix(".gserviceaccount.com")
         with connect(duty, database) as db:
-            checks += _matrix(
-                db, duty, config["iam_marker"], _granted(config, target, login)
-            )
+            granted = _granted(config, target, login)
+            _matrix(db, duty, config["iam_marker"], granted, checks)
     if target == "private":
-        checks += _accounting(connect, database)
-    return checks
+        _accounting(connect, database, report)

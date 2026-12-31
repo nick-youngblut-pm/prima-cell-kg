@@ -149,6 +149,19 @@ approver and the accountant defeats the separation. A shared host identity
 must have none of these permissions.
 Never expose these commands to the SDK, main agent or a job manifest.
 
+**Log in as yourself.** On the host, each operator runs
+`gcloud auth application-default login --disable-quota-project` with their
+own account and runs `gcloud auth application-default revoke` at the end of
+the window. Never share the host user or that login. The commands refuse a
+service account key or the host's own service account. They ask Google who
+is logged in and write that email to the evidence as `operator`, so a reviewer
+can check that different people approved and accounted. If Google asks for
+a quota project, only the approved project is accepted.
+
+Unset every `PG*` variable, `STORAGE_EMULATOR_HOST`, `API_ENDPOINT_OVERRIDE`
+and `GOOGLE_CLOUD_UNIVERSE_DOMAIN` first. They can redirect a session or a
+token to another host, so the commands stop before creating any client.
+
 **Development exception.** One keyless administrative service account can
 assume all four roles. This separates object ownership and limits accidental
 writes. Anyone controlling that login can switch between roles, change the
@@ -219,7 +232,10 @@ provider roles or infer actual grants from the configuration.
 #### Check the roles first
 
 After the infrastructure owner creates the administrator's IAM database user
-and before anything else is created, run:
+and before anything else is created, the DBA opens the maintenance window.
+Remove PUBLIC rights from `postgres` and `template1`, then run
+`GRANT CONNECT ON DATABASE postgres TO "test-admin@example-test.iam"`.
+Without both, the inventory cannot connect or cannot come back clean. Then run:
 
 ```bash
 APPROVED=(--approved-digest "$DIGEST" --instance "$CONNECTION_NAME" --evidence "$EVIDENCE")
@@ -228,12 +244,13 @@ APPROVED=(--approved-digest "$DIGEST" --instance "$CONNECTION_NAME" --evidence "
 
 It connects to `postgres` as the administrator, changes nothing and lists
 every difference from the assumptions above at once. It checks the server
-version, role attributes, both directions of membership with each grantor and
-flag, marker dependencies, `createrole_self_grant` defaults and overrides,
-existing owner roles or planned databases, and PUBLIC or login rights on
+version, role attributes, every member of `cloudsqlsuperuser` and the IAM
+marker, both directions of membership with each grantor and flag, marker dependencies, `createrole_self_grant` defaults and overrides,
+existing owner roles or planned databases (even closed ones), and PUBLIC or login rights on
 each database. Workload logins appear only once they exist. Any difference
 is a hold for the owner to resolve. Never edit a provider role or relax the
-script to clear one. A clean result approves nothing. The temporary DBA must
+script to clear one. A clean result approves nothing. Revoke the CONNECT grant if creation does
+not follow in the same window. The temporary DBA must
 still run `SHOW createrole_self_grant` in the creator session immediately
 before creation, because a connection option can change it there.
 
@@ -287,8 +304,8 @@ instance. The migration lock covers only its own database.
 Each call runs exactly one step on a fresh connection and closes it. No step
 runs another. `EVIDENCE` must be an owner-only directory outside any
 checkout. The command writes the intent there before connecting, then the
-identities, target and result. A file with only a `started` line means the
-outcome is unknown. Exit status 0 means success, 1 a completed action that
+operator, identities, target and result. A file without a `finished` or
+`failed` line means the outcome is unknown. Exit status 0 means success, 1 a completed action that
 did not pass and 2 a hold. On a hold, reconcile before retrying.
 
 | Order | Step | Tier | Effect |
@@ -304,9 +321,9 @@ did not pass and 2 a hold. On a hold, reconcile before retrying.
 | 9 | `grant` | `authority` | Verify everything and open CONNECT in one transaction |
 | 10 | `restore` | `snapshot` or `sibling` | After steps 1–4 for that tier, load `--directory`, verify it and grant its reader |
 
-Only during steps 1 and 2 may the DBA grant
-`GRANT CONNECT ON DATABASE postgres TO "test-admin@example-test.iam"`.
-Revoke it immediately afterwards, even on failure. Creation cannot roll
+The administrator may hold CONNECT on `postgres` only for the
+[inventory](#check-the-roles-first) and steps 1 and 2. Revoke it immediately
+afterwards, even on failure. Creation cannot roll
 back. Never drop or adopt a target on retry.
 
 Never migrate a serving target. Pin the approved manifest SHA-256 in
@@ -443,11 +460,16 @@ isolate the target, revoke bindings and drain sessions before investigating.
 
    After a restore, repeat it with `snapshot` and `sibling`. The drill
    connects as every planned identity. A login without access must be refused
-   by the database. A login with access tries every table, function, schema
-   and role action outside its [permissions](#expected-application-permissions).
+   by the database, or refused a connection certificate if it has no database
+   user. Failing to read the instance record proves nothing. A login with
+   access tries every table, sequence, function, schema, role and grant-option
+   action outside its [permissions](#expected-application-permissions).
    On `private` it also races four reservations for one budget, settles one
-   receipt twice at once, reports a changed receipt and leaves its own scope
-   held. A timeout, missing object or failed impersonation counts as a
+   receipt twice at once and reports a changed receipt. It always ends by
+   holding its own scope, even after a failure or interruption. The evidence
+   keeps the scope ID and every check so far. If the last check is not `held`,
+   the scope accepts work until it expires within 15 minutes. The
+   administrator is listed as `untested`. Verify its closed access separately. A timeout, missing object or failed impersonation counts as a
    failure. It refuses a private database with other records and any release
    except the synthetic fixture. Its operator needs temporary impersonation of
    every planned account. Withdraw that before anyone approves an operational
@@ -507,9 +529,12 @@ isolate the target, revoke bindings and drain sessions before investigating.
    and failed reader connections to all other databases, including private,
    sibling, maintenance (`postgres`) and templates. A timeout or
    missing object proves no denial.
-5. **Serving.** `archive` uploads a sealed synthetic release as the publisher
+5. **Serving.** First [seal the synthetic release](../docs/fixture-regression.md#seal-the-release)
+   away from this instance. `archive` uploads it as the publisher
    while the builder verifies each object. It writes the pinned generations to
-   `--pins`. `fetch` recovers exactly those generations into a fresh directory
+   a new private file, `--pins`. Before uploading it checks that path, the
+   builder's access and that the release is absent. After a failure follow
+   [the recovery steps](../docs/export.md#recover-a-partial-archive). `fetch` recovers exactly those generations into a fresh directory
    for `restore`. `storage-denials` confirms that every other identity gets a
    403 on the pinned manifest. `read` prints sorted relationships and lineage
    for one exact context under the reader's login.

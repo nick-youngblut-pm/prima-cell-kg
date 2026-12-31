@@ -3,7 +3,7 @@
 import os
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
 from hashlib import sha256
@@ -504,11 +504,21 @@ def _retrieve(sealed: VerifiedRelease, root: Path) -> Path:
     return directory
 
 
-def test_sealed_fixture(logins: Sessions, tmp_path: Path) -> None:
+@dataclass(frozen=True)
+class Sealed:
+    release: VerifiedRelease
+    selected: tuple[Reviews, ...]
+    required: object
+    pins: dict[str, str]
+    answers: Answers
+
+
+def seal(logins: Sessions, scratch: Path, root: Path) -> Sealed:
+    """Run the whole pipeline once and keep the sealed release under root."""
     working = logins["owner"]
     receipts = {
         name: Reviews(*receipt)
-        for name, receipt in admitted_fixture(logins, tmp_path).items()
+        for name, receipt in admitted_fixture(logins, scratch).items()
     }
     assert len({record.manifest.run.run_id for record in receipts.values()}) == 14
     assert (
@@ -552,17 +562,24 @@ def test_sealed_fixture(logins: Sessions, tmp_path: Path) -> None:
     )
     pins = {name: receipts[name].evidence.batch.source.file_sha256 for name in locators}
     with _target() as (target, role):
-        sealed = export_release(working, target, tmp_path, SNAPSHOT)
+        sealed = export_release(working, target, root, SNAPSHOT)
         answers = _restricted_read(target, role, working.info.dbname, pins, sealed)
+    return Sealed(sealed, selected, required, pins, answers)
+
+
+def test_sealed_fixture(logins: Sessions, tmp_path: Path) -> None:
+    working = logins["owner"]
+    result = seal(logins, tmp_path, tmp_path)
+    sealed = result.release
     directory = _retrieve(sealed, tmp_path / "retrieved")
     with _target() as (target, role):
         with working.transaction():
             working.execute("SET LOCAL row_security = off")
             verify_lineage(working, SNAPSHOT)
-            assert requirements(working, SNAPSHOT, selected) == required
+            assert requirements(working, SNAPSHOT, result.selected) == result.required
             restored = restore_release(target, directory, sealed.manifest_sha256)
             assert restored == replace(sealed, directory=directory)
         assert (
-            _restricted_read(target, role, working.info.dbname, pins, restored)
-            == answers
+            _restricted_read(target, role, working.info.dbname, result.pins, restored)
+            == result.answers
         )

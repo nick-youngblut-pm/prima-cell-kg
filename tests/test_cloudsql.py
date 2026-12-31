@@ -1,7 +1,8 @@
 """Session binding with fake provider clients. No network or credentials."""
 
 import inspect
-from collections.abc import Callable
+import json
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -10,14 +11,17 @@ from typing import Any
 
 import psycopg
 import pytest
-from google.auth import impersonated_credentials
+from google.auth import compute_engine, impersonated_credentials
 from google.cloud.sql import connector as provider
 from google.cloud.sql.connector.enums import DriverMapping
+from google.oauth2.credentials import Credentials
 
 from prima_cell_kg import cloudsql
 from prima_cell_kg.cloudsql import AccessDenied, Deployment
 from prima_cell_kg.provision import plan_digest
+from prima_cell_kg.release_storage import open_bucket
 from tests import test_development as dev
+from tools import seal_fixture
 
 settings = dev.settings
 pin = dev.pin
@@ -77,7 +81,7 @@ def forbid_clients(monkeypatch: pytest.MonkeyPatch) -> None:
     def fail(*args: object) -> None:
         pytest.fail("Client created before target approval")
 
-    for name in ("impersonate", "_instance", "_connect"):
+    for name in ("operator", "impersonate", "_instance", "_connect"):
         monkeypatch.setattr(cloudsql, name, fail)
 
 
@@ -117,6 +121,45 @@ def test_refuse_ambient_quota_project(
         pass
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "PGHOSTADDR",
+        "PGSERVICE",
+        "PGOPTIONS",
+        "PGSSLMODE",
+        "STORAGE_EMULATOR_HOST",
+        "API_ENDPOINT_OVERRIDE",
+        "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+    ],
+)
+def test_refuse_redirects_before_any_client(
+    settings: Path,
+    pin: Path,
+    tmp_path: Path,
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    forbid_clients: None,
+) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        pytest.fail("Client created despite an override")
+
+    monkeypatch.setattr("google.cloud.storage.Client", fail)
+    monkeypatch.setattr(psycopg, "connect", fail)
+    live = deployment(settings, pin)
+    monkeypatch.setenv(name, "http://127.0.0.1:9")
+    with pytest.raises(ValueError, match=name), live.session("reader", "snapshot"):
+        pass
+    with pytest.raises(ValueError, match=name):
+        live.operator()
+    with pytest.raises(ValueError, match=name):
+        open_bucket(object(), project=dev.PROJECT, name="example")
+    output = tmp_path / "sealed"
+    with pytest.raises(ValueError, match=name):
+        seal_fixture.main(["--url", "postgresql://", "--output", str(output)])
+    assert not output.exists()
+
+
 def _drop(*path: str) -> Callable[[dict[str, Any]], None]:
     def change(row: dict[str, Any]) -> None:
         for key in path[:-1]:
@@ -150,7 +193,7 @@ def test_refuse_instance_drift(
 ) -> None:
     row = record()
     change(row)
-    monkeypatch.setattr(cloudsql, "impersonate", lambda account: account)
+    monkeypatch.setattr(cloudsql, "impersonate", lambda account, project: account)
     monkeypatch.setattr(cloudsql, "_instance", lambda *args: row)
     monkeypatch.setattr(
         cloudsql, "_connect", lambda *args: pytest.fail("Connected to a drifted target")
@@ -188,7 +231,7 @@ def connector(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             seen.closed += 1
 
     monkeypatch.setattr(provider, "Connector", Fake)
-    monkeypatch.setattr(cloudsql, "impersonate", lambda account: account)
+    monkeypatch.setattr(cloudsql, "impersonate", lambda account, project: account)
 
     def instance(credentials: str, project: str, name: str) -> dict[str, Any]:
         seen.described = credentials, project, name
@@ -244,25 +287,170 @@ def test_refuse_unexpected_session(
 
 def test_provider_denial(settings: Path, pin: Path, connector: SimpleNamespace) -> None:
     live = deployment(settings, pin)
-    connector.error = RuntimeError("private detail")
-    connector.error.status = 403
-    with pytest.raises(AccessDenied), live.session("reader", "snapshot"):
-        pass
+
+    def refuse(action: str, expected: type[Exception]) -> None:
+        connector.error = RuntimeError("private detail")
+        connector.error.status = 403
+        connector.error.request_info = SimpleNamespace(
+            url="https://example.org" + action
+        )
+        with pytest.raises(expected) as caught, live.session("reader", "snapshot"):
+            pass
+        assert type(caught.value) is expected
+
+    refuse("/test-instance:generateEphemeralCert", AccessDenied)
+    # Being unable to read the settings does not show that login is denied.
+    refuse("/test-instance/connectSettings", RuntimeError)
     connector.error = TimeoutError()
     with pytest.raises(TimeoutError), live.session("reader", "snapshot"):
         pass
-    assert connector.closed == 2
+    assert connector.closed == 3
 
 
-def test_impersonation_ignores_ambient_project(monkeypatch: pytest.MonkeyPatch) -> None:
-    source = SimpleNamespace(universe_domain="googleapis.com")
+class Web:
+    """Stand in for AuthorizedSession and record each call."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *replies: Any) -> None:
+        self.replies, self.calls = list(replies), []
+        monkeypatch.setattr(
+            "google.auth.transport.requests.AuthorizedSession", self.open
+        )
+
+    calls: list[tuple[str, str, object]]
+
+    def open(self, credentials: object) -> Any:
+        def call(method: str) -> Callable[..., Any]:
+            def send(url: str, *, timeout: int, json: Any = None) -> Any:
+                self.calls.append((method, url, credentials))
+                if method == "POST":
+                    assert json["public_key"].startswith("-----BEGIN PUBLIC KEY")
+                status, body = self.replies.pop(0)
+
+                def check() -> None:
+                    if status >= 400:
+                        raise RuntimeError(status)
+
+                return SimpleNamespace(
+                    status_code=status, json=lambda: body, raise_for_status=check
+                )
+
+            return send
+
+        return nullcontext(SimpleNamespace(get=call("GET"), post=call("POST")))
+
+
+INSTANCE = (
+    "https://sqladmin.googleapis.com/sql/v1beta4/projects/example-test"
+    "/instances/test-instance"
+)
+
+
+def test_admin_api_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    web = Web(monkeypatch, (200, {"name": "test-instance"}), (500, {}))
+    described = cloudsql._instance("duty", dev.PROJECT, "test-instance")
+    assert described == {"name": "test-instance"}
+    assert web.calls == [("GET", INSTANCE, "duty")]
+    with pytest.raises(RuntimeError):
+        cloudsql._instance("duty", dev.PROJECT, "test-instance")
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"), [(403, AccessDenied), (200, PermissionError)]
+)
+def test_only_a_refused_certificate_denies_login(
+    monkeypatch: pytest.MonkeyPatch, status: int, expected: type[Exception]
+) -> None:
+    web = Web(monkeypatch, (403, {}), (status, {}))
+    with pytest.raises(PermissionError) as caught:
+        cloudsql._instance("duty", dev.PROJECT, "test-instance")
+    assert type(caught.value) is expected
+    assert web.calls[1] == ("POST", INSTANCE + ":generateEphemeralCert", "duty")
+
+
+@pytest.fixture
+def login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A synthetic default credentials file, read by the real loader."""
+    path = tmp_path / "login.json"
+    fields = ("client_id", "client_secret", "refresh_token")
+    path.write_text(
+        json.dumps({"type": "authorized_user", **dict.fromkeys(fields, "example")})
+    )
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(path))
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "active-other")
+    monkeypatch.delenv("GOOGLE_CLOUD_QUOTA_PROJECT", raising=False)
+    cloudsql.operator.cache_clear()
+    yield path
+    cloudsql.operator.cache_clear()
+
+
+def _quota(path: Path, project: str) -> None:
+    path.write_text(
+        json.dumps({**json.loads(path.read_text()), "quota_project_id": project})
+    )
+
+
+def test_operator_login(login: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    claims = {"email": "one@example.org", "email_verified": True}
+    web = Web(monkeypatch, (200, claims))
+    _quota(login, dev.PROJECT)
     seen: dict[str, Any] = {}
-    monkeypatch.setattr("google.auth.default", lambda scopes: (source, "active-other"))
     monkeypatch.setattr(
         impersonated_credentials,
         "Credentials",
         lambda source, **kwargs: seen.update(kwargs, source=source),
     )
-    cloudsql.impersonate("account")
+    source, email = cloudsql.operator(dev.PROJECT)
+    assert email == "one@example.org" and isinstance(source, Credentials)
+    # Every duty uses the login that was recorded.
+    cloudsql.impersonate("account", dev.PROJECT)
     assert seen["source"] is source and seen["target_principal"] == "account"
     assert "active-other" not in seen.values()
+    assert [call[:2] for call in web.calls] == [
+        ("GET", "https://openidconnect.googleapis.com/v1/userinfo")
+    ]
+
+
+def test_refuse_stored_quota_project(
+    login: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    web = Web(monkeypatch)
+    _quota(login, "active-other")
+    with pytest.raises(ValueError, match="Quota"):
+        cloudsql.operator(dev.PROJECT)
+    assert not web.calls
+
+
+@pytest.mark.parametrize(
+    "claims", [{}, {"email": "one@example.org"}, {"email_verified": True}]
+)
+def test_refuse_unidentified_operator(
+    login: Path, monkeypatch: pytest.MonkeyPatch, claims: dict[str, object]
+) -> None:
+    Web(monkeypatch, (200, claims))
+    with pytest.raises(PermissionError, match="identity"):
+        cloudsql.operator(dev.PROJECT)
+
+
+def test_refuse_host_identity(login: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    web = Web(monkeypatch)
+    host = compute_engine.Credentials()  # type: ignore[no-untyped-call]
+    monkeypatch.setattr("google.auth.default", lambda: (host, dev.PROJECT))
+    with pytest.raises(PermissionError, match="person"):
+        cloudsql.operator(dev.PROJECT)
+    assert not web.calls
+
+
+def test_storage_client_is_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "active-other")
+    seen: list[dict[str, Any]] = []
+
+    class Client:
+        def __init__(self, **kwargs: Any) -> None:
+            seen.append(kwargs)
+
+        def bucket(self, name: str) -> str:
+            return name
+
+    monkeypatch.setattr("google.cloud.storage.Client", Client)
+    assert open_bucket("duty", project=dev.PROJECT, name="example") == "example"
+    assert seen == [{"project": dev.PROJECT, "credentials": "duty"}]

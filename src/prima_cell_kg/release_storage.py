@@ -11,6 +11,7 @@ import msgspec
 
 from prima_cell_kg import export
 from prima_cell_kg.checkpoint_storage import Bucket
+from prima_cell_kg.cloudsql import refuse_overrides
 from prima_cell_kg.export import VerifiedRelease
 
 _LAYOUTS = {
@@ -41,6 +42,7 @@ class ReleasePin:
 
 def open_bucket(credentials: Any, *, project: str, name: str) -> Any:
     """Bind one storage client to an explicit project, identity and bucket."""
+    refuse_overrides()
     from google.cloud.storage import Client
 
     return Client(project=project, credentials=credentials).bucket(name)
@@ -68,6 +70,28 @@ def read_denied(reader: NamedBucket, pin: ObjectPin) -> str:
     except Exception as error:  # noqa: BLE001 - classify provider failures
         return "denied" if getattr(error, "code", None) == 403 else "inconclusive"
     return "allowed"
+
+
+def check_unused(
+    reader: NamedBucket, *, bucket: str, prefix: str, release_id: str
+) -> None:
+    """Show before any upload that the builder works and the release is absent."""
+    name = _prefix(reader, bucket, prefix, release_id) + "manifest.json"
+    try:
+        found = reader.get_blob(name)
+    except Exception as error:  # noqa: BLE001 - suppress provider diagnostics
+        # A reader that may not list gets a 403 for an absent object. Accept it
+        # only if the provider names the list permission as the missing one.
+        text = str(error)
+        if (
+            getattr(error, "code", None) == 403
+            and "storage.objects.list" in text
+            and "storage.objects.get" not in text
+        ):
+            return
+        raise ValueError("The builder cannot read the release prefix") from None
+    if found is not None:
+        raise ValueError("Release already archived")
 
 
 def _prefix(
