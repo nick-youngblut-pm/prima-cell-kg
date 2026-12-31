@@ -57,11 +57,32 @@ unit pass leaves this integration check pending.
    Check that the readers cannot query private tables, write the revision
    or connect to the working database.
 
+## Seal the release
+
+`archive` and `restore` need a sealed copy of this release. From a clean
+checkout with the locked setup, start a throwaway PostgreSQL 16 that trusts
+local connections, such as the pinned container in the
+[workflow](../.github/workflows/checks.yml), and run:
+
+```bash
+uv run --locked python -m tools.seal_fixture \
+    --url postgresql://postgres@127.0.0.1:5432/postgres --output "$SEALED"
+```
+
+[The command](../tools/seal_fixture.py) runs the regression pipeline itself,
+with all its checks, and prints the release directory and manifest digest.
+It creates and drops logins and databases. It accepts only a user, password,
+database and one server, and keeps using the address it checked. It refuses a
+remote address, another server version and any cluster with other roles, databases or objects. Never
+forward a managed instance to a local port for it. `SEALED` must be a new
+directory outside the checkout. Record the digest separately for the owner pin.
+
 ## Check exact contexts
 
-The [fixture reader](../tests/fixture_reader.py) exposes only
-`lookup(connection, source, scope)` and `lineage(connection, result)`.
-Queries use the named test snapshot and return sorted, signed results.
+The [package reader](../src/prima_cell_kg/reader.py) exposes only
+`lookup(connection, snapshot, source, scope)` and
+`lineage(connection, snapshot, result)`. The caller pins the snapshot,
+release and audience. Results are signed and sorted.
 The fixture maps its toy proteins to synthetic taxon 1. Both restored
 endpoints retain their type and taxon. A changed taxon cannot match the
 original lineage.
