@@ -5,7 +5,9 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
+
+import msgspec
 
 from prima_cell_kg import export
 from prima_cell_kg._projection import TABLES
@@ -33,6 +35,37 @@ class ObjectPin:
 class ReleasePin:
     release_id: str
     objects: tuple[ObjectPin, ...]
+
+
+def open_bucket(credentials: Any, *, project: str, name: str) -> Any:
+    """Bind one storage client to an explicit project, identity and bucket."""
+    from google.cloud.storage import Client
+
+    return Client(project=project, credentials=credentials).bucket(name)
+
+
+def sealed(directory: Path, manifest_sha256: str) -> VerifiedRelease:
+    """Decode a complete export again from its independently pinned manifest."""
+    manifest = export._checked(directory / "manifest.json", manifest_sha256)
+    return export._decode(directory, manifest)[1]
+
+
+def read_pins(data: bytes) -> ReleasePin:
+    pin = msgspec.json.decode(data, type=ReleasePin)
+    if msgspec.json.encode(pin) != data:
+        raise ValueError("Unexpected release pin fields")
+    return pin
+
+
+def read_denied(reader: NamedBucket, pin: ObjectPin) -> str:
+    """Only the provider's 403 proves a denial. Absence proves nothing."""
+    try:
+        reader.blob(pin.name).download_as_bytes(
+            if_generation_match=pin.generation, raw_download=True
+        )
+    except Exception as error:  # noqa: BLE001 - classify provider failures
+        return "denied" if getattr(error, "code", None) == 403 else "inconclusive"
+    return "allowed"
 
 
 def _prefix(
