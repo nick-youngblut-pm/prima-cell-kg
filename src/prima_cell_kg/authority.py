@@ -4,13 +4,14 @@ import psycopg
 
 from prima_cell_kg.schema import upgrade, verify_revision
 
-AUTHORITY_REVISION = "p001_authority"
+# Scheduled controls, provisioning and publication all pin this exact head.
+AUTHORITY_REVISION = "p003_control_lock"
 
 
 def install_authority(
     connection: psycopg.Connection[tuple[object, ...]], *, protected_admin: str
 ) -> None:
-    """Apply the protected revision and verify it on the owner's connection."""
+    """Install or upgrade to the protected head and verify it as its owner."""
     upgrade(
         connection, "protected", AUTHORITY_REVISION, protected_admin=protected_admin
     )

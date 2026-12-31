@@ -18,6 +18,7 @@ from psycopg.pq import TransactionStatus
 from psycopg.rows import class_row
 
 from prima_cell_kg.adapter_validation import Adapter, CodeReview, verify_adapter
+from prima_cell_kg.authority import AUTHORITY_REVISION
 from prima_cell_kg.calibration import Scope
 from prima_cell_kg.checkpoint import Manifest
 from prima_cell_kg.evidence_review import Access, Readers, Review, _require_correction
@@ -416,7 +417,7 @@ def _authorize(
 def _published(db: Database, request: Request) -> bool:
     db.execute("SET LOCAL search_path = pg_catalog, public, pg_temp")
     db.execute("SET LOCAL row_security = off")
-    verify_revision(db, "protected", "p003_control_lock")
+    verify_revision(db, "protected", AUTHORITY_REVISION)
     if db.execute("SELECT session_user = current_user").fetchone() != (True,):
         raise PermissionError("Dedicated publisher login required")
     db.execute("SELECT rehearsal.begin_change()")

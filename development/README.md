@@ -353,7 +353,7 @@ step, target, time and result in restricted audit evidence.
 3. For the private database call `migrate(db)` once per history.
    The working owner uses `working` through `w010_admission_lock` and owns
    `kg`, `snapshot_catalog` and the public rights ledger. The protected owner
-   uses `authority` through `p003_control_lock` and owns `authority` and
+   uses `authority` through the protected head and owns `authority` and
    `rehearsal`. Each owns only its own revision table. Use
    `working.seal_private(db)` to revoke both CREATE grants from both owners.
    Keep the provisioner outside application operations.

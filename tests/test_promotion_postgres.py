@@ -14,6 +14,7 @@ from psycopg import errors, sql
 
 from prima_cell_kg.adapter_validation import Adapter
 from prima_cell_kg.admission import admit
+from prima_cell_kg.authority import install_authority
 from prima_cell_kg.consensus import SCORING_VERSION, build_consensus
 from prima_cell_kg.evidence_review import Claim, Problem
 from prima_cell_kg.export import VerifiedRelease, export_release
@@ -53,6 +54,24 @@ def test_upgrade_preserves_ledger(db: Database) -> None:
             db.execute(
                 "INSERT INTO authority.principal SELECT * FROM authority.principal"
             )
+
+
+@pytest.mark.parametrize(
+    "installed", ["p001_authority", "p002_promotion", "p003_control_lock"]
+)
+def test_install_authority_upgrades_existing_ledger(
+    db: Database, installed: str
+) -> None:
+    upgrade(db, "protected", installed, protected_admin=db.info.user)
+    db.execute("""INSERT INTO authority.principal (login,role_id,duty)
+                  SELECT rolname,oid,'approver' FROM pg_roles WHERE rolname=current_user""")
+    for _ in range(2):
+        install_authority(db, protected_admin=db.info.user)
+        verify_revision(db, "protected")
+        assert db.execute("SELECT duty FROM authority.principal").fetchall() == [
+            ("approver",)
+        ]
+        assert db.execute("SELECT * FROM rehearsal.active").fetchall() == []
 
 
 @pytest.fixture(scope="module")

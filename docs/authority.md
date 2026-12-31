@@ -21,7 +21,7 @@ It also controls the other owners and cannot provide independent review.
    no shared service login, no owner rights for applications and no access
    from research projections. Never use trust authentication outside CI.
 2. Apply the protected Alembic history to an existing empty database or
-   upgrade from `p000_base`. Connect as the dedicated non-superuser owner.
+   upgrade an earlier protected revision. Connect as the dedicated non-superuser owner.
    The administrator pins that owner login as `protected_admin` in independent
    private configuration. The migration login owns the SECURITY DEFINER
    functions. Never use a superuser or personal administrator login.
@@ -41,12 +41,11 @@ It also controls the other owners and cannot provide independent review.
    verify_revision(fresh_connection, "protected", AUTHORITY_REVISION)
    ```
 
-   The standalone ledger expects `p001_authority`. For evidence review,
-   adapter validation, admission or publication, upgrade to the protected
-   head `p003_control_lock` and verify it as shown in the
-   [publication rehearsal](promotion.md). Pin the matching protected
+   `AUTHORITY_REVISION` is the protected head. Evidence review, adapter
+   validation, admission, provisioning and the
+   [publication rehearsal](promotion.md) all require it. Pin the same
    revision in scheduled controls before deriving a scope. Stop on any
-   mismatch. Reapplying the installed revision preserves existing records.
+   mismatch. Upgrading or reapplying preserves existing records.
    Never run the SQL file directly, stamp an unmanaged database or downgrade
    a protected ledger. Working and serving targets stay independent.
 

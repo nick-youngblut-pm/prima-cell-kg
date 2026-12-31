@@ -11,12 +11,13 @@ The independent administrator applies the protected history using the
 administrator login pinned in private configuration.
 
 ```python
-from prima_cell_kg.schema import upgrade, verify_revision
+from prima_cell_kg.authority import AUTHORITY_REVISION, install_authority
+from prima_cell_kg.schema import verify_revision
 
-upgrade(owner, "protected", "p003_control_lock", protected_admin=configured_login)
+install_authority(owner, protected_admin=configured_login)
 owner.commit()
 with fresh_owner.transaction():
-    verify_revision(fresh_owner, "protected", "p003_control_lock")
+    verify_revision(fresh_owner, "protected", AUTHORITY_REVISION)
 ```
 
 The migration preserves the [authority ledger](authority.md) and installs an
