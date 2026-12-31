@@ -9,9 +9,8 @@ called, no resources are reserved and no graph records are admitted.
 
 Use Alembic to upgrade the working schema with [rights tables](rights.md)
 and identity rules. Have an independent administrator upgrade the protected
-[authority ledger](authority.md) separately through
-[`p003_control_lock`](promotion.md). The checks require the installed head
-revision of each target. Supply
+[authority ledger](authority.md) separately to its head. The checks require
+the installed head revision of each target. Supply
 `Readers(working, protected)` with trusted search paths and full visibility
 of rights and predicates on the working side, and principals, scopes, routes
 and verdicts on the protected side. Give each reader SELECT on its revision
@@ -101,8 +100,9 @@ one batch verdict and a distinct subject for each individual comparison
 through `authority.record_verdict` in one transaction. Each individual
 subject binds the batch digest and row ID. All decisions pin the same
 complete record. Commit any outer transaction before verification.
-Preserve rejections separately from evidence. This version uses quarantine
-and offers no adjudication override.
+Preserve rejections separately from evidence. **Quarantine is the only
+supported outcome of a disagreement in M1.** There is no adjudication
+override. Correct the claim or remove it, then submit a new review.
 
 Dedicate one scope to one batch and its retries. Keep the approved access
 and seed fixed. Supply all prior digests in `Batch.previous_records` and

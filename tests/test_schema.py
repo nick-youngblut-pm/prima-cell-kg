@@ -9,6 +9,7 @@ import pytest
 from psycopg import sql
 
 from prima_cell_kg import rights
+from prima_cell_kg.authority import AUTHORITY_REVISION
 from prima_cell_kg.schema import (
     Database,
     Target,
@@ -36,7 +37,7 @@ def empty_db() -> Iterator[Database]:
 
 def test_histories_packaged() -> None:
     assert head_revision("working").startswith("w")
-    assert head_revision("protected").startswith("p")
+    assert head_revision("protected") == AUTHORITY_REVISION
     assert head_revision("serving").startswith("s")
 
 

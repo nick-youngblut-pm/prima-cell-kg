@@ -199,6 +199,9 @@ def test_private_deployment(
             ("approver", "EXECUTE authority.record_verdict"),
             ("accountant", "UPDATE authority.receipt"),
             ("publication", "INSERT kg.evidence"),
+            # Automatic promotion stays withheld.
+            ("publication", "SELECT rehearsal.calibration"),
+            ("publication", "EXECUTE rehearsal.authorize"),
             ("admission", "assume app_protected"),
             ("accountant", "settle one receipt twice at once"),
             ("accountant", "hold the drill scope"),

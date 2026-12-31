@@ -314,7 +314,7 @@ did not pass and 2 a hold. On a hold, reconcile before retrying.
 | 2 | `create` | Same | Create one closed database |
 | 3 | `check` | Same | Repeat the role check on the new database |
 | 4 | `prepare` | Same | Restrict `public` and allow the owners to install objects. **Stop here for empty setup.** |
-| 5 | `migrate` | `working`, then `authority` | Apply `w011_report_coverage` and `p003_control_lock` under separate owners |
+| 5 | `migrate` | `working`, then `authority` | Apply `w011_report_coverage` and `p004_calibration` under separate owners |
 | 6 | `seal` | `working` | Revoke CREATE from both owners |
 | 7 | `stage` | `working` | Grant named working rights to the two services |
 | 8 | `enroll` | `authority` | Enroll the pinned [principals](../docs/authority.md) |
@@ -469,7 +469,9 @@ isolate the target, revoke bindings and drain sessions before investigating.
    holding its own scope, even after a failure or interruption. The evidence
    keeps the scope ID and every check so far. If the last check is not `held`,
    the scope accepts work until it expires within 15 minutes. The
-   administrator is listed as `untested`. Verify its closed access separately. A timeout, missing object or failed impersonation counts as a
+   administrator is listed as `untested`. Verify its closed access separately.
+   Automatic promotion is [withheld here](../docs/promotion.md), so the drill
+   expects the publication login to be denied it. A timeout, missing object or failed impersonation counts as a
    failure. It refuses a private database with other records and any release
    except the synthetic fixture. Its operator needs temporary impersonation of
    every planned account. Withdraw that before anyone approves an operational

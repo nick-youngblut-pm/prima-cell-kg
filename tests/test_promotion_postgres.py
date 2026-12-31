@@ -1,9 +1,10 @@
 """Authenticated, disposable rehearsal with a real isolated restore on every attempt."""
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic, sleep
 from uuid import UUID, uuid4
@@ -14,16 +15,33 @@ from psycopg import errors, sql
 
 from prima_cell_kg.adapter_validation import Adapter
 from prima_cell_kg.admission import admit
+from prima_cell_kg.authority import AUTHORITY_REVISION, install_authority
+from prima_cell_kg.calibration import (
+    DRILL_CHECKS,
+    Calibration,
+    Drill,
+    DrillKind,
+    evaluate,
+)
 from prima_cell_kg.consensus import SCORING_VERSION, build_consensus
 from prima_cell_kg.evidence_review import Claim, Problem
 from prima_cell_kg.export import VerifiedRelease, export_release
 from prima_cell_kg.operations import IntegrityChecks, ReleaseProfile
-from prima_cell_kg.promotion import Request, Reviews, Validation, promote, requirements
+from prima_cell_kg.promotion import (
+    Request,
+    Reviews,
+    Validation,
+    calibration_scopes,
+    derive_profile,
+    promote,
+    requirements,
+)
 from prima_cell_kg.rights import Artifact
 from prima_cell_kg.schema import Database, upgrade, verify_revision
 from prima_cell_kg.snapshot import freeze_default
 from tests import test_admission_postgres as admission
 from tests import test_authority as ledger
+from tests import test_calibration, test_calibration_review
 from tests.test_adapter_validation_postgres import approve_rules
 from tests.test_admission import FIRST, REPORT, SECOND, staged
 from tests.test_admission_postgres import reconstruct
@@ -42,7 +60,12 @@ def test_upgrade_preserves_ledger(db: Database) -> None:
     upgrade(db, "protected", "p001_authority", protected_admin=db.info.user)
     db.execute("""INSERT INTO authority.principal (login,role_id,duty)
                   SELECT rolname,oid,'approver' FROM pg_roles WHERE rolname=current_user""")
-    for revision in ("p002_promotion", "p003_control_lock", "p003_control_lock"):
+    for revision in (
+        "p002_promotion",
+        "p003_control_lock",
+        AUTHORITY_REVISION,
+        AUTHORITY_REVISION,
+    ):
         upgrade(db, "protected", revision, protected_admin=db.info.user)
         verify_revision(db, "protected", revision)
         assert db.execute("SELECT duty FROM authority.principal").fetchall() == [
@@ -53,6 +76,66 @@ def test_upgrade_preserves_ledger(db: Database) -> None:
             db.execute(
                 "INSERT INTO authority.principal SELECT * FROM authority.principal"
             )
+
+
+@pytest.mark.parametrize(
+    "installed",
+    ["p001_authority", "p002_promotion", "p003_control_lock", AUTHORITY_REVISION],
+)
+def test_install_authority_upgrades_existing_ledger(
+    db: Database, installed: str
+) -> None:
+    upgrade(db, "protected", installed, protected_admin=db.info.user)
+    db.execute("""INSERT INTO authority.principal (login,role_id,duty)
+                  SELECT rolname,oid,'approver' FROM pg_roles WHERE rolname=current_user""")
+    for _ in range(2):
+        install_authority(db, protected_admin=db.info.user)
+        verify_revision(db, "protected")
+        assert db.execute("SELECT duty FROM authority.principal").fetchall() == [
+            ("approver",)
+        ]
+        assert db.execute("SELECT * FROM rehearsal.active").fetchall() == []
+
+
+def test_opaque_calibration_never_passes(db: Database) -> None:
+    upgrade(db, "protected", "p003_control_lock", protected_admin=db.info.user)
+    db.execute("""INSERT INTO authority.principal (login,role_id,duty)
+                  SELECT rolname,oid,'approver' FROM pg_roles WHERE rolname=current_user""")
+    db.execute("""INSERT INTO authority.scope (scope_id,policy_version,approver,expires_at)
+                  VALUES ('old','v1',current_user,now()+interval '1 day')""")
+    legacy = "SELECT scope_id FROM rehearsal.calibration"
+    db.execute(
+        "INSERT INTO rehearsal.calibration VALUES ('old',%s,%s,now()+interval '1 day')",
+        (HASH, HASH),
+    )
+    assert db.execute(legacy).fetchall() == [("old",)]
+    for _ in range(2):
+        install_authority(db, protected_admin=db.info.user)
+        assert db.execute(
+            "SELECT challenge_report,passed FROM rehearsal.calibration_outcome"
+        ).fetchall() == [(HASH, False)]
+        assert db.execute(legacy).fetchall() == []
+    # Setting the result alone cannot supply the missing custodian.
+    with pytest.raises(errors.CheckViolation), db.transaction():
+        db.execute("UPDATE rehearsal.calibration_outcome SET passed=true")
+    db.execute("""INSERT INTO authority.principal
+                  (login,role_id,duty,model,model_version)
+                  VALUES ('one',1,'producer','a','1'), ('two',2,'reviewer','b','1')""")
+    change = "UPDATE rehearsal.calibration_outcome SET passed=true,producer='one',custodian=%s"
+    limit = """INSERT INTO rehearsal.calibration_limit
+               (scope_id,coverage,maximum_false_acceptance,minimum_confidence,approver)
+               VALUES ('old',%s,%s,%s,current_user)"""
+    for values in ((0, 0.9), (1, 0.9), (0.1, 0), (0.1, 1), (None, 0.9), ("NaN", 0.9)):
+        with pytest.raises(errors.IntegrityError), db.transaction():
+            db.execute(limit, (HASH, *values))
+    db.execute(change, ("outside",))
+    assert db.execute(legacy).fetchall() == []
+    db.execute(limit, (HASH, 0.1, 0.9))
+    assert db.execute(legacy).fetchall() == []
+    db.execute("UPDATE rehearsal.calibration_outcome SET recorded_at=clock_timestamp()")
+    for custodian, usable in (("two", []), ("outside", [("old",)])):
+        db.execute(change, (custodian,))
+        assert db.execute(legacy).fetchall() == usable
 
 
 @pytest.fixture(scope="module")
@@ -77,11 +160,12 @@ def publisher(graph: Sessions) -> Iterator[Database]:
                     public.source_release, public.terms_observation, public.license_decision,
                     authority.principal, authority.scope, authority.route, authority.verdict,
                     snapshot_catalog.manifest, rehearsal.validation, rehearsal.requirement,
-                    rehearsal.history TO {p};
+                    rehearsal.history, rehearsal.calibration, rehearsal.unattended TO {p};
                 GRANT EXECUTE ON FUNCTION kg.lock_snapshot_inputs, rehearsal.begin_change,
                     rehearsal.record TO {p};
                 GRANT USAGE ON SCHEMA rehearsal TO {a}, {approver}, {alternate};
-                GRANT EXECUTE ON FUNCTION rehearsal.authorize TO {approver}, {alternate};
+                GRANT EXECUTE ON FUNCTION rehearsal.authorize, rehearsal.approve_calibration
+                    TO {approver}, {alternate};
                 GRANT EXECUTE ON FUNCTION rehearsal.confirm TO {a}
                 """).format(
                     p=name,
@@ -112,7 +196,8 @@ def test_separated_roles(graph: Sessions, publisher: Database) -> None:
         for table in (
             "history",
             "validation",
-            "calibration",
+            "calibration_outcome",
+            "calibration_limit",
             "unattended",
             "accounting",
         ):
@@ -139,6 +224,16 @@ def reserve(graph: Sessions, scope: str, policy: str, units: int) -> UUID:
         ledger.RESERVE, (scope, policy, attempt, "model", HASH, units, 0)
     )
     return attempt
+
+
+def reserve_before_review(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reserve once each synthetic scope is ready, before projection or review."""
+
+    def approve_and_reserve(sessions: Sessions, adapter: Adapter) -> None:
+        approve_rules(sessions, adapter)
+        reserve(sessions, adapter.run.scope_id, adapter.run.policy_version, 10)
+
+    monkeypatch.setattr(admission, "approve_rules", approve_and_reserve)
 
 
 def test_independent_bounds(graph: Sessions, publisher: Database) -> None:
@@ -312,19 +407,11 @@ def release(owner: Database, root: Path, label: str) -> VerifiedRelease:
     return verified
 
 
-def profile(count: int = 2) -> ReleaseProfile:
-    return ReleaseProfile(
-        release=uuid4(),
-        accepted=count,
-        rejected=0,
-        source={"atlas": count},
-        predicate={"regulates": count},
-        context={"rest": count},
-        support={"support": count - 1, "inconclusive": 1},
-        missingness={"none": count},
-        disagreement={"none": count},
-        coverage={"sample": count},
-        rights_by_source={"atlas": "1.2"},
+def register(owner: Database, proof: Validation) -> None:
+    """Even an administrator who records a bad report cannot make it pass."""
+    owner.execute(
+        "UPDATE rehearsal.validation SET report=%s, candidate_profile=%s WHERE request=%s",
+        (proof.digest, proof.candidate_profile, proof.request.digest),
     )
 
 
@@ -379,6 +466,7 @@ def publish(
     release: VerifiedRelease,
     validation: Validation,
     reviews: tuple[Reviews, ...],
+    reports: tuple[bytes, ...] = (),
 ) -> int:
     with _closed_database() as target:
         return promote(
@@ -388,7 +476,147 @@ def publish(
             target=target,
             validation=validation,
             records=reviews,
+            reports=reports,
         )
+
+
+def calibrate(
+    owner: Database, release: VerifiedRelease, reviews: tuple[Reviews, ...]
+) -> list[tuple[str, Calibration]]:
+    """An independent custodian examines the reviewer on every needed scope."""
+    outcomes: list[tuple[str, Calibration]] = []
+    for record in reviews:
+        batch, adapter = record.evidence.batch, record.code.adapter
+        exams = {
+            item.plan.scope: item
+            for item in (
+                test_calibration_review.exam(batch, row.proposal, adapter)
+                for row in batch.rows
+            )
+        }
+        outcomes.extend(
+            (
+                batch.access.scope_id,
+                Calibration("custodian", batch.access.producer.login, item.run()),
+            )
+            for item in exams.values()
+        )
+    # The challenge and the release must derive exactly the same scopes.
+    assert {(key, c.report.plan.scope) for key, c in outcomes} == calibration_scopes(
+        owner, release.snapshot_id, reviews
+    )
+    return outcomes
+
+
+def limit(signer: Database, scope_id: str, record: Calibration) -> None:
+    signer.execute(
+        "SELECT rehearsal.approve_calibration(%s,%s,0.5,0.95)",
+        (scope_id, record.report.plan.scope.coverage),
+    )
+
+
+def record_calibration(
+    owner: Database, scope_id: str, record: Calibration, *, passed: bool = True
+) -> None:
+    owner.execute(
+        """INSERT INTO rehearsal.calibration_outcome
+           (scope_id,coverage,challenge_report,expires_at,custodian,producer,passed)
+           VALUES (%s,%s,%s,now()+interval '1 day',%s,%s,%s)""",
+        (
+            scope_id,
+            record.report.plan.scope.coverage,
+            record.digest,
+            record.custodian,
+            record.producer,
+            passed,
+        ),
+    )
+
+
+def drills(record: Reviews) -> tuple[Drill, Drill]:
+    access = record.code.access
+    recovery, denial = (
+        Drill(
+            kind,
+            access.scope_id,
+            access.policy_version,
+            "operator",
+            tuple((name, True) for name in DRILL_CHECKS[kind]),
+        )
+        for kind in DrillKind
+    )
+    return recovery, denial
+
+
+def refuse_unverified_reports(
+    owner: Database,
+    attempt: Callable[[tuple[bytes, ...]], int],
+    scope_id: str,
+    calibration: Calibration,
+    drill: Drill,
+    reports: tuple[bytes, ...],
+) -> None:
+    """Protected rows and retained reports must agree and both must pass."""
+    for missing in range(len(reports)):
+        with pytest.raises(PermissionError, match="Missing retained"):
+            attempt(reports[:missing] + reports[missing + 1 :])
+    rows = calibration.report.decisions
+    failed = replace(
+        calibration,
+        report=evaluate(
+            calibration.report.plan, [replace(r, reviewer_accepts=True) for r in rows]
+        ),
+    )
+    assert not failed.report.within_limit
+    other_scope = replace(calibration.report.plan.scope, predicate="other")
+    other_plan = replace(calibration.report.plan, scope=other_scope)
+    elsewhere = replace(
+        calibration,
+        report=evaluate(other_plan, test_calibration.rejections(other_plan)),
+    )
+    key = (scope_id, calibration.report.plan.scope.coverage)
+    where = " WHERE scope_id=%s AND coverage=%s"
+    # Even an administrator who marks a bad report as passing cannot use it.
+    for bad in (failed, elsewhere, replace(calibration, custodian="someone")):
+        change = "UPDATE rehearsal.calibration_outcome SET challenge_report=%s" + where
+        owner.execute(change, (bad.digest, *key))
+        with pytest.raises(PermissionError, match="mismatched calibration"):
+            attempt((*reports, bad.encode()))
+        owner.execute(change, (calibration.digest, *key))
+    # The report cannot choose a looser standard than the approver set.
+    limits = "UPDATE rehearsal.calibration_limit SET {}=%s" + where
+    for column, stricter, approved in (
+        ("maximum_false_acceptance", "0.49", "0.5"),
+        ("minimum_confidence", "0.96", "0.95"),
+    ):
+        change = limits.format(column)
+        owner.execute(change, (stricter, *key))
+        with pytest.raises(PermissionError, match="looser"):
+            attempt(reports)
+        owner.execute(change, (approved, *key))
+    # A newer failure or an invalidation withdraws an earlier pass.
+    record_calibration(owner, scope_id, failed, passed=False)
+    with pytest.raises(errors.RaiseException, match="calibration"):
+        attempt((*reports, failed.encode()))
+    owner.execute(
+        "DELETE FROM rehearsal.calibration_outcome" + where + " AND NOT passed", key
+    )
+    change = "UPDATE rehearsal.calibration_outcome SET invalidated_at=%s" + where
+    owner.execute(change, (datetime.now(UTC), *key))
+    with pytest.raises(errors.RaiseException, match="calibration"):
+        attempt(reports)
+    owner.execute(change, (None, *key))
+    with pytest.raises(errors.CheckViolation):
+        owner.execute(
+            "UPDATE rehearsal.calibration_outcome SET custodian=producer" + where, key
+        )
+    change = "UPDATE rehearsal.unattended SET denial_report=%s WHERE scope_id=%s"
+    unheld = replace(drill, checks=((drill.checks[0][0], False), *drill.checks[1:]))
+    for wrong in (unheld, replace(drill, scope_id="other")):
+        owner.execute(change, (wrong.digest, scope_id))
+        with pytest.raises(PermissionError, match="mismatched denial"):
+            attempt((*reports, wrong.encode()))
+    owner.execute(change, (drill.digest, scope_id))
 
 
 BINDING_UP = dict(
@@ -477,7 +705,7 @@ def check_deadlines(
                 )
     with pytest.raises(errors.RaiseException, match="validation"):
         publisher.execute("SELECT rehearsal.record(%s,%s,now())", args)
-    for table in ("validation", "unattended", "calibration"):
+    for table in ("validation", "unattended", "calibration_outcome"):
         # Simulate the passage of time in the disposable owner fixture.
         change = sql.SQL(
             "UPDATE rehearsal.{} SET expires_at=now()+%s::interval"
@@ -529,14 +757,7 @@ def test_publication_and_recovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owner, approver = graph["owner"], graph["approver"]
-    # Reserve as soon as the synthetic scope is ready, before projection
-    # or either review. Keep the original rule approval in place.
-
-    def before_review(sessions: Sessions, adapter: Adapter) -> None:
-        approve_rules(sessions, adapter)
-        reserve(sessions, adapter.run.scope_id, adapter.run.policy_version, 10)
-
-    monkeypatch.setattr(admission, "approve_rules", before_review)
+    reserve_before_review(monkeypatch)
     pair = reviewed_pair(graph, monkeypatch)
     reviews = (pair,)
     code, evidence = pair.code, pair.evidence
@@ -549,7 +770,20 @@ def test_publication_and_recovery(
         admission.decision(owner, 3, True, admission.ORIGIN)
         with pytest.raises(PermissionError, match="observation rights"):
             requirements(owner, first.snapshot_id, reviews)
-    first_profile, second_profile = profile(), profile(3)
+    first_profile = derive_profile(owner, "one", uuid4())
+    assert first_profile == ReleaseProfile(
+        release=first_profile.release,
+        accepted=2,
+        rejected=0,
+        source={"atlas": 2},
+        predicate={"regulates": 2},
+        context={"rest": 2},
+        support={"support": 1, "inconclusive": 1},
+        missingness={"complete": 2},
+        disagreement=first_profile.disagreement,
+        coverage=first_profile.coverage,
+        rights_by_source={"atlas": "atlas@1.2 panel@1.2"},
+    )
     manual = validate(
         owner, first, reviews, Request(first.manifest_sha256, 0), first_profile
     )
@@ -560,13 +794,22 @@ def test_publication_and_recovery(
     assert owner.execute(active).fetchall() == []
     approver.execute(ledger.PROMOTE, (scope, manual.request.digest))
     confirm(graph, scope, manual.request.digest)
-    with pytest.raises(ValueError, match="integrity"):
-        publish(
-            publisher,
-            first,
+    for unverified, reason in (
+        (
             replace(manual, checks=replace(manual.checks, sdk_results_match=None)),
-            reviews,
-        )
+            "integrity",
+        ),
+        (
+            replace(
+                manual, candidate=replace(first_profile, predicate={"invented": 2})
+            ),
+            "Candidate profile",
+        ),
+    ):
+        register(owner, unverified)
+        with pytest.raises(ValueError, match=reason):
+            publish(publisher, first, unverified, reviews)
+    register(owner, manual)
     with pytest.raises(ValueError, match="run record"):
         publish(
             publisher,
@@ -638,6 +881,7 @@ def test_publication_and_recovery(
     )
     both = (*reviews, Reviews(state, accepted, corrected, other_denials=denials))
     second = release(owner, tmp_path, "two")
+    second_profile = derive_profile(owner, "two", uuid4())
     scopes = {scope: approver, corrected.batch.access.scope_id: other["approver"]}
     assert len(requirements(owner, second.snapshot_id, both)) == 3
     with pytest.raises(ValueError, match="reviews"):
@@ -651,7 +895,7 @@ def test_publication_and_recovery(
         both,
         Request(second.manifest_sha256, 1),
         second_profile,
-        profile(),
+        replace(first_profile, release=uuid4()),
     )
     for key, signer in scopes.items():
         signer.execute(ledger.PROMOTE, (key, wrong.request.digest))
@@ -669,6 +913,7 @@ def test_publication_and_recovery(
         first_profile,
     )
     key = automatic.request.digest
+    rehearsed = {r.code.access.scope_id: drills(r) for r in both}
     for selected, signer in scopes.items():
         # Missing even one contributing authorization is a hard failure.
         confirm(graph, selected, key)
@@ -677,30 +922,69 @@ def test_publication_and_recovery(
         signer.execute(ledger.ALLOW, (selected, "slurm", 10, 4))
         signer.execute(
             """SELECT rehearsal.authorize(%s,%s,0,1,%s,%s,now()+interval '1 hour')""",
-            (selected, key, HASH, HASH),
+            (selected, key, *(drill.digest for drill in rehearsed[selected])),
         )
         confirm(graph, selected, key)
-    owner.execute(
-        """INSERT INTO rehearsal.calibration
-        SELECT scope_id,coverage,%s,now()+interval '1 day' FROM rehearsal.requirement
-        WHERE request=%s ORDER BY scope_id,coverage LIMIT 2""",
-        (HASH, key),
+    outcomes = calibrate(owner, second, both)
+    assert len(outcomes) == 3
+    reports = (
+        *(record.encode() for _, record in outcomes),
+        *(
+            drill.encode()
+            for both_drills in rehearsed.values()
+            for drill in both_drills
+        ),
     )
-    with pytest.raises(errors.RaiseException, match="calibration"):
-        publish(publisher, second, automatic, both)
-    owner.execute(
-        """INSERT INTO rehearsal.calibration
-        SELECT scope_id,coverage,%s,now()+interval '1 day' FROM rehearsal.requirement
-        WHERE request=%s ORDER BY scope_id,coverage OFFSET 2""",
-        (HASH, key),
-    )
+
+    # Every refusal precedes the restore, so one unused target serves them all.
+    with _closed_database() as unused:
+
+        def attempt_with(retained: tuple[bytes, ...]) -> int:
+            return promote(
+                publisher,
+                automatic.request,
+                directory=second.directory,
+                target=unused,
+                validation=automatic,
+                records=both,
+                reports=retained,
+            )
+
+        for selected, calibration in outcomes:
+            signer = scopes[selected]
+            (peer,) = (db for db in scopes.values() if db is not signer)
+            record_calibration(owner, selected, calibration)
+            # Without a limit, or with one set after the result, nothing counts.
+            with pytest.raises(errors.RaiseException, match="calibration"):
+                attempt_with(reports)
+            with pytest.raises(errors.RaiseException, match="wrong approver"):
+                limit(peer, selected, calibration)
+            limit(signer, selected, calibration)
+            with pytest.raises(errors.UniqueViolation):
+                limit(signer, selected, calibration)
+            confirm(graph, selected, key)
+            with pytest.raises(errors.RaiseException, match="calibration"):
+                attempt_with(reports)
+            owner.execute(
+                "DELETE FROM rehearsal.calibration_outcome WHERE challenge_report=%s",
+                (calibration.digest,),
+            )
+            record_calibration(owner, selected, calibration)
+        selected, calibration = outcomes[0]
+        refuse_unverified_reports(
+            owner, attempt_with, selected, calibration, rehearsed[selected][1], reports
+        )
+    assert owner.execute(active).fetchall() == [(1, "one")]
+    # Accounting evidence is good for one minute. Renew it before the slow checks.
+    for selected in scopes:
+        confirm(graph, selected, key)
     with pytest.raises(errors.RaiseException, match="Stale"):
         publisher.execute(
             "SELECT rehearsal.record(%s,%s,now()+interval '1 hour')",
             (manual.request.digest, manual.digest),
         )
     with pytest.raises(ValueError, match="checksum"):
-        publish(publisher, first, automatic, both)
+        publish(publisher, first, automatic, both, reports)
     check_deadlines(graph, publisher, automatic, scopes)
     # Fail as late as commit. The first pointer must still be readable.
     owner.execute("""
@@ -710,7 +994,7 @@ def test_publication_and_recovery(
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION rehearsal.interrupt()
     """)
     with pytest.raises(errors.RaiseException, match="interrupted"):
-        publish(publisher, second, automatic, both)
+        publish(publisher, second, automatic, both, reports)
     assert owner.execute(active).fetchall() == [(1, "one")]
     owner.execute("DROP TRIGGER interrupt ON rehearsal.history")
     with (
@@ -718,7 +1002,7 @@ def test_publication_and_recovery(
         ThreadPoolExecutor(2) as pool,
     ):
         attempts = [
-            pool.submit(publish, db, second, automatic, both)
+            pool.submit(publish, db, second, automatic, both, reports)
             for db in (publisher, concurrent)
         ]
         assert [f.result() for f in attempts] == [2, 2]
@@ -751,7 +1035,12 @@ def test_publication_and_recovery(
         confirm(graph, selected, denied.request.digest)
     third = release(owner, tmp_path, "three")
     forward = validate(
-        owner, third, both, Request(third.manifest_sha256, 3), profile(3), first_profile
+        owner,
+        third,
+        both,
+        Request(third.manifest_sha256, 3),
+        derive_profile(owner, "three", uuid4()),
+        first_profile,
     )
     for selected, signer in scopes.items():
         signer.execute(ledger.PROMOTE, (selected, forward.request.digest))
