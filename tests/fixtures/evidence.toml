@@ -50,10 +50,12 @@ f = { study = "five",  sample = "s6", paper = "p5", allowed = true }
 g = { study = "six",   sample = "s7", paper = "p6", allowed = true }
 x = { study = "seven", sample = "s8", paper = "p7", allowed = false }
 
-# A technical record belongs to one context. Here the platform and the biology
-# cannot be separated, so the reader has to see the flag.
+# A technical record belongs to one context. On one platform the platform and
+# the biology cannot be separated. Nobody has assessed the third record.
 [technical]
 one_platform = { context = "rest", confounded = true }
+two_platforms = { context = "rest", confounded = false }
+mixed_lots = { context = "rest" }
 
 [derivations]
 mirror = ["a"]
@@ -65,8 +67,8 @@ original = { source = "atlas",  claim = "up", origin = "a" }
 mention  = { source = "digest", claim = "up", paper = "p1" }
 repeat   = { source = "digest", claim = "up", origin = "mirror" }
 second   = { source = "atlas",  claim = "up", origin = "b", technical = "one_platform" }
-contrary = { source = "atlas",  claim = "down", origin = "c" }
-precise  = { source = "atlas",  claim = "up", origin = "d", null_ci95 = [-0.04, 0.06] }
+contrary = { source = "atlas",  claim = "down", origin = "c", technical = "two_platforms" }
+precise  = { source = "atlas",  claim = "up", origin = "d", null_ci95 = [-0.04, 0.06], technical = "mixed_lots" }
 weak     = { source = "atlas",  claim = "up", origin = "e", null_ci95 = [-0.4, 0.6] }
 
 # The pulse inhibition has independent support and a disputed replication.

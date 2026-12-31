@@ -472,6 +472,8 @@ def _check_closure(db: Database) -> None:
 
 
 def _projection(db: Database, release: VerifiedRelease) -> None:
+    # Never upgrade a restored copy in place. It stops matching its release, so
+    # this check refuses it. Restore the sealed files into a new database.
     verify_revision(db, "serving", release.serving_revision)
     _check_closure(db)
     rows: Rows = {}

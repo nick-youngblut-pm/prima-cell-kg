@@ -93,5 +93,7 @@ technical record. Reports are append-only, so a later link needs a correction.
 `technical_id` means no record was cited. An empty `confounded` beside a
 record means nobody assessed it. The flag changes no vote or count.
 
-Only the flag reaches readers. Hold imports that need assay-specific strata
+Readers see the technical record's stable ID and its flag. Never put the name
+of a restricted or excluded study, or anything that identifies one, in that
+ID. No other technical detail reaches them. Hold imports that need assay-specific strata
 or replicate counts in the serving copy.

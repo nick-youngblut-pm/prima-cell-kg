@@ -56,7 +56,9 @@ The default format `default-parquet-v1` writes serving revision
 snapshots frozen at working revisions `w009_consensus` through
 `w011_report_coverage`. Artifacts sealed at `s001_projection` keep their
 original files and digests. They restore, archive and verify at that revision
-without `projection.technical`. A snapshot frozen at `w011_report_coverage`
+without `projection.technical`. Never upgrade a restored copy in place. It can
+no longer be verified. Restore the sealed files into a new database instead.
+A snapshot frozen at `w011_report_coverage`
 cannot use the earlier format. The identity and context revisions define the synthetic
 vocabulary. Reader compatibility is separate. A reader needs permission to
 verify the serving revision in `public.alembic_serving` and can use only its

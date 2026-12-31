@@ -1,8 +1,11 @@
 """Synthetic delta format and negative cases for each schema level."""
 
 import json
+import os
 import re
 import shutil
+import subprocess
+import sys
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -222,12 +225,41 @@ def test_rules_digest_covers_every_admission_module(
         assert set(re.findall(r"from prima_cell_kg\.(\w+) import", text)) <= set(
             admission._RULES
         )
-    digests = {rules_digest()}
+    digests = {rules_digest(), admission._package_rules()}
     for name in admission._RULES:
         with monkeypatch.context() as patch:
             change_rules(patch, tmp_path / name, name)
-            digests.add(rules_digest())
+            digests.add(admission._package_rules())
     with monkeypatch.context() as patch:
         patch.setattr(admission, "head_revision", lambda _: "later")
-        digests.add(rules_digest())
+        digests.add(admission._package_rules())
     assert len(digests) == len(admission._RULES) + 2
+
+
+def test_running_process_keeps_its_rules_digest(tmp_path: Path) -> None:
+    """An in-place upgrade changes the digest only for the next process."""
+    package = tmp_path / "prima_cell_kg"
+    shutil.copytree(admission._PACKAGE, package)
+    script = """if True:
+        from pathlib import Path
+        from prima_cell_kg import admission
+        print(admission.__file__, admission.rules_digest())
+        with Path(admission.__file__).open("a") as stream:
+            stream.write("# upgraded\\n")
+        print(admission.__file__, admission.rules_digest())"""
+
+    def run() -> list[str]:
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            env={**os.environ, "PYTHONPATH": str(tmp_path)},
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.splitlines()
+
+    before, during = run()
+    assert before == during
+    assert before == f"{package / 'admission.py'} {rules_digest()}"
+    assert run()[0] != before

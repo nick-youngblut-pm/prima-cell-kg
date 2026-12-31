@@ -465,9 +465,10 @@ def test_atomic_lifecycle(
     # The approval above names rules that are not the ones in force.
     with pytest.raises(PermissionError, match="Admission rules differ"):
         prepare(graph, payload, rules=standing)
-    # The same reviewed attempt is refused once the packaged rules change.
+    # A process started on changed rules refuses the same reviewed attempt.
     with monkeypatch.context() as patch:
         change_rules(patch, tmp_path / "package")
+        patch.setattr(admission, "_IN_FORCE", admission._package_rules())
         with pytest.raises(PermissionError, match="Admission rules differ"):
             admit(db, *first)
     assert cutoff(db) == 0

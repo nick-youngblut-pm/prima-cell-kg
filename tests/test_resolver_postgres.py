@@ -89,12 +89,9 @@ def test_only_published_and_ready_releases_resolve(
     )
     # The copy for "one" is ready but nothing has approved its release.
     refused(*draft, *lookups)
+    profile = promotion.profile()
     proof = promotion.validate(
-        owner,
-        release,
-        reviews,
-        Request(release.manifest_sha256, 0),
-        promotion.profile(),
+        owner, release, reviews, Request(release.manifest_sha256, 0), profile
     )
     scope = reviews[0].evidence.batch.access.scope_id
     promotion.confirm(graph, scope, proof.request.digest)
@@ -121,6 +118,49 @@ def test_only_published_and_ready_releases_resolve(
         resolve(owner, release_id="release-one", snapshot_id="one")
     with pytest.raises(errors.InsufficientPrivilege):
         resolve(graph["producer"], release_id="release-one")
+
+    with owner.transaction(), pytest.raises(RuntimeError, match="idle"):
+        owner.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        resolve(owner, release_id="release-one")
+
+    # A newer publication moves the pointer. The earlier release still resolves.
+    newer = promotion.release(owner, tmp_path, "two")
+    proof = promotion.validate(
+        owner,
+        newer,
+        reviews,
+        Request(newer.manifest_sha256, 1),
+        promotion.profile(),
+        profile,
+    )
+    graph["approver"].execute(ledger.PROMOTE, (scope, proof.request.digest))
+    promotion.confirm(graph, scope, proof.request.digest)
+    assert promotion.publish(publisher, newer, proof, reviews) == 2
+    assert owner.execute("SELECT snapshot_id FROM rehearsal.active").fetchall() == [
+        ("two",)
+    ]
+    assert [query() for query in lookups] == [location, location]
+
+    # The draft gets a ready copy and a publication of other content. Only the
+    # manifest differs, so nothing else can refuse it.
+    owner.execute(
+        """INSERT INTO snapshot_catalog.manifest
+           VALUES ('draft','ref-draft',repeat('a',64),repeat('b',64))"""
+    )
+    _serve(owner, "draft")
+    owner.execute(
+        """INSERT INTO rehearsal.validation VALUES
+           (repeat('c',64),'release-draft','draft',repeat('f',64),2,false,false,
+            repeat('d',64),repeat('8',64),repeat('9',64),
+            clock_timestamp()+interval '1 hour')"""
+    )
+    owner.execute(
+        """INSERT INTO rehearsal.history
+             (generation,request,release_id,snapshot_id,manifest,profile,rollback,automatic)
+           VALUES (3,repeat('c',64),'release-draft','draft',repeat('f',64),
+                   repeat('9',64),false,false)"""
+    )
+    refused(*draft)
 
     owner.execute(
         "UPDATE snapshot_catalog.generation SET status='retired' WHERE generation=%s",

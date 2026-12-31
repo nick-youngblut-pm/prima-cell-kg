@@ -114,7 +114,9 @@ def _reconstruct(source: Artifact, locator: str) -> Claim:
         caveats += "/publication_only/" + report["paper"]
     if technical is not None:
         assert technical["context"] == claim["context"]
-        state = "confounded" if technical["confounded"] else "unconfounded"
+        state = {True: "confounded", False: "unconfounded", None: "unassessed"}[
+            technical.get("confounded")
+        ]
         caveats += f"/technical/{report['technical']}/{state}"
     # Independent reading of the recorded interval against the assay bounds.
     stance = Stance.SUPPORT
@@ -252,7 +254,7 @@ def _identities(db: Database) -> None:
         db.execute(
             """INSERT INTO kg.technical_context(stable_id,context_id,confounded,detail_count)
                SELECT %s,id,%s,0 FROM kg.context WHERE stable_id=%s""",
-            (key, record["confounded"], record["context"]),
+            (key, record.get("confounded"), record["context"]),
         )
     for key, claim in DATA["claims"].items():
         if claim["regulator"] not in DATA["proteins"]:

@@ -1,0 +1,2 @@
+# The admission rules digest covers the exact bytes of these modules.
+src/prima_cell_kg/*.py text eol=lf

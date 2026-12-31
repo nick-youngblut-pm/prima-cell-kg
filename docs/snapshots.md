@@ -149,7 +149,9 @@ whose copy is retired all raise the same `LookupError`. An earlier published
 release stays resolvable after a newer one or a rollback. Retire its
 generation to close it.
 
-Run it in the restricted job on the database that holds both histories. The
+Run it on an idle connection in the restricted job, on the database that holds
+both histories. An open transaction is refused because it could still see a
+retired copy. The
 login needs `SELECT` on both revision tables, `kg.snapshot`,
 `snapshot_catalog.generation`, `snapshot_catalog.manifest`,
 `snapshot_catalog.ready_generation` and `rehearsal.history`. The development

@@ -14,7 +14,7 @@ import psycopg
 import pytest
 from psycopg import errors, sql
 
-from prima_cell_kg import export
+from prima_cell_kg import export, snapshot
 from prima_cell_kg._projection import TABLES
 from prima_cell_kg.consensus import SCORING_VERSION, build_consensus
 from prima_cell_kg.context import Component, store_context
@@ -260,6 +260,31 @@ def test_prior_sealed_revision(graph: Database, tmp_path: Path) -> None:
                 (prior, None, None)
             ]
             db.commit()
+        # The upgraded copy still answers but no longer matches its release.
+        with db.transaction(), pytest.raises(RuntimeError, match="revision"):
+            db.execute("SET LOCAL row_security = off")
+            export.verify_restore(db, path, digest)
+
+
+@pytest.mark.parametrize("frozen", ["w009_consensus", "w010_admission_lock"])
+def test_prior_snapshot_exports_in_the_current_format(
+    graph: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frozen: str
+) -> None:
+    """A snapshot reserved before the upgrade needs no fresh freeze."""
+    with monkeypatch.context() as patch:
+        patch.setattr(snapshot, "verify_revision", lambda *_: frozen)
+        _freeze(graph)
+    build_consensus(graph, "example")
+    with _closed_database() as db:
+        result = export_release(graph, db, tmp_path, "example")
+        assert result.serving_revision == export.SERVING
+        _queries(db)
+        assert db.execute("""SELECT DISTINCT working_revision, serving_revision, technical_id
+            FROM serving.snapshot CROSS JOIN serving.evidence""").fetchall() == [
+            (frozen, export.SERVING, None)
+        ]
+    with _closed_database() as db:
+        assert restore_release(db, result.directory, result.manifest_sha256) == result
 
 
 def test_removed_reports_stay_with_the_owner(graph: Database, tmp_path: Path) -> None:

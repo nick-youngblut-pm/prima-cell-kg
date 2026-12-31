@@ -70,7 +70,9 @@ computes it from the reviewed package before calling `authority.approve_scope`:
 uv run --locked python -c "from prima_cell_kg.admission import rules_digest; print(rules_digest())"
 ```
 
-`project_batch` and `admit` recompute the digest and refuse any other value.
+`project_batch` and `admit` refuse any other value. A process reads the digest
+once, when it imports the package, so it keeps describing the code that is
+running. Restart admission processes after an upgrade.
 Any edit to those modules, even a comment, and any new working or protected
 revision needs separate approval for a new run. Finish or abandon open runs
 before upgrading the package. A replay of a batch admitted under earlier rules

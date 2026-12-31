@@ -9,6 +9,7 @@ result grants no access. The caller still checks purpose, audience and rights.
 from dataclasses import dataclass
 from datetime import datetime
 
+from psycopg.pq import TransactionStatus
 from psycopg.rows import class_row
 
 from prima_cell_kg.schema import Database, verify_revision
@@ -40,6 +41,9 @@ def resolve(
     """Look up exactly one ID. Every refusal reads the same to hide drafts."""
     if (release_id is None) == (snapshot_id is None):
         raise ValueError("Expected one release or snapshot ID")
+    # An older transaction snapshot could still list a retired copy as ready.
+    if db.info.transaction_status != TransactionStatus.IDLE:
+        raise RuntimeError("Resolve needs an idle connection")
     with db.transaction(), db.cursor(row_factory=class_row(Location)) as cursor:
         db.execute("SET LOCAL row_security = off")
         verify_revision(db, "working")

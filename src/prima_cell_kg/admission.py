@@ -105,14 +105,18 @@ _RULES = (
 )
 
 
-def rules_digest() -> str:
-    """Identify the admission rules in force. The approver pins this value."""
+def _package_rules() -> str:
     files = [
         (name, sha256((_PACKAGE / f"{name}.py").read_bytes()).hexdigest())
         for name in _RULES
     ]
     heads = head_revision("working"), head_revision("protected")
     return _digest("admission-rules-v1", files, heads)
+
+
+def rules_digest() -> str:
+    """Identify the admission rules in force. The approver pins this value."""
+    return _IN_FORCE
 
 
 @dataclass(frozen=True)
@@ -355,6 +359,11 @@ class Inputs:
 def _digest(*parts: object) -> str:
     raw = json.dumps(parts, sort_keys=True, separators=(",", ":"), default=str)
     return sha256(raw.encode()).hexdigest()
+
+
+# Read once at import. A later in-place upgrade cannot give this process, which
+# still runs the earlier code, the digest of the new rules.
+_IN_FORCE = _package_rules()
 
 
 @dataclass(frozen=True)
