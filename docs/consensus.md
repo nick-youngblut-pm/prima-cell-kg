@@ -83,7 +83,8 @@ to see the disagreement.
   reports have separate report counts. Unknown independence appears only
   under the report's own sign. Read both claims to check this coverage.
   Excluded counts authorized reports withheld by the scoring rule.
-  Outside-snapshot exclusions belong only to a separate audit.
+  Reports removed before the freeze are counted only in the owner's
+  [audit table](snapshots.md#build-and-consume), never in a release.
 - Traceable opposite reports considered for independence that do not report
   support appear as `comparison_only`. They enter the input count and digest
   only. These rows, unknown origins, overlaps and exclusions have no voting

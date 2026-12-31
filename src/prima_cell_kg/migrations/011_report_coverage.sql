@@ -17,3 +17,31 @@ END;
 $$;
 CREATE TRIGGER evidence_technical BEFORE INSERT ON kg.evidence
     FOR EACH ROW WHEN (NEW.technical_id IS NOT NULL) EXECUTE FUNCTION kg.check_technical();
+
+-- Owner-only audit of the reports each freeze left out, by claim. A released
+-- count would reveal a hidden source. Never grant a service SELECT here.
+CREATE TABLE kg.snapshot_exclusion (
+    snapshot_id kg.label REFERENCES kg.snapshot,
+    assertion_id bigint REFERENCES kg.assertion,
+    report_count bigint NOT NULL CHECK (report_count > 0),
+    PRIMARY KEY (snapshot_id, assertion_id)
+);
+CREATE TRIGGER exclusion_history BEFORE UPDATE OR DELETE OR TRUNCATE ON kg.snapshot_exclusion
+    FOR EACH STATEMENT EXECUTE FUNCTION kg.protect_lineage();
+
+-- No other relation can reproduce the count later, so accept rows only from
+-- the transaction that froze the snapshot.
+CREATE FUNCTION kg.check_exclusion() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp SET row_security = off AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM kg.snapshot s JOIN kg.release r USING (release_id)
+        WHERE s.snapshot_id = NEW.snapshot_id AND r.frozen_at = transaction_timestamp()
+    ) THEN
+        RAISE EXCEPTION 'Snapshot is sealed' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER seal_exclusions BEFORE INSERT ON kg.snapshot_exclusion
+    FOR EACH ROW EXECUTE FUNCTION kg.check_exclusion();

@@ -18,6 +18,7 @@ from prima_cell_kg import export
 from prima_cell_kg._projection import TABLES
 from prima_cell_kg.consensus import SCORING_VERSION, build_consensus
 from prima_cell_kg.context import Component, store_context
+from prima_cell_kg.development import VIEWS
 from prima_cell_kg.export import export_release, restore_release, verify_projection
 from prima_cell_kg.release_storage import ObjectPin, archive, fetch, verify_object
 from prima_cell_kg.schema import Database, upgrade, verify_revision
@@ -258,6 +259,46 @@ def test_prior_sealed_revision(graph: Database, tmp_path: Path) -> None:
                 (prior, None, None)
             ]
             db.commit()
+
+
+def test_removed_reports_stay_with_the_owner(graph: Database, tmp_path: Path) -> None:
+    """One more hidden report changes the owner's count and nothing released."""
+    names = ["release_id", "snapshot_id", "source_cutoff"]
+    derived = ["logical_sha256", "consensus_sha256", "parent_sha256"]
+    released = []
+    for name, removed in (("before", 3), ("after", 4)):
+        freeze_default(
+            graph,
+            release_id="release-" + name,
+            snapshot_id=name,
+            audience="team",
+            policy_sha256=POLICY,
+            scoring_version=SCORING_VERSION,
+        )
+        build_consensus(graph, name)
+        assert test_snapshot.excluded(graph, name)["up"] == removed
+        graph.commit()
+        with _closed_database() as db:
+            result = export_release(graph, db, tmp_path, name)
+            views = {
+                view: sorted(
+                    json.dumps(row[0], sort_keys=True)
+                    for row in db.execute(
+                        sql.SQL("SELECT to_jsonb(v) - %s::text[] FROM {} v").format(
+                            sql.Identifier("serving", view)
+                        ),
+                        (names,),
+                    )
+                )
+                for view in VIEWS
+            }
+        manifest = json.loads((result.directory / "manifest.json").read_bytes())
+        for key in names + derived:
+            del manifest[key]
+        released.append((views, manifest))
+        with graph.transaction():
+            test_snapshot.seed_report(graph, "concealed-" + name, "x", "up")
+    assert released[0] == released[1]
 
 
 def _still_empty(db: Database) -> None:
