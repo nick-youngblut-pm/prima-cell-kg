@@ -264,6 +264,10 @@ def rehearse_batch(world: World, approve: Approve, apply: Apply) -> None:
     )
     # One millionth is within the pinned tolerance. The bill is charged.
     assert receipt["units"] == 316
+    assert receipt["priced_usage_usd_micros"] == 315
+    bill[1] = "316"
+    with pytest.raises(Hold, match="differs from the saved receipt"):
+        world.execute("cloud", "settle", "probe", *bill, "--billed-usd-micros", "316")
     apply("cloud", receipt)
     final = world.execute("cloud", "inspect")
     balances = {b["route"]: b for b in final["balances"]}

@@ -281,6 +281,8 @@ def tolerant(tolerance: Any, maximum: int = 100_000) -> Probe:
         (100_000, 100_001, False),
         (100_001, 100_000, False),
         (0, -1, False),
+        (-1, 0, False),
+        (1, True, False),
     ],
 )
 def test_billing_tolerance(usage: int, billed: int, accepted: bool) -> None:
