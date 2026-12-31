@@ -154,8 +154,10 @@ Kinds are `batch`, `individual` and `adjudication`. Decisions are `accept`,
 `reject` and `quarantine`. The immutable external record must pin the evidence,
 sampling details, exceptions, prompt, reasons and retry history. The ledger
 records one decision per scope, subject, kind and reviewer and checks distinct
-enrolled models. An adjudicator must use a separate model from earlier
-reviewers of the same subject. Admission must independently match the
+enrolled models. M1 supports quarantine only. The ledger reserves
+`adjudication` for later and requires a separate model for it, but no M1 tool
+issues one. [Review verification](evidence_review.md) treats such a row
+as conflicting and holds. Admission must independently match the
 producer and subject to the artifact and validate the full record, coverage and disagreements.
 
 Only the scope approver can record manual approval via

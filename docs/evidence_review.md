@@ -100,8 +100,9 @@ one batch verdict and a distinct subject for each individual comparison
 through `authority.record_verdict` in one transaction. Each individual
 subject binds the batch digest and row ID. All decisions pin the same
 complete record. Commit any outer transaction before verification.
-Preserve rejections separately from evidence. This version uses quarantine
-and offers no adjudication override.
+Preserve rejections separately from evidence. **Quarantine is the only
+supported outcome of a disagreement in M1.** There is no adjudication
+override. Correct the claim or remove it, then submit a new review.
 
 Dedicate one scope to one batch and its retries. Keep the approved access
 and seed fixed. Supply all prior digests in `Batch.previous_records` and
