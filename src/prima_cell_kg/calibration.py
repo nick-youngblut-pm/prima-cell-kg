@@ -8,12 +8,22 @@ import hashlib
 import json
 import re
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from fractions import Fraction
 from math import ceil, lcm
 from typing import Any
+
+from prima_cell_kg.evidence_review import (
+    Batch,
+    Claim,
+    Inspection,
+    Unavailable,
+    simulate_review,
+)
+from prima_cell_kg.evidence_review import Sample as ReviewSample
+from prima_cell_kg.rights import Artifact
 
 
 class Challenge(StrEnum):
@@ -322,6 +332,49 @@ def evaluate(plan: Plan, decisions: Iterable[Decision]) -> SyntheticReport:
         cells.append(CellResult(sample, counts, bound))
     rows = [by_id[i] for i in sorted(by_id)]
     return SyntheticReport(plan, digest, _counts(rows), tuple(cells), tuple(rows))
+
+
+def challenge_digest(batches: Mapping[str, Batch]) -> str:
+    """Pin the staged claims, source and review access behind every case ID."""
+    return _digest(
+        ["synthetic-challenge-v1", [[i, batches[i].digest] for i in sorted(batches)]]
+    )
+
+
+def measure(
+    plan: Plan,
+    batches: Mapping[str, Batch],
+    reconstruct: Callable[[Artifact, str], Claim | Unavailable],
+    inspect: Callable[[Batch, ReviewSample], Inspection],
+) -> SyntheticReport:
+    """Send every selected corrupted batch through the offline reviewer.
+
+    The producer staged each batch, so it accepted the error. The reviewer
+    falsely accepts a case only if every verdict on its batch accepts.
+    """
+    if (
+        batches.keys() != {case.case_id for case in plan.cases}
+        or challenge_digest(batches) != plan.batch_digest
+    ):
+        raise ValueError("Challenge differs from the frozen plan")
+    scope = plan.scope
+    decisions = []
+    for sample in plan.samples:
+        for case_id in sample.selected_ids:
+            batch = batches[case_id]
+            producer, reviewer = batch.access.producer, batch.access.reviewer
+            if (
+                (producer.model, producer.version, producer.prompt_sha256)
+                != (scope.producer_model, scope.producer_version, scope.producer_prompt)
+                or (reviewer.model, reviewer.version, reviewer.prompt_sha256)
+                != (scope.reviewer_model, scope.reviewer_version, scope.reviewer_prompt)
+                or {row.proposal.predicate for row in batch.rows} != {scope.predicate}
+            ):
+                raise ValueError("Challenge falls outside the calibrated scope")
+            review = simulate_review(batch, reconstruct, inspect)
+            accepted = all(d == "accept" for _, _, d in review.verdicts())
+            decisions.append(Decision(plan.digest, case_id, True, accepted))
+    return evaluate(plan, decisions)
 
 
 def _canonical(data: bytes, digest: str, version: str) -> dict[str, Any]:

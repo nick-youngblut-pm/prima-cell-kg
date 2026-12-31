@@ -12,11 +12,9 @@ producer and reviewer model versions, both prompt versions and policy version.
 Use distinct canonical model identities. Supply a digest of the synthetic batch,
 a seed independent of outcomes, risk strata with exact sampling rates, an
 acceptable false acceptance limit and a simultaneous one-sided confidence level.
-Compute the batch digest over a canonical serialization of each case ID with
-its complete proposed record, source material and expected error. Recompute
-it before evaluation and stop on any mismatch. The evaluator sees only case
-metadata and checks the supplied digest's format. It cannot detect edits to
-the underlying content if the old digest is reused.
+Compute the batch digest with `challenge_digest`. `measure` recomputes it
+and stops on any mismatch. Calling `evaluate` directly checks only the
+digest's format and cannot detect edits to the underlying content.
 
 All values below are illustrative.
 
@@ -80,6 +78,28 @@ without replacement. The example takes 15 new and 8 common cases per category.
 The immutable plan records the full frame, procedure version, derived minimum,
 cell populations and selected IDs. Its digest binds all of these and the inputs
 above, independent of input order.
+
+## Measure the offline reviewer
+
+`measure` obtains the decisions from
+[simulated review](evidence_review.md) instead of accepting them by hand.
+Stage one deliberately corrupted batch per case, keyed by case ID. Put a
+mirrored experiment and its original in the same batch.
+
+```python
+plan = Plan(..., batch_digest=challenge_digest(batches))
+report = measure(plan, batches, reconstruct, inspect)
+```
+
+`challenge_digest` covers every staged claim, source digest and review access.
+Any change after freezing stops the run, as does a batch from another
+model version, prompt or predicate. The producer staged the error and
+counts as accepting it. The reviewer falsely accepts only when every
+verdict on that batch accepts, so here disagreement means the reviewer
+caught the error. Run one plan per evidence class.
+[The test](../tests/test_calibration_review.py) covers all five categories
+and a reviewer that misses two of them. Its cases are public, so it
+measures the procedure and qualifies no reviewer.
 
 ## Interpret the result
 
