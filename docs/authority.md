@@ -4,6 +4,11 @@ This migration installs a ledger with no logins enrolled, no approved scopes
 and no enabled routes. It cannot authorize live work on its own. CI exercises
 only synthetic records in a disposable PostgreSQL 16 cluster.
 
+For synthetic development only, follow the [restricted script](../development/README.md#restricted-database-script)
+instead of the direct owner login steps below. One temporary development
+administrator selects the protected NOLOGIN role for migration and enrollment.
+It also controls the other owners and cannot provide independent review.
+
 ## Independent setup
 
 1. An independent administrator controls the protected schemas and their

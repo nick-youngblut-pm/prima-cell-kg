@@ -126,6 +126,21 @@ def upgrade(
     The deployment supplies the independently provisioned administrator identity.
     PostgreSQL grants enforce it. This helper never connects or changes roles.
     """
+    identity = (protected_admin, protected_admin) if protected_admin else None
+    return _upgrade(
+        db, target, revision, namespace=namespace, protected_identity=identity
+    )
+
+
+def _upgrade(
+    db: Database,
+    target: Target,
+    revision: str | None,
+    *,
+    namespace: str = "public",
+    protected_identity: tuple[str, str] | None = None,
+) -> str:
+    """Only the restricted development launcher supplies a split identity."""
     revisions = _history(target)
     wanted = revisions[-1] if revision is None else revision
     if wanted not in revisions or (namespace != "public" and wanted != "w002_rights"):
@@ -135,7 +150,7 @@ def upgrade(
             raise RuntimeError("Migrations require READ COMMITTED")
         identity = db.execute("SELECT session_user, current_user").fetchone()
         if target == "protected" and (
-            not protected_admin or identity != (protected_admin, protected_admin)
+            not protected_identity or identity != protected_identity
         ):
             raise PermissionError("Independent protected administrator required")
         db.execute("SELECT pg_catalog.pg_advisory_xact_lock(735856, 1)")
