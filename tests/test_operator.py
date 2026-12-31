@@ -1,11 +1,15 @@
 """Operator command contract without a database or provider."""
 
 import json
-from collections.abc import Iterator
-from contextlib import contextmanager
+import os
+import signal
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from hashlib import sha256
+from multiprocessing import get_context
 from pathlib import Path
+from time import sleep
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
@@ -13,6 +17,7 @@ from uuid import uuid4
 import msgspec
 import psycopg
 import pytest
+from psycopg.conninfo import conninfo_to_dict
 
 from prima_cell_kg import cloudsql, drill, duties, live, release_storage
 from prima_cell_kg.cloudsql import AccessDenied, Deployment
@@ -318,6 +323,85 @@ def test_interrupted_drill_keeps_its_record(
     assert [row["identity"] for row in last["failures"]] == ["reader"]
 
 
+def interrupt(target: Callable[[Any], object], *signals: signal.Signals) -> int | None:
+    """Send real signals to a child once it reports that it is ready."""
+    context = get_context("fork")
+    ready = context.Event()
+    child = context.Process(target=target, args=(ready,))
+    child.start()
+    try:
+        assert ready.wait(60) and child.pid is not None
+        for number in signals:
+            os.kill(child.pid, number)
+        child.join(60)
+        return child.exitcode
+    finally:
+        # Only this child, and only if it is still running
+        child.kill()
+        child.join()
+
+
+@pytest.mark.parametrize("moment", ["race", "hold"])
+@pytest.mark.parametrize(
+    ("ignored", "signals"),
+    [
+        (False, (signal.SIGHUP,)),
+        (False, (signal.SIGTERM,)),
+        (False, (signal.SIGHUP, signal.SIGTERM)),
+        # As under nohup
+        (True, (signal.SIGHUP, signal.SIGTERM)),
+    ],
+)
+def test_signal_still_holds_the_scope(
+    settings: Path,
+    pin: Path,
+    evidence: Path,
+    moment: str,
+    ignored: bool,
+    signals: tuple[signal.Signals, ...],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def child(ready: Any) -> None:
+        if ignored:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        holds = []
+
+        def pause(name: str) -> None:
+            if name == moment and not ready.is_set():
+                ready.set()
+                sleep(60)
+
+        def race(connect: object, database: str, scope: str, checks: object) -> None:
+            # The record already names the scope that is about to be approved.
+            last = records(evidence)[-1][-1]
+            assert (last["event"], last["scope"]) == ("approving", scope)
+            pause("race")
+
+        def hold(connect: object, database: str, scope: str) -> str:
+            holds.append(scope)
+            pause("hold")
+            return "held"
+
+        monkeypatch.setattr(drill, "_require_synthetic", lambda *args: None)
+        monkeypatch.setattr(drill, "_refusal", lambda *args: "denied")
+        monkeypatch.setattr(drill, "_matrix", lambda *args: None)
+        monkeypatch.setattr(Deployment, "session", lambda *args, **_: nullcontext())
+        monkeypatch.setattr(drill, "_race", race)
+        monkeypatch.setattr(drill, "_hold", hold)
+        run(settings, pin, evidence, "drill", "private")
+
+    assert interrupt(child, *signals) == 1
+    rows = records(evidence)[-1]
+    assert [row["event"] for row in rows] == [
+        *("started", "identified", "approving", "failed")
+    ]
+    assert rows[-1]["error"] == "Interrupted"
+    assert rows[-1]["message"] == signals[ignored].name
+    assert rows[-1]["scope"] == rows[-2]["scope"]
+    assert rows[-1]["checks"][-1]["action"] == "hold the drill scope"
+    assert rows[-1]["checks"][-1]["observed"] == "held"
+
+
 def test_refusal_needs_explicit_evidence() -> None:
     def outcome(duty: str, error: Exception | None) -> str:
         @contextmanager
@@ -539,6 +623,7 @@ EMPTY: tuple[object, ...] = (True, [], [], 0)
         ({}, EMPTY, None),
         ({"host": "/run/postgresql", "hostaddr": ""}, EMPTY, None),
         ({"hostaddr": "192.0.2.1"}, EMPTY, "Loopback"),
+        ({"host": "/x", "hostaddr": "192.0.2.1"}, EMPTY, "Loopback"),
         ({"hostaddr": ""}, EMPTY, "Loopback"),
         ({"server_version": 170000}, EMPTY, "PostgreSQL 16"),
         ({"dbname": "other"}, EMPTY, "PostgreSQL 16"),
@@ -566,3 +651,51 @@ def test_fixture_needs_a_disposable_cluster(
     else:
         with pytest.raises(ValueError, match=refusal):
             seal_fixture.require_disposable(db)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql://user@127.0.0.1,192.0.2.1/postgres",
+        "postgresql://user@127.0.0.1:1,127.0.0.1:2/postgres",
+        "host=127.0.0.1 port=1,2",
+        "host=x hostaddr=127.0.0.1,192.0.2.1",
+        "host=127.0.0.1 load_balance_hosts=random",
+        "host=127.0.0.1 service=other",
+    ],
+)
+def test_fixture_refuses_a_choice_of_servers(
+    url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: pytest.fail("Connected"))
+    output = tmp_path / "sealed"
+    with pytest.raises(ValueError, match="Give"):
+        seal_fixture.main(["--url", url, "--output", str(output)])
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("host", "address"), [("localhost", "127.0.0.1"), ("/run/postgresql", "")]
+)
+def test_fixture_reuses_the_checked_server(
+    host: str, address: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    info = SimpleNamespace(
+        host=host, hostaddr=address, port=5433, server_version=160004, dbname="postgres"
+    )
+    db = SimpleNamespace(
+        info=info, execute=lambda query: SimpleNamespace(fetchone=lambda: EMPTY)
+    )
+    monkeypatch.setattr(psycopg, "connect", lambda **params: nullcontext(db))
+    monkeypatch.setenv("TEST_DATABASE_URL", "")
+
+    def stop(name: str) -> None:
+        raise InterruptedError
+
+    monkeypatch.setattr(seal_fixture, "enrolled", stop)
+    url = "postgresql://user@localhost/postgres"
+    with pytest.raises(InterruptedError):
+        seal_fixture.main(["--url", url, "--output", str(tmp_path / "sealed")])
+    later = conninfo_to_dict(os.environ["TEST_DATABASE_URL"])
+    assert later.pop("hostaddr", "") == address
+    assert later == {"user": "user", "dbname": "postgres", "host": host, "port": "5433"}

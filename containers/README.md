@@ -236,7 +236,7 @@ Grant each on the named resource, not on the project, where possible.
 | --- | --- | --- |
 | Operator | Token creator on `converter` and `broker` | `resolve`, `convert`, all live commands |
 | Operator | Cloud Build editor, account user on `image_publisher`, bucket metadata read and object create on the Cloud Build source bucket | `build` |
-| Operator | IAP tunnel user and OS Login on the proxy VM, instance read | Database route |
+| Operator | IAP tunnel user and OS Login on the tunnel VM, instance read | Database route |
 | `image_publisher` | Writer on the image repository, object read on the source bucket, log writer | `build` |
 | `converter` | Reader on the image repository | `resolve`, `convert` |
 | `broker` | Bucket metadata read and object read, create and delete on the checkpoint bucket. Replacing an object needs delete | All live commands except `scope` |
@@ -244,7 +244,6 @@ Grant each on the named resource, not on the project, where possible.
 | `broker` | Service usage consumer on the project | Every Google API call |
 | `broker` | Batch job editor, account user on `batch_pull`, log viewer | `submit probe`, `inspect`, `settle probe` |
 | `batch_pull` | Reader on the image repository, Batch agent reporter, log writer | The Batch job |
-| Proxy VM account | Token creator on `broker` | Database route |
 | `accountant` | Cloud SQL client and instance user, enrolled database login, audit log and billing read | Settlement |
 
 The owner enables the Artifact Registry, Batch, Cloud Build, Cloud SQL Admin,
@@ -254,30 +253,40 @@ the private checkpoint bucket.
 
 ### Database route
 
-The instance has no public address. A small VM without an external address, in
-the same private network, runs the
-[Cloud SQL Auth Proxy](https://cloud.google.com/sql/docs/postgres/sql-proxy).
-Its subnetwork needs private Google access. Its firewall admits only SSH from
-Google's Identity-Aware Proxy.
+The instance has no public address. The
+[Cloud SQL Auth Proxy](https://cloud.google.com/sql/docs/postgres/sql-proxy)
+runs on the operator's own machine, under that person's login. It reaches the
+private address through a small VM in the same network, over an SSH tunnel
+through [Identity-Aware Proxy](https://cloud.google.com/iap/docs/using-tcp-forwarding).
+
+For this route the VM only forwards traffic. Give it no service account, no access scopes and
+no external address. Allow ingress on TCP 22 from Google's published IAP range
+only, and egress to the instance's private address on TCP 3307.
 
 ```sh
-# On the VM, as the same user that opens the tunnel
-install -d -m 0700 "$REMOTE"
-cloud-sql-proxy --private-ip --auto-iam-authn \
-  --impersonate-service-account="$BROKER_ACCOUNT" \
-  --unix-socket="$REMOTE" "$CONNECTION_NAME"
-
-# On the broker host
-install -d -m 0700 "$SOCKETS"
+# Terminal 1: SOCKS5 forward, on loopback only
 gcloud compute ssh "$VM" --project="$PROJECT" --zone="$ZONE" --tunnel-through-iap -- \
-  -N -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes \
-  -L "$SOCKETS/.s.PGSQL.5432:$REMOTE/$CONNECTION_NAME/.s.PGSQL.5432"
+  -N -o ExitOnForwardFailure=yes -D "127.0.0.1:$PORT"
+
+# Terminal 2
+umask 077
+install -d -m 0700 "$SOCKETS"
+ALL_PROXY="socks5://127.0.0.1:$PORT" cloud-sql-proxy --private-ip --auto-iam-authn \
+  --impersonate-service-account="$BROKER_ACCOUNT" \
+  --unix-socket="$SOCKETS" "$CONNECTION_NAME"
 ```
 
-Set `database_socket` to `$SOCKETS`. Keep both paths below about 100
-characters, the limit for a Unix socket. The proxy logs in as `broker` for
-anyone who reaches a socket, so both directories must be owner-only. The tool
-checks its own one. It takes the database and login names from the approved
+Keep `umask 077`. The proxy asks for mode 0777 on the directory it creates for
+the instance, and the tool refuses one that others can enter. Google documents
+[the SOCKS5 setting](https://github.com/GoogleCloudPlatform/cloud-sql-proxy#running-behind-a-socks5-proxy)
+and the tunnel. **This combination is untested here.** Check it with a
+read-only query before relying on it.
+
+Set `database_socket` to `$SOCKETS/$CONNECTION_NAME`. Keep the socket path
+below about 100 characters, the limit for a Unix socket. The proxy logs in as
+`broker` for anyone who reaches the socket, so the directory must be owner-only.
+The tool checks it. It takes the database and login names from the approved
 plan and the ledger session confirms them. It uses no password and refuses to
 run while any `PG*` variable is set. If the tunnel drops, the broker loses its
-lock and stops before submitting. The accountant uses a separate proxy.
+lock and stops before submitting. The accountant
+uses a separate proxy on their own machine.

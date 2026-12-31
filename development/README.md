@@ -149,10 +149,15 @@ approver and the accountant, or the broker and the accountant, defeats the
 separation. A shared host identity must have none of these permissions.
 Never expose these commands to the SDK, main agent or a job manifest.
 
-**Log in as yourself.** On the host, each operator runs
-`gcloud auth application-default login --disable-quota-project` with their
-own account and runs `gcloud auth application-default revoke` at the end of
-the window. Never share the host user or that login. The commands refuse a
+**Run on the VM, logged in as yourself.** These commands cannot use the
+[SOCKS5 forward](../containers/README.md#database-route) that the compute tool
+uses, because the Python connector ignores `ALL_PROXY`. Run them on that VM,
+which also needs private Google access and HTTPS egress to Google APIs. The VM
+has no identity of its own. Each operator connects as their own user, runs
+`gcloud auth application-default login --disable-quota-project` with their own
+account and **must run `gcloud auth application-default revoke` before
+leaving**, even after a failure. Until then, anyone who controls the VM can act
+as that person. Never share the VM user or that login. The commands refuse a
 service account key or the host's own service account. They ask Google who
 is logged in and write that email to the evidence as `operator`, so a reviewer
 can check that different people approved and accounted. If Google asks for
@@ -473,9 +478,10 @@ isolate the target, revoke bindings and drain sessions before investigating.
    action outside its [permissions](#expected-application-permissions).
    On `private` it also races four reservations for one budget, settles one
    receipt twice at once and reports a changed receipt. It always ends by
-   holding its own scope, even after a failure or interruption. The evidence
-   keeps the scope ID and every check so far. If the last check is not `held`,
-   the scope accepts work until it expires within 15 minutes. The
+   holding its own scope, even after a failure, Ctrl-C, SIGHUP or SIGTERM. The
+   evidence names the scope before approving it and keeps every check so far.
+   If the last check is not `held`, or the process was killed outright, the
+   scope accepts work until it expires within 15 minutes. The
    administrator is listed as `untested`. Verify its closed access separately.
    Automatic promotion is [withheld here](../docs/promotion.md), so the drill
    expects the publication login to be denied it. A timeout, missing object or failed impersonation counts as a

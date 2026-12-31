@@ -7,6 +7,7 @@ Nothing here grants approval, infers a target or continues to a next step.
 import argparse
 import json
 import os
+import signal
 import sys
 import tomllib
 from collections.abc import Callable, Iterator
@@ -43,10 +44,47 @@ _SUMMARY = ("result", "discrepancies", "failures", "untested")
 type Record = dict[str, Any]
 
 
+class Outcome(dict[str, Any]):
+    """Results so far. Save them early if a crash must not lose them."""
+
+    save: Callable[[str], None]
+
+
+class Interrupted(KeyboardInterrupt):
+    """A request to stop that still lets cleanup run."""
+
+
+@contextmanager
+def _signals() -> Iterator[None]:
+    """Raise on the first SIGHUP or SIGTERM and ignore the rest until exit."""
+    stopped = []
+    # Under nohup a hangup is already ignored. Leave it so.
+    previous = {
+        number: signal.getsignal(number)
+        for number in (signal.SIGHUP, signal.SIGTERM)
+        if signal.getsignal(number) is not signal.SIG_IGN
+    }
+
+    def stop(number: int, frame: object) -> None:
+        stopped.append(number)
+        for each in previous:
+            signal.signal(each, signal.SIG_IGN)
+        raise Interrupted(signal.Signals(number).name)
+
+    try:
+        for number in previous:
+            signal.signal(number, stop)
+        yield
+    finally:
+        if not stopped:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+
+
 @contextmanager
 def _evidence(
     directory: Path, started: Record, operator: Callable[[], str]
-) -> Iterator[Record]:
+) -> Iterator[Outcome]:
     """Persist the intent and the person before acting.
 
     A record without a finished or failed line is an unknown outcome.
@@ -73,10 +111,11 @@ def _evidence(
 
         write("started", started)
         export._sync_directory(root)
-        outcome: Record = {}
+        outcome = Outcome()
+        outcome.save = lambda event: write(event, outcome)
         try:
             outcome["operator"] = operator()
-            write("identified", outcome)
+            outcome.save("identified")
             yield outcome
         except BaseException as error:
             write(
@@ -208,15 +247,20 @@ def _settle(live: Deployment, args: argparse.Namespace, out: Record) -> bool:
     return out["result"] in ("settled", "replay")
 
 
-def _drill(live: Deployment, args: argparse.Namespace, out: Record) -> bool:
-    report = drill.Report()
+def _drill(live: Deployment, args: argparse.Namespace, out: Outcome) -> bool:
+    def announce(scope: str) -> None:
+        out["scope"] = scope
+        out.save("approving")
+
+    report = drill.Report(announce)
     try:
-        drill.run(
-            lambda duty, database: live.session(duty, database, autocommit=True),
-            live.plan(),
-            args.target,
-            report,
-        )
+        with _signals():
+            drill.run(
+                lambda duty, database: live.session(duty, database, autocommit=True),
+                live.plan(),
+                args.target,
+                report,
+            )
     finally:
         # Keep what was seen before an error or interruption.
         out |= {

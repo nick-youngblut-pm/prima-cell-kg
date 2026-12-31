@@ -12,9 +12,11 @@ import sys
 from ipaddress import ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from uuid import uuid4
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from prima_cell_kg.cloudsql import refuse_overrides
 from prima_cell_kg.schema import Database
@@ -25,9 +27,9 @@ from tests.test_fixture_regression import seal
 def require_disposable(db: Database) -> None:
     """Accept only a local superuser session on an untouched PostgreSQL 16."""
     host, address = db.info.host, db.info.hostaddr
-    if not host.startswith(("/", "@")) and not (
-        address and ip_address(address).is_loopback
-    ):
+    # An explicit address wins over the host, even over a socket path.
+    local = ip_address(address).is_loopback if address else host.startswith(("/", "@"))
+    if not local:
         raise ValueError("Loopback or local socket required")
     if db.info.server_version // 10000 != 16 or db.info.dbname != "postgres":
         raise ValueError("Connect to the postgres database of a PostgreSQL 16 cluster")
@@ -44,17 +46,32 @@ def require_disposable(db: Database) -> None:
         raise ValueError("The cluster is not empty and disposable")
 
 
+def _single(url: str) -> dict[str, Any]:
+    """Refuse a list of servers and any option that could choose another one."""
+    params = conninfo_to_dict(url)
+    if params.keys() - {"user", "password", "host", "hostaddr", "port", "dbname"}:
+        raise ValueError("Give only a user, host, port and database")
+    if any("," in str(params.get(k, "")) for k in ("host", "hostaddr", "port")):
+        raise ValueError("Give a single server")
+    return params
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m tools.seal_fixture")
     parser.add_argument("--url", required=True, help="disposable PostgreSQL 16")
     parser.add_argument("--output", type=Path, required=True, help="new directory")
     args = parser.parse_args(argv)
     refuse_overrides()
-    with psycopg.connect(args.url) as db:
+    params = _single(args.url)
+    with psycopg.connect(**params) as db:
         require_disposable(db)
+        # Every later connection goes to the server that was just checked.
+        params |= {"host": db.info.host, "port": db.info.port}
+        if db.info.hostaddr:
+            params["hostaddr"] = db.info.hostaddr
     args.output.mkdir(mode=0o700)
     # The fixture opens every login through this one setting.
-    os.environ["TEST_DATABASE_URL"] = args.url
+    os.environ["TEST_DATABASE_URL"] = make_conninfo(**params)
     with (
         TemporaryDirectory() as scratch,
         enrolled("fixture_" + uuid4().hex) as logins,

@@ -71,8 +71,9 @@ uv run --locked python -m tools.seal_fixture \
 
 [The command](../tools/seal_fixture.py) runs the regression pipeline itself,
 with all its checks, and prints the release directory and manifest digest.
-It creates and drops logins and databases. It refuses a remote address, another
-server version and any cluster with other roles, databases or objects. Never
+It creates and drops logins and databases. It accepts only a user, password,
+database and one server, and keeps using the address it checked. It refuses a
+remote address, another server version and any cluster with other roles, databases or objects. Never
 forward a managed instance to a local port for it. `SEALED` must be a new
 directory outside the checkout. Record the digest separately for the owner pin.
 

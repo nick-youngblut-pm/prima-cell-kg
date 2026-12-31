@@ -5,11 +5,13 @@ Only the transport is replaced. Every step, duty and denial uses real logins.
 
 import json
 import os
+import signal
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+from time import sleep
 from typing import Any
 from uuid import uuid4
 
@@ -304,6 +306,25 @@ def _interruptions(
             assert len(last["checks"]) > 100
             assert last["checks"][-1]["action"] == "hold the drill scope"
             assert last["checks"][-1]["observed"] == "held"
+            assert root.execute(
+                "SELECT held FROM authority.scope WHERE scope_id=%s", (last["scope"],)
+            ).fetchone() == (True,)
+
+    for number in (signal.SIGHUP, signal.SIGTERM):
+
+        def child(ready: Any) -> None:
+            def pause(count: int, race: object) -> None:
+                ready.set()
+                sleep(60)
+
+            drill._together = pause  # type: ignore[assignment]
+            run("drill", "private")
+
+        assert unit.interrupt(child, number) == 1
+        last = run.last()
+        assert (last["event"], last["message"]) == ("failed", number.name)
+        assert last["checks"][-1]["observed"] == "held"
+        with psycopg.connect(dsn, dbname=database) as root:
             assert root.execute(
                 "SELECT held FROM authority.scope WHERE scope_id=%s", (last["scope"],)
             ).fetchone() == (True,)

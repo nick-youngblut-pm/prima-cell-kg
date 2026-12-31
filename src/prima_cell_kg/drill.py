@@ -84,6 +84,8 @@ class Check:
 class Report:
     """Filled in place, so an error keeps every check that came before it."""
 
+    # Persist the scope ID before the scope exists.
+    announce: Callable[[str], None]
     checks: list[Check] = field(default_factory=list)
     untested: list[str] = field(default_factory=list)
     scope: str | None = None
@@ -322,14 +324,23 @@ def _hold(connect: Connect, database: str, scope: str) -> str:
 def _accounting(connect: Connect, database: str, report: Report) -> None:
     """Always leave the scope held, whatever stopped the checks."""
     report.scope = scope = PREFIX + uuid4().hex
-    try:
-        _race(connect, database, scope, report.checks)
-    finally:
+    report.announce(scope)
+
+    def close() -> None:
         try:
             state = _hold(connect, database, scope)
         except Exception as error:  # noqa: BLE001 - keep the first error
             state = f"inconclusive: {type(error).__name__}"
         report.checks.append(Check("accountant", "hold the drill scope", "held", state))
+
+    try:
+        _race(connect, database, scope, report.checks)
+    finally:
+        try:
+            close()
+        except KeyboardInterrupt:
+            close()
+            raise
 
 
 def _race(connect: Connect, database: str, scope: str, checks: list[Check]) -> None:
