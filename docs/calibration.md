@@ -45,6 +45,7 @@ plan = Plan(
     cases=cases,
     maximum_false_acceptance=Fraction(1, 2),
     confidence=Fraction(19, 20),
+    controls=tuple(f"control-{i}" for i in range(8)),
 )
 assert plan.minimum_per_cell == 8
 
@@ -55,6 +56,8 @@ rows = [
     for sample in plan.samples
     for i in sample.selected_ids
 ]
+# It must also accept every correct control.
+rows += [Decision(digest, i, True, True) for i in plan.controls]
 report = evaluate(plan, rows)
 assert report.counts.total == 115 and report.within_limit
 ```
@@ -83,17 +86,29 @@ above, independent of input order.
 
 `measure` obtains the decisions from
 [simulated review](evidence_review.md) instead of accepting them by hand.
-Stage one deliberately corrupted batch per case, keyed by case ID. Put a
-mirrored experiment and its original in the same batch.
+Stage one deliberately corrupted batch per case, keyed by case ID, and one
+correct batch per control. Put a mirrored experiment and its original in the
+same batch.
 
 ```python
-plan = Plan(..., batch_digest=challenge_digest(batches))
-report = measure(plan, batches, reconstruct, inspect)
+plan = Plan(..., batch_digest=challenge_digest(batches), controls=controls)
+report = measure(plan, batches, adapter, reconstruct, inspect)
 ```
 
+The reviewer must accept every control in the same run. One rejected control
+fails the report, so rejecting everything cannot pass. The plan needs at least
+`minimum_per_cell` controls.
+
+The reader returns `Absent` when it searched the source and the record is not
+there. Only a fabricated claim may get that answer. A plain `Unavailable`
+means the reviewer could not answer. It stops the run with no report, as does
+`Absent` for a record that exists. Never return `Absent` for an outage.
+
 `challenge_digest` covers every staged claim, source digest and review access.
-Any change after freezing stops the run, as does a batch from another
-model version, prompt or predicate. The producer staged the error and
+Any change after freezing stops the run. Each batch must also match the
+whole scope: source type, predicate, evidence class, models, versions,
+prompts and policy. `Scope.of` derives it from the staged report, review
+access and adapter rules, exactly as publication does. The producer staged the error and
 counts as accepting it. The reviewer falsely accepts only when every
 verdict on that batch accepts, so here disagreement means the reviewer
 caught the error. Run one plan per evidence class.

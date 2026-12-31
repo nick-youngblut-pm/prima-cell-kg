@@ -3,19 +3,22 @@
 import json
 import logging
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, fields
 from enum import Enum
 from functools import cache
 from hashlib import sha256
 from pathlib import Path
+from threading import Thread
 from time import perf_counter_ns
+from typing import Any
 from uuid import UUID, uuid4
 
 from psycopg import errors
 
 TELEMETRY = logging.getLogger("prima_cell_kg.telemetry")
+EMIT_SECONDS = 2.0  # Longest that a stalled log handler can delay a stage.
 
 
 class Stage(Enum):
@@ -70,7 +73,7 @@ def telemetry_json(
     release: UUID | None,
     snapshot: UUID | None,
     policy: UUID | None,
-    software: UUID,
+    software: UUID | None,
     result_count: int | None,
     latency_ms: int,
     error: ErrorClass | None = None,
@@ -91,7 +94,7 @@ def telemetry_json(
             "release": None if release is None else _tag(release),
             "snapshot": None if snapshot is None else _tag(snapshot),
             "policy": None if policy is None else _tag(policy),
-            "software": _tag(software),
+            "software": None if software is None else _tag(software),
             "result_count": None if result_count is None else _count(result_count),
             "latency_ms": _count(latency_ms),
             "error_class": error.value if error is not None else None,
@@ -137,13 +140,34 @@ def telemetry_run(run: UUID) -> Iterator[None]:
         _run.reset(token)
 
 
+def _emit(**record: Any) -> None:
+    """Log from a new thread, where no caller's exception is in context.
+
+    Python prints the active exception when a handler fails. A broken or
+    stalled sink loses the record and changes nothing else.
+    """
+
+    def send() -> None:
+        with suppress(BaseException):
+            TELEMETRY.info(telemetry_json(**record))
+
+    with suppress(Exception):
+        sender = Thread(target=send, name="telemetry", daemon=True)
+        sender.start()
+        sender.join(EMIT_SECONDS)
+
+
 @contextmanager
 def measured(stage: Stage) -> Iterator[None]:
     """Log one sanitized record for this stage, whether it succeeds or fails.
 
-    The exception itself propagates unchanged and never reaches the log.
+    The stage's result or exception propagates unchanged. Only its error
+    class can reach the log.
     """
-    run, software, measurement = _run.get() or uuid4(), _software(), _Measurement()
+    software = None
+    with suppress(Exception):
+        software = _software()
+    run, measurement = _run.get() or uuid4(), _Measurement()
     active, selected = _active.set(measurement), _run.set(run)
     error = None
     start = perf_counter_ns()
@@ -158,18 +182,16 @@ def measured(stage: Stage) -> Iterator[None]:
     finally:
         _active.reset(active)
         _run.reset(selected)
-        TELEMETRY.info(
-            telemetry_json(
-                stage=stage,
-                run=run,
-                release=measurement.release,
-                snapshot=measurement.snapshot,
-                policy=measurement.policy,
-                software=software,
-                result_count=measurement.result_count,
-                latency_ms=(perf_counter_ns() - start) // 1_000_000,
-                error=error,
-            )
+        _emit(
+            stage=stage,
+            run=run,
+            release=measurement.release,
+            snapshot=measurement.snapshot,
+            policy=measurement.policy,
+            software=software,
+            result_count=measurement.result_count,
+            latency_ms=(perf_counter_ns() - start) // 1_000_000,
+            error=error,
         )
 
 

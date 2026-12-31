@@ -5,7 +5,6 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
-from fractions import Fraction
 from pathlib import Path
 from time import monotonic, sleep
 from uuid import UUID, uuid4
@@ -22,8 +21,6 @@ from prima_cell_kg.calibration import (
     Calibration,
     Drill,
     DrillKind,
-    Plan,
-    Stratum,
     evaluate,
 )
 from prima_cell_kg.consensus import SCORING_VERSION, build_consensus
@@ -44,7 +41,7 @@ from prima_cell_kg.schema import Database, upgrade, verify_revision
 from prima_cell_kg.snapshot import freeze_default
 from tests import test_admission_postgres as admission
 from tests import test_authority as ledger
-from tests import test_calibration
+from tests import test_calibration, test_calibration_review
 from tests.test_adapter_validation_postgres import approve_rules
 from tests.test_admission import FIRST, REPORT, SECOND, staged
 from tests.test_admission_postgres import reconstruct
@@ -125,6 +122,17 @@ def test_opaque_calibration_never_passes(db: Database) -> None:
                   (login,role_id,duty,model,model_version)
                   VALUES ('one',1,'producer','a','1'), ('two',2,'reviewer','b','1')""")
     change = "UPDATE rehearsal.calibration_outcome SET passed=true,producer='one',custodian=%s"
+    limit = """INSERT INTO rehearsal.calibration_limit
+               (scope_id,coverage,maximum_false_acceptance,minimum_confidence,approver)
+               VALUES ('old',%s,%s,%s,current_user)"""
+    for values in ((0, 0.9), (1, 0.9), (0.1, 0), (0.1, 1), (None, 0.9), ("NaN", 0.9)):
+        with pytest.raises(errors.IntegrityError), db.transaction():
+            db.execute(limit, (HASH, *values))
+    db.execute(change, ("outside",))
+    assert db.execute(legacy).fetchall() == []
+    db.execute(limit, (HASH, 0.1, 0.9))
+    assert db.execute(legacy).fetchall() == []
+    db.execute("UPDATE rehearsal.calibration_outcome SET recorded_at=clock_timestamp()")
     for custodian, usable in (("two", []), ("outside", [("old",)])):
         db.execute(change, (custodian,))
         assert db.execute(legacy).fetchall() == usable
@@ -156,7 +164,8 @@ def publisher(graph: Sessions) -> Iterator[Database]:
                 GRANT EXECUTE ON FUNCTION kg.lock_snapshot_inputs, rehearsal.begin_change,
                     rehearsal.record TO {p};
                 GRANT USAGE ON SCHEMA rehearsal TO {a}, {approver}, {alternate};
-                GRANT EXECUTE ON FUNCTION rehearsal.authorize TO {approver}, {alternate};
+                GRANT EXECUTE ON FUNCTION rehearsal.authorize, rehearsal.approve_calibration
+                    TO {approver}, {alternate};
                 GRANT EXECUTE ON FUNCTION rehearsal.confirm TO {a}
                 """).format(
                     p=name,
@@ -188,6 +197,7 @@ def test_separated_roles(graph: Sessions, publisher: Database) -> None:
             "history",
             "validation",
             "calibration_outcome",
+            "calibration_limit",
             "unattended",
             "accounting",
         ):
@@ -473,25 +483,36 @@ def publish(
 def calibrate(
     owner: Database, release: VerifiedRelease, reviews: tuple[Reviews, ...]
 ) -> list[tuple[str, Calibration]]:
-    """An independent custodian evaluates every scope the release needs."""
-    producers = {r.code.access.scope_id: r.code.access.producer.login for r in reviews}
-    outcomes = []
-    needed = calibration_scopes(owner, release.snapshot_id, reviews)
-    for scope_id, scope in sorted(needed, key=lambda item: (item[0], item[1].coverage)):
-        plan = Plan(
-            scope,
-            HASH,
-            "demo",
-            (Stratum("new", Fraction(1)),),
-            test_calibration.frame(7, "new"),
-            Fraction(1, 2),
-            Fraction(19, 20),
+    """An independent custodian examines the reviewer on every needed scope."""
+    outcomes: list[tuple[str, Calibration]] = []
+    for record in reviews:
+        batch, adapter = record.evidence.batch, record.code.adapter
+        exams = {
+            item.plan.scope: item
+            for item in (
+                test_calibration_review.exam(batch, row.proposal, adapter)
+                for row in batch.rows
+            )
+        }
+        outcomes.extend(
+            (
+                batch.access.scope_id,
+                Calibration("custodian", batch.access.producer.login, item.run()),
+            )
+            for item in exams.values()
         )
-        report = evaluate(plan, test_calibration.rejections(plan))
-        outcomes.append(
-            (scope_id, Calibration("custodian", producers[scope_id], report))
-        )
+    # The challenge and the release must derive exactly the same scopes.
+    assert {(key, c.report.plan.scope) for key, c in outcomes} == calibration_scopes(
+        owner, release.snapshot_id, reviews
+    )
     return outcomes
+
+
+def limit(signer: Database, scope_id: str, record: Calibration) -> None:
+    signer.execute(
+        "SELECT rehearsal.approve_calibration(%s,%s,0.5,0.95)",
+        (scope_id, record.report.plan.scope.coverage),
+    )
 
 
 def record_calibration(
@@ -562,6 +583,17 @@ def refuse_unverified_reports(
         with pytest.raises(PermissionError, match="mismatched calibration"):
             attempt((*reports, bad.encode()))
         owner.execute(change, (calibration.digest, *key))
+    # The report cannot choose a looser standard than the approver set.
+    limits = "UPDATE rehearsal.calibration_limit SET {}=%s" + where
+    for column, stricter, approved in (
+        ("maximum_false_acceptance", "0.49", "0.5"),
+        ("minimum_confidence", "0.96", "0.95"),
+    ):
+        change = limits.format(column)
+        owner.execute(change, (stricter, *key))
+        with pytest.raises(PermissionError, match="looser"):
+            attempt(reports)
+        owner.execute(change, (approved, *key))
     # A newer failure or an invalidation withdraws an earlier pass.
     record_calibration(owner, scope_id, failed, passed=False)
     with pytest.raises(errors.RaiseException, match="calibration"):
@@ -918,10 +950,26 @@ def test_publication_and_recovery(
                 reports=retained,
             )
 
-        for outcome in outcomes:
+        for selected, calibration in outcomes:
+            signer = scopes[selected]
+            (peer,) = (db for db in scopes.values() if db is not signer)
+            record_calibration(owner, selected, calibration)
+            # Without a limit, or with one set after the result, nothing counts.
             with pytest.raises(errors.RaiseException, match="calibration"):
                 attempt_with(reports)
-            record_calibration(owner, *outcome)
+            with pytest.raises(errors.RaiseException, match="wrong approver"):
+                limit(peer, selected, calibration)
+            limit(signer, selected, calibration)
+            with pytest.raises(errors.UniqueViolation):
+                limit(signer, selected, calibration)
+            confirm(graph, selected, key)
+            with pytest.raises(errors.RaiseException, match="calibration"):
+                attempt_with(reports)
+            owner.execute(
+                "DELETE FROM rehearsal.calibration_outcome WHERE challenge_report=%s",
+                (calibration.digest,),
+            )
+            record_calibration(owner, selected, calibration)
         selected, calibration = outcomes[0]
         refuse_unverified_reports(
             owner, attempt_with, selected, calibration, rehearsed[selected][1], reports

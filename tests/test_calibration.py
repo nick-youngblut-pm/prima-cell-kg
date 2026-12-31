@@ -42,7 +42,12 @@ def plan() -> Plan:
         frame(15, "new", "common"),
         Fraction(1, 2),
         Fraction(19, 20),
+        controls(8),
     )
+
+
+def controls(size: int) -> tuple[str, ...]:
+    return tuple(f"control-{i}" for i in range(size))
 
 
 def rejections(plan: Plan) -> list[Decision]:
@@ -51,7 +56,7 @@ def rejections(plan: Plan) -> list[Decision]:
         Decision(digest, i, False, False)
         for sample in plan.samples
         for i in sample.selected_ids
-    ]
+    ] + [Decision(digest, i, True, True) for i in plan.controls]
 
 
 def test_replay_and_risk_coverage(plan: Plan) -> None:
@@ -152,6 +157,7 @@ def test_zero_errors_need_59_cases_at_five_percent(plan: Plan) -> None:
         plan,
         strata=(Stratum("new", Fraction(1)),),
         cases=frame(59, "new"),
+        controls=controls(59),
         maximum_false_acceptance=Fraction(1, 20),
         confidence=Fraction(3, 4),
     )
@@ -194,6 +200,9 @@ def test_reject_incomplete_or_reused_frame(plan: Plan) -> None:
         {"strata": (Stratum("new", Fraction(2)),)},
         {"scope": replace(SCOPE, reviewer_model="P")},
         {"scope": replace(SCOPE, producer_prompt="")},
+        {"controls": controls(7)},
+        {"controls": (*controls(7), "control-0")},
+        {"controls": (*controls(7), "new-flipped_sign-0")},
     ],
 )
 def test_invalid_design(plan: Plan, change: dict[str, Any]) -> None:
@@ -224,6 +233,17 @@ def test_changed_scope_or_procedure_requires_fresh_decisions(plan: Plan) -> None
     for changed in designs:
         with pytest.raises(ValueError, match="exact plan"):
             evaluate(changed, rows)
+
+
+def test_rejecting_a_clean_control_fails_the_run(plan: Plan) -> None:
+    rows = rejections(plan)
+    rows[-1] = replace(rows[-1], reviewer_accepts=False)
+    report = evaluate(plan, rows)
+    assert report.counts == Counts(115, 0, 0)
+    assert report.rejected_controls == ("control-7",)
+    assert not report.within_limit
+    record = Calibration("custodian", "producer", report)
+    assert Calibration.decode(record.encode(), record.digest) == record
 
 
 def test_require_exact_complete_pairs(plan: Plan) -> None:

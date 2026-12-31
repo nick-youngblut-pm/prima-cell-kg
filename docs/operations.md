@@ -11,7 +11,8 @@ logs. Keep all other inputs, reports and diagnostics in restricted storage.
 Attach a handler to collect them. None is attached by default. Wrap related
 calls in `telemetry_run(run_id)` to tag them with the registered run UUID.
 Otherwise each outer call gets a random run ID, which a restore inside a
-promotion shares.
+promotion shares. Logging never changes a stage's result. A failing handler
+loses the record, and a stalled one delays the stage by two seconds at most.
 
 `revision_id(kind, digest)` derives the release, snapshot and policy IDs from
 the manifest, membership and policy digests, and the software ID from the
@@ -19,8 +20,8 @@ installed package files. Use it to look up a known release in the log. The
 payload contains the stage, deterministic SHA-256 tags of the
 UUID bytes, the released record count, latency in milliseconds and a fixed error class
 or null. On failure, pass an explicit `None` for an unresolved release,
-snapshot, policy or result count. These appear as JSON null. Run and
-software IDs remain required. Tags support correlation but cannot anonymize
+snapshot, policy or result count. These appear as JSON null. The run ID remains
+required. The software ID is null if the package files cannot be read. Tags support correlation but cannot anonymize
 sensitive data. The log holds the `ErrorClass` of an exception and never its
 message. Never forward prompts,
 evidence, credentials, tracebacks, request dictionaries or exception messages.

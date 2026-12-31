@@ -10,7 +10,10 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter, defaultdict
+from contextlib import suppress
 from dataclasses import KW_ONLY, asdict, dataclass
+from decimal import Decimal
+from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -23,7 +26,7 @@ from prima_cell_kg.adapter_validation import Adapter, CodeReview, verify_adapter
 from prima_cell_kg.authority import AUTHORITY_REVISION
 from prima_cell_kg.calibration import Calibration, Drill, DrillKind, Scope
 from prima_cell_kg.checkpoint import Manifest
-from prima_cell_kg.evidence_review import Access, Readers, Review, _require_correction
+from prima_cell_kg.evidence_review import Readers, Review, _require_correction
 from prima_cell_kg.operations import (
     IntegrityChecks,
     ReleaseProfile,
@@ -126,29 +129,6 @@ class _Member:
     quality_rule: str
     quality_assessment: str
     independence: str
-
-
-def _scope(row: _Member, access: Access, policy: str) -> Scope:
-    return Scope(
-        source_type=row.source_form,
-        predicate=row.predicate,
-        evidence_class=_digest(
-            row.epistemic_status,
-            row.study_design,
-            row.method,
-            row.stance,
-            row.quality_rule,
-            row.quality_assessment,
-            row.independence,
-        ),
-        producer_model=access.producer.model,
-        producer_version=access.producer.version,
-        producer_prompt=access.producer.prompt_sha256,
-        reviewer_model=access.reviewer.model,
-        reviewer_version=access.reviewer.version,
-        reviewer_prompt=access.reviewer.prompt_sha256,
-        policy=_digest(access.policy_version, row.rules_sha256, policy),
-    )
 
 
 def _check_history(db: Database, record: Reviews) -> None:
@@ -313,7 +293,14 @@ def calibration_scopes(
             or retained.code.digest != member.code_review_sha256
         ):
             raise PermissionError("Changed admission or review scope")
-        needed.add((member.scope_id, _scope(member, access, frozen.policy_sha256)))
+        scope = Scope.of(
+            asdict(member),
+            member.predicate,
+            access,
+            member.rules_sha256,
+            frozen.policy_sha256,
+        )
+        needed.add((member.scope_id, scope))
     return frozenset(needed)
 
 
@@ -621,6 +608,7 @@ def _check_unattended(
     rows = db.execute(
         """
         SELECT x.scope_id, x.coverage, c.custodian, c.producer,
+               c.maximum_false_acceptance, c.minimum_confidence,
                c.challenge_report, d.recovery_report, d.denial_report
         FROM rehearsal.requirement x
         LEFT JOIN rehearsal.calibration c USING (scope_id, coverage)
@@ -629,7 +617,7 @@ def _check_unattended(
         """,
         (request.digest,),
     ).fetchall()
-    for scope_id, coverage, custodian, producer, *digests in rows:
+    for scope_id, coverage, custodian, producer, limit, confidence, *digests in rows:
         access = scopes[str(scope_id)]
         agents = {access.producer.login, access.reviewer.login}
         try:
@@ -645,6 +633,14 @@ def _check_unattended(
             or calibration.custodian in agents
         ):
             raise PermissionError("Failed or mismatched calibration report")
+        plan = calibration.report.plan
+        if (
+            not isinstance(limit, Decimal)
+            or not isinstance(confidence, Decimal)
+            or plan.maximum_false_acceptance > Fraction(limit)
+            or plan.confidence < Fraction(confidence)
+        ):
+            raise PermissionError("Calibration is looser than the approved limits")
         for kind, (digest, data) in zip(DrillKind, drills, strict=True):
             drill = Drill.decode(data, digest)
             if (
@@ -670,9 +666,12 @@ def _published(db: Database, request: Request) -> bool:
         "SELECT snapshot_id FROM rehearsal.history WHERE request = %s AND generation = %s",
         (request.digest, request.expected_generation + 1),
     ).fetchone()
-    if row is not None:
+    if row is None:
+        return False
+    # Only telemetry needs this read. It cannot fail a completed request.
+    with suppress(Exception), db.transaction():
         _observe(request, load_snapshot(db, str(row[0])))
-    return row is not None
+    return True
 
 
 @measured(Stage.PROMOTION)

@@ -43,6 +43,8 @@ review and scope records, validation, requirements and history. Grant only
 the required verification, locking and recording functions. The accountant
 gets `rehearsal.confirm`. Development withholds `rehearsal.authorize` even
 from the approver. That separate authorization is only exercised in the fixture.
+The provisioned publication login therefore cannot read calibration or
+unattended records, and every automatic request there is refused.
 Never share these credentials, pool across identities or expose a general
 SQL interface. The publisher code is trusted to verify external files,
 the restore, the working graph and the retained reviews. The protected
@@ -116,6 +118,12 @@ The accountant independently verifies actual dispatch times.
   producer login, result and expiry. The custodian cannot be a producer or
   reviewer. `calibration_scopes` lists the scopes to evaluate and
   `Scope.coverage` gives their keys.
+  Before the challenge, the scope approver calls
+  `rehearsal.approve_calibration(scope_id, coverage, maximum_false_acceptance, minimum_confidence)`
+  once per key. The publisher refuses a report with a looser error limit or
+  lower confidence. There is no default. An outcome recorded without an
+  earlier limit never counts. The ledger can only order the approval against
+  the recorded outcome, so the custodian must confirm when the challenge ran.
   Coverage binds source form, predicate, evidence class, both models and
   versions, both prompts, adapter rules and both review and snapshot
   policies. Only the latest outcome counts. A failure, expiry or
@@ -175,6 +183,27 @@ manual request. For expired manual validation, freeze and validate a new
 release. A completed retry returns the original generation
 even after a later publication. A stale request cannot replace a newer
 generation. A rollback must pass the same checks again.
+
+### Rebuild after an older profile
+
+Before revision `p004_calibration` the caller supplied the release profile.
+If a disposable database published with a profile that differs from the
+derived one, it refuses every later publication, because the active profile
+can never match its snapshot. Rebuild it. Never edit `rehearsal.history`.
+
+1. Keep the retained reviews, reports and exported files.
+2. Create a fresh database and install both histories.
+3. Admit the same reviewed records again under current approvals.
+4. Freeze a new snapshot, derive its profile and publish it as generation 1.
+
+### Clear a loss caused by a new experiment link
+
+A report that only cites a paper is released while every experiment linked
+to that paper is in its source. Linking another experiment later removes the
+report from the next snapshot, and promotion stops with `unexplained_loss`.
+The link has a time but no reviewer, so it is not an accepted reason. Check
+the link first. If it is right, submit a reviewed withdrawal or correction of
+the report and freeze again. The loss then counts as a correction.
 
 `rehearsal.active` records the latest committed selection. It conveys no
 right to read historical or active data. The [resolver](snapshots.md#resolve-a-published-name)

@@ -294,6 +294,22 @@ def test_commit_order(
         validation = promotion.validate(
             seed, release, reviews, request, derive_profile(seed, "one", uuid4())
         )
+        # Development withholds the unattended permission from every login, so an
+        # automatic request can only be refused under the provisioned grants.
+        automatic = Request(release.manifest_sha256, 0, automatic=True)
+        unapproved = promotion.validate(
+            seed, release, reviews, automatic, derive_profile(seed, "one", uuid4())
+        )
+        for db in graph.values():
+            if db is not seed:
+                with pytest.raises(errors.InsufficientPrivilege):
+                    db.execute(
+                        "SELECT rehearsal.authorize(%s,%s,0,1,%s,%s,now()+interval '1 hour')",
+                        (scope, automatic.digest, "a" * 64, "a" * 64),
+                    )
+        promotion.confirm(graph, scope, automatic.digest)
+        with pytest.raises(errors.RaiseException, match="Missing approval"):
+            promotion.publish(graph["publication"], release, unapproved, reviews)
         graph["approver"].execute(ledger.PROMOTE, (scope, request.digest))
         promotion.confirm(graph, scope, request.digest)
         publisher = graph["publication"]
