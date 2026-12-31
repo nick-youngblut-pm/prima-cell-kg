@@ -46,6 +46,7 @@ def file_violation(name: str, data: bytes) -> str | None:
         return "review report"
     terraform = name in {
         "infrastructure/versions.tf",
+        "infrastructure/bootstrap/bucket.tf",
         "infrastructure/imports.tf",
         "infrastructure/main.tf",
         "infrastructure/.terraform.lock.hcl",

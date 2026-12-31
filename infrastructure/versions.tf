@@ -6,5 +6,5 @@ terraform {
       version = "= 8.12.0"
     }
   }
-  backend "local" {}
+  backend "gcs" {}
 }
