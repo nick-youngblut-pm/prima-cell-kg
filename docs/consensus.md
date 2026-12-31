@@ -80,7 +80,10 @@ to see the disagreement.
   Source reporting capabilities are unknown for this synthetic version.
   Replication remains unassessed with fewer than two informative groups.
 - Unknown independence, including publication-only coverage, and overlapping
-  reports have separate report counts. Unknown independence appears only
+  reports have separate report counts. `sensitivity_low` and
+  `sensitivity_high` bound how many more independent estimates those
+  reports could add to the claim, from none to one each. The bounds never
+  enter eligible or voting. Unknown independence appears only
   under the report's own sign. Read both claims to check this coverage.
   Excluded counts authorized reports withheld by the scoring rule.
   Reports removed before the freeze are counted only in the owner's

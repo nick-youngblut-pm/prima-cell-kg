@@ -63,7 +63,9 @@ or database just because its identifier differs.
 4. Report unknown and overlapping report IDs separately. The sensitivity
    range assumes between zero and one additional independent estimate per
    withheld report, an intentionally loose upper limit. It never changes
-   the voting denominator.
+   the voting denominator. `kg.consensus_fraction` and
+   `serving.relationship` show it as `sensitivity_low` and
+   `sensitivity_high`. It covers only reports listed under that claim.
 
 ## Use the working graph
 

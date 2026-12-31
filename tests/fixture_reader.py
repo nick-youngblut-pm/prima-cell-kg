@@ -37,6 +37,9 @@ class Result:
     unresolved: int
     inconclusive: int
     unknown_origin: int
+    overlapping: int
+    sensitivity_low: int
+    sensitivity_high: int
     eligible: int
     informative: int
     voting: int
@@ -114,6 +117,7 @@ def lookup(db: Database, source: str, scope: str) -> tuple[Result, ...]:
             SELECT assertion_id, source_id, source_kind, source_taxon, target_id,
                    target_kind, target_taxon, scope_id, sign, support,
                    opposition, qualified_null, unresolved, inconclusive, unknown_origin,
+                   overlapping, sensitivity_low, sensitivity_high,
                    eligible, informative, voting, status, replication,
                    captures_opposition, captures_qualified_null
             FROM serving.relationship

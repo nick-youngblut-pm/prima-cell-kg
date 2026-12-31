@@ -263,7 +263,9 @@ def _read(reader: Database, pins: dict[str, str]) -> Answers:
             == expected["eligible"]
         )
         assert record.inconclusive == len(expected["inconclusive"])
-        assert record.unknown_origin == len(expected["publication_only"])
+        withheld = len(expected["publication_only"])
+        assert (record.unknown_origin, record.overlapping) == (withheld, 0)
+        assert (record.sensitivity_low, record.sensitivity_high) == (0, withheld)
         for outcome in (
             "support",
             "opposition",

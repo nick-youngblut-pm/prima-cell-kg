@@ -45,3 +45,21 @@ END;
 $$;
 CREATE TRIGGER seal_exclusions BEFORE INSERT ON kg.snapshot_exclusion
     FOR EACH ROW EXECUTE FUNCTION kg.check_exclusion();
+
+-- Each withheld report could add between zero and one independent estimate.
+-- Report that range beside the counts and never in eligible or voting.
+CREATE OR REPLACE VIEW kg.consensus_fraction WITH (security_invoker = true) AS
+SELECT c.*, a.scope_id, s.state AS scope_state, a.predicate,
+       -- This scoring version has no reviewed source capability declarations.
+       -- Never infer reporting completeness from the recorded outcomes.
+       'unknown'::text AS captures_opposition,
+       'unknown'::text AS captures_qualified_null,
+       support::numeric / nullif(voting, 0) AS support_fraction,
+       opposition::numeric / nullif(voting, 0) AS opposition_fraction,
+       qualified_null::numeric / nullif(voting, 0) AS qualified_null_fraction,
+       unresolved::numeric / nullif(voting, 0) AS unresolved_fraction,
+       0::bigint AS sensitivity_low,
+       unknown_origin + overlapping AS sensitivity_high
+FROM kg.consensus c
+JOIN kg.assertion a ON a.stable_id = c.assertion_id
+JOIN kg.context s ON s.stable_id = a.scope_id;

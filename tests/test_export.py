@@ -19,6 +19,7 @@ from prima_cell_kg._projection import TABLES
 from prima_cell_kg.consensus import SCORING_VERSION, build_consensus
 from prima_cell_kg.context import Component, store_context
 from prima_cell_kg.development import VIEWS
+from prima_cell_kg.evidence import group_reports, load_reports
 from prima_cell_kg.export import export_release, restore_release, verify_projection
 from prima_cell_kg.release_storage import ObjectPin, archive, fetch, verify_object
 from prima_cell_kg.schema import Database, upgrade, verify_revision
@@ -299,6 +300,89 @@ def test_removed_reports_stay_with_the_owner(graph: Database, tmp_path: Path) ->
         with graph.transaction():
             test_snapshot.seed_report(graph, "concealed-" + name, "x", "up")
     assert released[0] == released[1]
+
+
+def test_shared_sample_bounds_stay_outside_the_vote(
+    graph: Database, tmp_path: Path
+) -> None:
+    """Two experiments share one of their samples, so neither can vote."""
+    db = graph
+    with db.transaction():
+        db.execute("""
+            INSERT INTO kg.study(stable_id,accession) VALUES ('shared','shared');
+            INSERT INTO kg.sample(stable_id,accession,study_id)
+            SELECT name,name,id FROM kg.study, unnest(ARRAY['n1','n2','n3']) AS name
+            WHERE stable_id='shared';
+        """)
+        for name, samples in (("left", ["n1", "n2"]), ("right", ["n2", "n3"])):
+            release(db, name)
+            db.execute(
+                """INSERT INTO kg.experiment(stable_id,study_id,assay,sample_count)
+                   SELECT %s,id,'activity_panel',2 FROM kg.study WHERE stable_id='shared'""",
+                (name,),
+            )
+            db.execute(
+                """INSERT INTO kg.experiment_sample
+                   SELECT e.id,s.id,e.study_id FROM kg.experiment e, kg.sample s
+                   WHERE e.stable_id=%s AND s.stable_id=ANY(%s)""",
+                (name, samples),
+            )
+            db.execute(
+                """INSERT INTO kg.dataset_version(stable_id,accession,version,manifest_sha256)
+                   VALUES (%s,%s,'v1',repeat('d',64))""",
+                (name, name),
+            )
+            db.execute(
+                """INSERT INTO kg.artifact(stable_id,dataset_version_id,experiment_count)
+                   SELECT stable_id,id,1 FROM kg.dataset_version WHERE stable_id=%s""",
+                (name,),
+            )
+            db.execute(
+                """INSERT INTO kg.artifact_experiment
+                   SELECT a.id,e.id FROM kg.artifact a JOIN kg.experiment e USING (stable_id)
+                   WHERE a.stable_id=%s""",
+                (name,),
+            )
+        db.execute("""
+            INSERT INTO terms_observation
+              (artifact_id,terms_version,terms_sha256,terms_url,terms_retrieved_at)
+            SELECT artifact_id,1,repeat('e',64),'https://example.org/terms',now()
+            FROM source_release WHERE artifact_id IN ('left','right');
+            INSERT INTO license_decision
+              (artifact_id,terms_version,decision_version,evaluator,status,audience,effective_at,
+               cost,permissions,providers,notices,required_controls)
+            SELECT s.artifact_id,1,1,d.evaluator,d.status,d.audience,now(),d.cost,d.permissions,
+                   d.providers,d.notices,d.required_controls
+            FROM license_decision d, source_release s
+            WHERE d.artifact_id='atlas' AND s.artifact_id IN ('left','right');
+        """)
+        for name in ("left", "right"):
+            test_snapshot.seed_report(db, name, name, "next")
+    _freeze(db)
+    build_consensus(db, "example")
+    # One vote remains from the original panel. The paper-only citation and
+    # both withheld experiments could each add at most one more.
+    columns = """SELECT eligible, voting, support_fraction, unknown_origin,
+                        overlapping, sensitivity_low, sensitivity_high FROM """
+    expected = (1, 1, Decimal(1), 1, 2, 0, 3)
+    ids = frozenset(version(n) for n in ("link", "citation", "left", "right"))
+    grouping = group_reports(list(load_reports(db, ids).values()))
+    assert grouping.sensitivity_bounds == expected[-2:]
+    assert (
+        db.execute(
+            columns + "kg.consensus_fraction WHERE assertion_id='next'"
+        ).fetchone()
+        == expected
+    )
+    db.commit()
+    with _closed_database() as target:
+        export_release(db, target, tmp_path, "example")
+        assert (
+            target.execute(
+                columns + "serving.relationship WHERE assertion_id='next'"
+            ).fetchone()
+            == expected
+        )
 
 
 def _still_empty(db: Database) -> None:
