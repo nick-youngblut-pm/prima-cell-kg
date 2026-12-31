@@ -108,16 +108,20 @@ The accountant independently verifies actual dispatch times.
   `authority.approve_candidate(scope_id, request.digest)`.
 - For an automatic simulation, the scope approver calls
   `rehearsal.authorize` with the request digest, retry and concurrency caps,
-  independent evidence of recovery with outstanding costs and rejection
-  outside scope, and an expiry within the scope. Require both compute and
+  digests of the retained recovery and denial `Drill` reports, and an expiry within the scope. Require both compute and
   model limits. For compute, the publisher counts retries by task digest
   and concurrent reservations from creation through receipt or cancellation.
-  The administrator separately records current passing
-  challenge evidence in `rehearsal.calibration` for every required pair.
+  The administrator separately records every calibration outcome in
+  `rehearsal.calibration_outcome`, with its retained report digest, custodian,
+  producer login, result and expiry. The custodian cannot be a producer or
+  reviewer. `calibration_scopes` lists the scopes to evaluate and
+  `Scope.coverage` gives their keys.
   Coverage binds source form, predicate, evidence class, both models and
   versions, both prompts, adapter rules and both review and snapshot
-  policies. Any gap requires a separate manually approved request. A local
-  [synthetic report](calibration.md) cannot grant authorization.
+  policies. Only the latest outcome counts. A failure, expiry or
+  `invalidated_at` blocks automatic publication until a new evaluation
+  passes. Any gap requires a separate manually approved request. A
+  [synthetic report](calibration.md) grants no live authority.
 - After approval, an independent accountant reconciles the complete
   provider and scheduler records, including the main model session,
   delegates, retries and every outstanding attempt. Check all enabled
@@ -137,7 +141,11 @@ The accountant independently verifies actual dispatch times.
 ## Publish and recover
 
 Call `promote` in the restricted job with idle connections, a trusted
-immutable directory and independently resolved records. Never take a path,
+immutable directory and independently resolved records. An automatic
+request also needs `reports`, the encoded `Calibration` for every required
+pair and the recovery and denial `Drill` for every scope. The job matches
+each one to its protected digest, repeats the evaluation and refuses a
+failed check or a different scope, policy, custodian or producer. Never take a path,
 database handle, Python object or asserted balance from a producer.
 Before reading the export, the job resolves the registered snapshot from
 the protected request. It serializes changes, locks the protected records

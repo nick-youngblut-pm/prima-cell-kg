@@ -21,7 +21,7 @@ from psycopg.rows import class_row
 
 from prima_cell_kg.adapter_validation import Adapter, CodeReview, verify_adapter
 from prima_cell_kg.authority import AUTHORITY_REVISION
-from prima_cell_kg.calibration import Scope
+from prima_cell_kg.calibration import Calibration, Drill, DrillKind, Scope
 from prima_cell_kg.checkpoint import Manifest
 from prima_cell_kg.evidence_review import Access, Readers, Review, _require_correction
 from prima_cell_kg.operations import (
@@ -124,12 +124,11 @@ class _Member:
     independence: str
 
 
-def _coverage(row: _Member, access: Access, policy: str) -> str:
-    # Preserve model versions separately from the canonical model names.
-    scope = Scope(
-        row.source_form,
-        row.predicate,
-        _digest(
+def _scope(row: _Member, access: Access, policy: str) -> Scope:
+    return Scope(
+        source_type=row.source_form,
+        predicate=row.predicate,
+        evidence_class=_digest(
             row.epistemic_status,
             row.study_design,
             row.method,
@@ -138,17 +137,13 @@ def _coverage(row: _Member, access: Access, policy: str) -> str:
             row.quality_assessment,
             row.independence,
         ),
-        access.producer.model,
-        access.producer.prompt_sha256,
-        access.reviewer.model,
-        access.reviewer.prompt_sha256,
-        _digest(access.policy_version, row.rules_sha256, policy),
-    )
-    return _digest(
-        "synthetic-coverage-v1",
-        asdict(scope),
-        access.producer.version,
-        access.reviewer.version,
+        producer_model=access.producer.model,
+        producer_version=access.producer.version,
+        producer_prompt=access.producer.prompt_sha256,
+        reviewer_model=access.reviewer.model,
+        reviewer_version=access.reviewer.version,
+        reviewer_prompt=access.reviewer.prompt_sha256,
+        policy=_digest(access.policy_version, row.rules_sha256, policy),
     )
 
 
@@ -250,7 +245,15 @@ def _check_history(db: Database, record: Reviews) -> None:
 def requirements(
     db: Database, snapshot_id: str, records: tuple[Reviews, ...]
 ) -> frozenset[tuple[str, str]]:
-    """Reconstruct calibration keys from admitted members and verified reviews."""
+    """Review scope and coverage key for every calibration the release needs."""
+    needed = calibration_scopes(db, snapshot_id, records)
+    return frozenset((scope_id, scope.coverage) for scope_id, scope in needed)
+
+
+def calibration_scopes(
+    db: Database, snapshot_id: str, records: tuple[Reviews, ...]
+) -> frozenset[tuple[str, Scope]]:
+    """Reconstruct calibration scopes from admitted members and verified reviews."""
     from prima_cell_kg.snapshot import load_snapshot
 
     frozen = load_snapshot(db, snapshot_id)
@@ -306,7 +309,7 @@ def requirements(
             or retained.code.digest != member.code_review_sha256
         ):
             raise PermissionError("Changed admission or review scope")
-        needed.add((member.scope_id, _coverage(member, access, frozen.policy_sha256)))
+        needed.add((member.scope_id, _scope(member, access, frozen.policy_sha256)))
     return frozenset(needed)
 
 
@@ -592,6 +595,54 @@ def _authorize(
         raise RuntimeError("Unexpected publication generation")
 
 
+def _check_unattended(
+    db: Database,
+    request: Request,
+    records: tuple[Reviews, ...],
+    reports: tuple[bytes, ...],
+) -> None:
+    """Match every protected digest to a retained report and repeat its result."""
+    retained = {sha256(data).hexdigest(): data for data in reports}
+    scopes = {r.code.access.scope_id: r.code.access for r in records}
+    rows = db.execute(
+        """
+        SELECT x.scope_id, x.coverage, c.custodian, c.producer,
+               c.challenge_report, d.recovery_report, d.denial_report
+        FROM rehearsal.requirement x
+        LEFT JOIN rehearsal.calibration c USING (scope_id, coverage)
+        LEFT JOIN rehearsal.unattended d USING (scope_id, request)
+        WHERE x.request = %s
+        """,
+        (request.digest,),
+    ).fetchall()
+    for scope_id, coverage, custodian, producer, *digests in rows:
+        access = scopes[str(scope_id)]
+        agents = {access.producer.login, access.reviewer.login}
+        try:
+            challenge, *drills = [(str(key), retained[str(key)]) for key in digests]
+        except KeyError as error:
+            raise PermissionError("Missing retained unattended report") from error
+        calibration = Calibration.decode(challenge[1], challenge[0])
+        if (
+            not calibration.report.within_limit
+            or calibration.report.plan.scope.coverage != coverage
+            or (calibration.custodian, calibration.producer) != (custodian, producer)
+            or calibration.producer != access.producer.login
+            or calibration.custodian in agents
+        ):
+            raise PermissionError("Failed or mismatched calibration report")
+        for kind, (digest, data) in zip(DrillKind, drills, strict=True):
+            drill = Drill.decode(data, digest)
+            if (
+                not drill.passed
+                or drill.kind is not kind
+                or drill.scope_id != scope_id
+                or drill.policy_version != access.policy_version
+                or drill.operator in agents
+            ):
+                raise PermissionError(f"Failed or mismatched {kind} report")
+
+
 def _published(db: Database, request: Request) -> bool:
     db.execute("SET LOCAL search_path = pg_catalog, public, pg_temp")
     db.execute("SET LOCAL row_security = off")
@@ -613,11 +664,13 @@ def promote(
     target: Database,
     validation: Validation,
     records: tuple[Reviews, ...],
+    reports: tuple[bytes, ...] = (),
 ) -> int:
     """Publish once or return the original generation for a completed request.
 
     A successful replay says nothing about current availability. An interrupted
     restore can leave a private scratch database. Retry with a fresh empty one.
+    An automatic request also needs the retained calibration and drill reports.
     """
     # Keep request construction independent of the restore stack.
     from prima_cell_kg.export import restore_release, verify_projection
@@ -636,6 +689,9 @@ def promote(
             raise ValueError("Report belongs to another request")
         verify_revision(db, "working")
         _authorize(db, validation, records)
+        if request.automatic:
+            # The locks from the first call hold these records until commit.
+            _check_unattended(db, request, records, reports)
         release = restore_release(target, directory, request.manifest_sha256)
         with target.transaction():
             target.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")

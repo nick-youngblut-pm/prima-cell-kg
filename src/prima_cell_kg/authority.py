@@ -5,7 +5,7 @@ import psycopg
 from prima_cell_kg.schema import upgrade, verify_revision
 
 # Scheduled controls, provisioning and publication all pin this exact head.
-AUTHORITY_REVISION = "p003_control_lock"
+AUTHORITY_REVISION = "p004_calibration"
 
 
 def install_authority(

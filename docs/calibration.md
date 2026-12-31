@@ -3,7 +3,7 @@
 Use `prima_cell_kg.calibration` to rehearse a fixed review design on small,
 deliberately incorrect examples. **Every result still requires manual promotion
 approval.** A passing comparison confers no live clearance. There is no
-custodian, hidden evaluation, model call, admission or publication step here.
+hidden evaluation, model call, admission or publication step here.
 
 ## Freeze one design per evidence class and scope
 
@@ -32,7 +32,7 @@ from prima_cell_kg.calibration import (
     evaluate,
 )
 
-scope = Scope("toy", "sign", "support", "p1", "a", "r1", "b", "v1")
+scope = Scope("toy", "sign", "support", "p", "1", "a", "r", "1", "b", "v1")
 cases = tuple(
     Case(f"{risk}-{c}-{i}", f"{risk}-{c}-u{i}", risk, c)
     for risk in ("new", "common")
@@ -112,6 +112,25 @@ targets the process generating examples. It does not estimate defects in a
 fixed batch. Synthetic examples only exercise the arithmetic. IDs cannot
 establish independence or rule out leakage. Confidence applies to this one
 prespecified plan, with no repeated looks, reseeding or pooling across plans.
+
+## Retain the outcome
+
+Wrap the report with the identity of the custodian who holds the cases
+and the producer whose claims it covers. They must differ.
+
+```python
+from prima_cell_kg.calibration import Calibration
+
+record = Calibration(custodian="custodian", producer="producer", report=report)
+saved = record.encode()
+assert Calibration.decode(saved, record.digest) == record
+```
+
+Keep the encoded bytes outside the database, including for failures. Decoding
+repeats the evaluation from the plan and decisions, so edited totals or
+bounds fail even with a matching digest. `scope.coverage` is the
+protected key for this evidence. The
+[publication rehearsal](promotion.md) checks it against the release.
 
 Changes to the frame, scope, models, prompts, policy or design require fresh
 decisions. A digest detects mismatches but cannot prove when a plan was frozen,

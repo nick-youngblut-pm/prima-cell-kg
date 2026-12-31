@@ -673,7 +673,8 @@ def _protected(config: dict[str, Any]) -> Grants:
     grants |= _rights(
         publish,
         "SELECT",
-        "rehearsal.history rehearsal.validation rehearsal.requirement",
+        """rehearsal.history rehearsal.validation rehearsal.requirement
+        rehearsal.calibration rehearsal.unattended""",
     )
     grants |= _rights(publish, "EXECUTE", "rehearsal.begin_change rehearsal.record")
     accountant = config["principals"]["accountant"]

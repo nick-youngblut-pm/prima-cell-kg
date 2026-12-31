@@ -1,7 +1,7 @@
 """Offline evaluation of paired decisions on deliberately incorrect synthetic cases.
 
-A numerical result is descriptive. This module cannot establish independent
-custody, approve models, issue review verdicts or authorize publication.
+A numerical result is descriptive. This module records but cannot establish
+independent custody, approve models, issue review verdicts or authorize publication.
 """
 
 import hashlib
@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from fractions import Fraction
 from math import ceil, lcm
+from typing import Any
 
 
 class Challenge(StrEnum):
@@ -29,10 +30,17 @@ class Scope:
     predicate: str
     evidence_class: str
     producer_model: str
+    producer_version: str
     producer_prompt: str
     reviewer_model: str
+    reviewer_version: str
     reviewer_prompt: str
     policy: str
+
+    @property
+    def coverage(self) -> str:
+        """Protected key. Any changed field needs its own calibration."""
+        return _digest(["synthetic-coverage-v2", asdict(self)])
 
 
 @dataclass(frozen=True)
@@ -72,8 +80,13 @@ def _probability(value: Fraction) -> None:
 
 
 def _digest(value: object) -> str:
-    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(payload.encode()).hexdigest()
+    return hashlib.sha256(_encode(value)).hexdigest()
+
+
+def _encode(value: object) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), default=str
+    ).encode()
 
 
 def _minimum_size(limit: Fraction, alpha: Fraction, available: int) -> int:
@@ -255,6 +268,7 @@ class SyntheticReport:
     evaluated_digest: str
     counts: Counts
     cells: tuple[CellResult, ...]
+    decisions: tuple[Decision, ...]
 
     def __post_init__(self) -> None:
         if self.evaluated_digest != self.plan.digest:
@@ -306,4 +320,120 @@ def evaluate(plan: Plan, decisions: Iterable[Decision]) -> SyntheticReport:
             plan.maximum_false_acceptance,
         )
         cells.append(CellResult(sample, counts, bound))
-    return SyntheticReport(plan, digest, _counts(list(by_id.values())), tuple(cells))
+    rows = [by_id[i] for i in sorted(by_id)]
+    return SyntheticReport(plan, digest, _counts(rows), tuple(cells), tuple(rows))
+
+
+def _canonical(data: bytes, digest: str, version: str) -> dict[str, Any]:
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("Wrong report digest")
+    name, body = json.loads(data)
+    if name != version or type(body) is not dict:
+        raise ValueError("Unsupported report format")
+    return body
+
+
+@dataclass(frozen=True)
+class Calibration:
+    """Retained outcome. The custodian holds the cases and never makes a decision."""
+
+    custodian: str
+    producer: str
+    report: SyntheticReport
+
+    def __post_init__(self) -> None:
+        _label(self.custodian)
+        _label(self.producer)
+        if self.custodian == self.producer:
+            raise ValueError("Independent custodian required")
+
+    def encode(self) -> bytes:
+        """Canonical record to retain by digest, whether it passed or failed."""
+        return _encode(["synthetic-calibration-v1", asdict(self)])
+
+    @property
+    def digest(self) -> str:
+        return hashlib.sha256(self.encode()).hexdigest()
+
+    @classmethod
+    def decode(cls, data: bytes, expected_digest: str) -> "Calibration":
+        """Repeat the evaluation from the frozen plan and decisions."""
+        try:
+            body = _canonical(data, expected_digest, "synthetic-calibration-v1")
+            report = body["report"]
+            design = report["plan"]
+            plan = Plan(
+                scope=Scope(**design["scope"]),
+                batch_digest=design["batch_digest"],
+                seed=design["seed"],
+                strata=tuple(
+                    Stratum(s["risk"], Fraction(s["rate"])) for s in design["strata"]
+                ),
+                cases=tuple(
+                    Case(**dict(c, challenge=Challenge(c["challenge"])))
+                    for c in design["cases"]
+                ),
+                maximum_false_acceptance=Fraction(design["maximum_false_acceptance"]),
+                confidence=Fraction(design["confidence"]),
+            )
+            decisions = [Decision(**row) for row in report["decisions"]]
+            record = cls(body["custodian"], body["producer"], evaluate(plan, decisions))
+        except (TypeError, KeyError, ValueError) as error:
+            raise ValueError("Invalid calibration report") from error
+        if data != record.encode():
+            raise ValueError("Noncanonical or altered calibration report")
+        return record
+
+
+class DrillKind(StrEnum):
+    RECOVERY = "recovery"
+    DENIAL = "denial"
+
+
+DRILL_CHECKS = {
+    DrillKind.RECOVERY: ("no_duplicate_dispatch", "outstanding_cost_retained"),
+    DrillKind.DENIAL: ("outside_scope_held", "over_limit_held"),
+}
+
+
+@dataclass(frozen=True)
+class Drill:
+    """Retained outcome of an unattended recovery or denial rehearsal."""
+
+    kind: DrillKind
+    scope_id: str
+    policy_version: str
+    operator: str
+    checks: tuple[tuple[str, bool], ...]
+
+    def __post_init__(self) -> None:
+        for value in (self.scope_id, self.policy_version, self.operator):
+            _label(value)
+        if tuple(name for name, _ in self.checks) != DRILL_CHECKS[self.kind] or any(
+            type(result) is not bool for _, result in self.checks
+        ):
+            raise ValueError("Expected one result for every required check")
+
+    @property
+    def passed(self) -> bool:
+        return all(result for _, result in self.checks)
+
+    def encode(self) -> bytes:
+        return _encode(["synthetic-drill-v1", asdict(self)])
+
+    @property
+    def digest(self) -> str:
+        return hashlib.sha256(self.encode()).hexdigest()
+
+    @classmethod
+    def decode(cls, data: bytes, expected_digest: str) -> "Drill":
+        try:
+            body = _canonical(data, expected_digest, "synthetic-drill-v1")
+            body["kind"] = DrillKind(body["kind"])
+            body["checks"] = tuple((name, ok) for name, ok in body["checks"])
+            record = cls(**body)
+        except (TypeError, KeyError, ValueError) as error:
+            raise ValueError("Invalid drill report") from error
+        if data != record.encode():
+            raise ValueError("Noncanonical drill report")
+        return record
