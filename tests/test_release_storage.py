@@ -1,6 +1,6 @@
 """One disposable export. No Cloud Storage client or credentials."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -10,51 +10,10 @@ from prima_cell_kg.export import export_release, restore_release
 from prima_cell_kg.release_storage import ObjectPin, archive, fetch, verify_object
 from prima_cell_kg.schema import Database
 from tests import test_export, test_snapshot
+from tests.fixture_storage import Store
 
 empty_db = test_export.empty_db
 graph = test_snapshot.graph
-
-
-@dataclass
-class Store:
-    name: str = "example-archive"
-    lost_ack: str | None = None
-    objects: dict[str, tuple[int, bytes]] = field(default_factory=dict)
-
-    def blob(self, blob_name: str) -> "Handle":
-        return Handle(self, blob_name)
-
-    def get_blob(self, blob_name: str) -> "Handle | None":
-        if blob_name not in self.objects:
-            return None
-        generation, data = self.objects[blob_name]
-        return Handle(self, blob_name, generation, len(data))
-
-
-@dataclass
-class Handle:
-    store: Store
-    name: str
-    generation: int | None = None
-    size: int | None = None
-
-    def upload_from_string(
-        self, data: bytes, *, if_generation_match: int, content_type: str
-    ) -> None:
-        assert if_generation_match == 0
-        if self.name in self.store.objects:
-            raise ValueError("occupied")
-        self.generation = len(self.store.objects) + 10
-        self.store.objects[self.name] = self.generation, data
-        if self.store.lost_ack == self.name.rsplit("/", 1)[-1]:
-            raise TimeoutError("unconfirmed write")
-
-    def download_as_bytes(
-        self, *, if_generation_match: int, raw_download: bool
-    ) -> bytes:
-        generation, data = self.store.objects[self.name]
-        assert raw_download and if_generation_match == generation
-        return data
 
 
 @pytest.mark.postgres
@@ -129,6 +88,23 @@ def test_archived_restore(graph: Database, tmp_path: Path) -> None:
 
     parent = receipt.objects[-2]
     assert parent.name.endswith("/release.json")
+    racing = Store(objects=store.objects.copy(), swap_after_head=parent.name)
+    interrupted_root = tmp_path / "mid-read"
+    interrupted_root.mkdir()
+    with pytest.raises(ValueError, match="changed"):
+        fetch(
+            racing,
+            receipt,
+            interrupted_root,
+            bucket=store.name,
+            prefix="closed/",
+            manifest_sha256=result.manifest_sha256,
+        )
+    generation, data = store.objects[parent.name]
+    assert racing.objects[parent.name] == (generation + 1, data)
+    assert racing.rejected == [(parent.name, parent.generation, generation + 1)]
+    assert not list(interrupted_root.rglob("manifest.json"))
+
     generation, data = store.objects.pop(parent.name)
     with pytest.raises(ValueError, match="Missing"):
         verify(parent)
@@ -148,6 +124,7 @@ def test_archived_restore(graph: Database, tmp_path: Path) -> None:
                 manifest_sha256=result.manifest_sha256,
             )
         assert not list(damaged.rglob("manifest.json"))
+        assert not reader.rejected
 
     for filename in ("release.json", "manifest.json"):
         interrupted = Store(lost_ack=filename)
