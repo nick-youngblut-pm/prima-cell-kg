@@ -904,25 +904,39 @@ def test_publication_and_recovery(
         ),
     )
 
-    def unattended(retained: tuple[bytes, ...] = reports) -> int:
-        return publish(publisher, second, automatic, both, retained)
+    # Every refusal precedes the restore, so one unused target serves them all.
+    with _closed_database() as unused:
 
-    for outcome in outcomes:
-        with pytest.raises(errors.RaiseException, match="calibration"):
-            unattended()
-        record_calibration(owner, *outcome)
-    selected, calibration = outcomes[0]
-    refuse_unverified_reports(
-        owner, unattended, selected, calibration, rehearsed[selected][1], reports
-    )
+        def attempt_with(retained: tuple[bytes, ...]) -> int:
+            return promote(
+                publisher,
+                automatic.request,
+                directory=second.directory,
+                target=unused,
+                validation=automatic,
+                records=both,
+                reports=retained,
+            )
+
+        for outcome in outcomes:
+            with pytest.raises(errors.RaiseException, match="calibration"):
+                attempt_with(reports)
+            record_calibration(owner, *outcome)
+        selected, calibration = outcomes[0]
+        refuse_unverified_reports(
+            owner, attempt_with, selected, calibration, rehearsed[selected][1], reports
+        )
     assert owner.execute(active).fetchall() == [(1, "one")]
+    # Accounting evidence is good for one minute. Renew it before the slow checks.
+    for selected in scopes:
+        confirm(graph, selected, key)
     with pytest.raises(errors.RaiseException, match="Stale"):
         publisher.execute(
             "SELECT rehearsal.record(%s,%s,now()+interval '1 hour')",
             (manual.request.digest, manual.digest),
         )
     with pytest.raises(ValueError, match="checksum"):
-        publish(publisher, first, automatic, both)
+        publish(publisher, first, automatic, both, reports)
     check_deadlines(graph, publisher, automatic, scopes)
     # Fail as late as commit. The first pointer must still be readable.
     owner.execute("""
@@ -932,7 +946,7 @@ def test_publication_and_recovery(
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION rehearsal.interrupt()
     """)
     with pytest.raises(errors.RaiseException, match="interrupted"):
-        unattended()
+        publish(publisher, second, automatic, both, reports)
     assert owner.execute(active).fetchall() == [(1, "one")]
     owner.execute("DROP TRIGGER interrupt ON rehearsal.history")
     with (
