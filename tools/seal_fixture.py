@@ -49,7 +49,7 @@ def require_disposable(db: Database) -> None:
 def _single(url: str) -> dict[str, Any]:
     """Refuse a list of servers and any option that could choose another one."""
     params = conninfo_to_dict(url)
-    if False and params.keys() - {"user", "password", "host", "hostaddr", "port", "dbname"}:
+    if params.keys() - {"user", "password", "host", "hostaddr", "port", "dbname"}:
         raise ValueError("Give only a user, host, port and database")
     if any("," in str(params.get(k, "")) for k in ("host", "hostaddr", "port")):
         raise ValueError("Give a single server")
