@@ -1,0 +1,27 @@
+# Copy outside the checkout as <run-id>.toml. Approval binds every value.
+run_id = "" # lowercase letters, digits and hyphens, never reused
+objective = ""
+inputs = [""] # SHA-256 digests of the approved inputs
+revision = "" # reviewed commit
+policy = "" # policy version recorded with the approval
+session = "" # new random UUID for this run's model reservation
+model = ""
+main_cap = 0 # provider-enforced tokens for the main session
+delegate_caps = []
+session_seconds = 0 # must cover every job, its queue time and later recovery
+acceptance_seconds = 0 # longest delay from reservation to submission
+data_class = "synthetic"
+recipe = "sha256:" # from the conversion record
+squashfs = "sha256:"
+
+# Keep exactly one of the two sections.
+[slurm]
+max_seconds = 0 # per phase, from acceptance: queue + 300 + kill grace
+max_attempts = 1
+
+[batch]
+slurm_run = "" # run ID with both verified Slurm phases
+slurm_job_id = "" # its finished second-phase job
+max_seconds = 0 # through the last billable second, including startup
+micros_per_second = 0 # all-in upper rate for the pinned machine type
+fixed_micros = 0

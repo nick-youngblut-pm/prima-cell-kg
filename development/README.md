@@ -458,12 +458,18 @@ Keep deployment on hold for real identity, network, denial, accounting and
 operator evidence. No unattended authorization is granted.
 
 Batch limits are proposals only. The [handoff tool](../tools/batch_handoff.py)
-requires a runtime worker outside the plan's accounts. It rejects the
-proposed `batch_pull` reader as a worker. No image access is established
-for that separate runtime identity. Keep Batch closed pending a separately
-approved and tested identity arrangement for pulling the pinned image.
-Also verify submitter, job and account-use grants, logging, staging paths,
-denials and accounting before use.
+accepts only `batch_pull` as the job's worker, because that identity can read
+the registry. It rejects every other account. Grant it repository read, Batch
+agent reporting and log writing, nothing else. The job has no external IP.
+Its subnetwork needs private Google access, a default route to the internet
+gateway and permitted egress to reach the registry and the Batch, logging and
+storage APIs. It needs no address translation. Keep Batch closed until submitter,
+job and account-use grants, denials and accounting are verified.
+
+`checkpoint_bucket` holds only run checkpoints. The broker uses the accountant
+identity for it, since it also holds that database session. Give no other
+workload access. `development_project_number` in the owner pin proves who owns
+that globally named bucket.
 
 Release export and restoration checks also require separate approval.
 Keep publication closed until an isolated exporter has verified access to

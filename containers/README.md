@@ -1,13 +1,37 @@
-# Development container and recovery rehearsal
+# Development container and recovery probe
 
-This is an offline design for a synthetic CPU probe. No submitter, site
-configuration or spending authority ships here. From the repository root,
-`uv run --locked pytest tests/test_container.py` checks the request and
-exercises byte comparisons and checkpoint recovery with temporary files.
-These checks cannot establish image availability, scheduler behavior,
-mount isolation, hardware access, billing or preemption safety.
+One synthetic CPU probe runs in two phases on Slurm and once on Google Cloud
+Batch. Rehearse it offline first. The [live path](#run-the-authorized-probe)
+needs the owner's approval of the exact scope in the protected ledger. No site
+configuration or spending authority ships here.
+
+**Offline rehearsal.** From the repository root, run
+`uv run --locked pytest tests/test_container.py tests/test_live.py`. It goes
+through both backends in the documented order with a fake scheduler and
+service, including lost acknowledgements. It cannot establish image
+availability, scheduler behavior, mount isolation, hardware access, billing
+or preemption safety.
 
 ## Prepare a private image pair
+
+An owner authorizes each step below as provisioning, outside any scheduled
+run. A schedule refuses compute until the SquashFS digest exists, so it cannot
+reserve the conversion itself. Use a new restricted record directory.
+
+```sh
+tool="uv run --locked python -m tools.image --project $PROJECT --settings $SETTINGS --owner-pin $PIN --records $RECORDS"
+$tool build --revision "$(git rev-parse HEAD)" # prints the pushed digest
+$tool resolve --pushed "$PUSHED"               # prints the platform digest
+$tool convert                                  # prints the image record
+```
+
+Before the first build, set `image_sha256` in the private settings to 64
+zeros. After `resolve`, set it to the printed platform digest and have the
+owner approve the full reference. `build` submits one Cloud Build of a clean
+commit and refuses to start twice from the same records. `resolve` accepts an
+OCI or Docker index and selects its linux/amd64 child. `convert` needs enroot
+and no local container daemon. It uses a fresh cache, compares every layer with
+the approved manifest and writes the recipe that `provenance.py` verifies.
 
 1. After separate approval, build once with Google Cloud Build using a
    clean, reviewed checkout and the root Dockerfile. Target Linux amd64. The base pin is the
@@ -48,8 +72,10 @@ mount isolation, hardware access, billing or preemption safety.
 An infrastructure owner must verify the development target, transfers,
 allocation, account and non-preemptible QoS against current associations
 and policy. Pin them outside the checkout. Verify Slurm, Pyxis, Enroot and
-worker architecture compatibility. Confirm the job comment survives in
-both queue and historical records. Stop if any prerequisite is unknown.
+worker architecture compatibility. Confirm that both the queue and
+historical accounting can be searched by job name. Accounting need not store
+comments and the queue forgets finished jobs within minutes, so the unique job
+name carries the attempt ID. Stop if any prerequisite is unknown.
 
 Use approved persistent storage visible to workers, with restricted access,
 quota, retention and cleanup rules. Keep images read-only. Precreate a
@@ -58,8 +84,9 @@ subdirectory writable by the worker identity. Verify ownership and reject
 symlinks or shared writers. Keep checkpoints and results across allocation
 loss. Never mount the repository, home, logs or credentials.
 
-[slurm.toml](slurm.toml) lists argument vectors for a future batch allocation
-and one Pyxis step inside it. All angle brackets require private bindings.
+[slurm.toml](slurm.toml) lists the argument vectors for one batch allocation
+and one Pyxis step inside it. The submitter binds all angle brackets from
+[private settings](live.example.toml) and refuses anything unusual.
 Use verified absolute executable and storage paths. Reject option, shell,
 mount delimiter and Slurm filename substitutions in bindings. Start with a
 clean submission environment. Audit scheduler variables, site plugins,
@@ -82,16 +109,21 @@ Disable automatic retries and confirm site policy enforces the bounds.
   Check authority, lease, scope, expiry, remaining budget and concurrency.
 - In that store, reserve each requested count times maximum wall hours
   against every applicable limit. Require confirmation before dispatch.
-  The example needs at least 1/12 CPU-hour and zero GPU-hours per
-  attempt. Round up for allocation granularity, enforced overruns and billing
-  rules. Hold if exposure is unbounded or any control is unverified.
+  Charge allocated rather than requested CPUs, for the time limit plus the
+  time the scheduler takes to end a job. Set both explicitly as
+  `allocation_cpus` and `kill_grace_seconds`. For example, a scheduler that
+  hands out two CPUs and needs 150 seconds to stop a job requires
+  2 x (300 + 150) = 900 CPU-seconds per attempt, not 300.
+  Hold if exposure is unbounded or any control is unverified.
 - Include separate model and other charges. Count settled usage and open
   commitments once. Local fixtures cannot grant authority or settle charges.
 - Keep only the reservation reference in the agent's run record. Before
   dispatch, persist the run ID, unique attempt ID, request, code, image pair,
   effective mount plan and next action. Recheck the lease, authority and
   confirmed reservation at dispatch. Only a separately authorized holder may
-  submit. Put the attempt ID in the comment and save the job ID immediately.
+  submit. Put the attempt ID in the job name and save the job ID immediately.
+  The request carries an absolute deadline, so a late or queued job can never
+  run past the reservation.
 
 ## Recover without duplicate work
 
@@ -99,7 +131,9 @@ Disable automatic retries and confirm site policy enforces the bounds.
    attempt and job IDs against queue, history, restricted logs and staged
    artifacts. Reconnect to active work and reuse verified results. Hold
    missing, conflicting or ambiguous outcomes. Never infer cancellation
-   from an empty queue.
+   from an empty queue. The inspector treats an empty search as unknown until
+   the job's deadline has passed. Even then only the accountant's verified
+   cancellation releases the attempt.
 2. Record backend, job identity, actual mounts, terminal state, exit status,
    runtime, log references and result hashes privately. Reconcile allocated
    CPUs and GPUs and elapsed time with independent Slurm accounting. Retain
@@ -115,3 +149,49 @@ Disable automatic retries and confirm site policy enforces the bounds.
    uninterrupted result on workers for the actual workload. Test lost
    acknowledgements and delayed accounting too. Keep preemption disabled
    until those checks pass. No rehearsal grants production clearance.
+
+## Run the authorized probe
+
+**Stop without a current approval for this exact scope.** A passing rehearsal,
+a schedule or this page grants nothing. Copy
+[live.example.toml](live.example.toml) and one
+[run.example.toml](run.example.toml) per run outside the checkout. Install the
+cloud clients with `uv sync --locked --extra compute`. The process holds the
+accountant session and the checkpoint bucket, so never run it as the agent's
+own identity.
+
+```sh
+live="uv run --locked --extra compute python -m tools.live --config $CONFIG --project $PROJECT"
+$live --run-id "$RUN" scope          # offline, prints what the owner approves
+$live --run-id "$RUN" start          # creates the checkpoint, reserves the session
+$live --run-id "$RUN" submit write   # reconciles first, submits at most once
+$live --run-id "$RUN" inspect        # reconnects after any interruption
+$live --run-id "$RUN" settle write   # prints the accountant's receipt arguments
+```
+
+Every action takes the lease, does one thing and returns the lease. A session
+that died keeps it for at most `lease_seconds`. Any `Hold` means stop and
+inspect. Never repeat a submission by hand.
+
+1. **Approve the Slurm scope.** The approver records the printed scope ID,
+   policy, expiry and route limits. The route owners write
+   `<run-id>.meters.toml` with `scope_id` and, under `[routes.slurm]`,
+   `[routes.batch]` and `[routes.model]`, the times `observed_at` and
+   `enforced_until`. Refresh it within the approved maximum age.
+2. **Run both phases.** `submit write`, `inspect` until it succeeded, then
+   `submit resume` and `inspect` again. Each phase has its own reservation.
+3. **Settle Slurm.** `settle` reads final usage from `sacct` and prints
+   `observed_at` in Unix seconds. The accountant
+   checks it and calls `authority.settle`. Inspect once more, then settle the
+   model session last.
+4. **Approve a second scope for Batch.** Its request names the finished
+   second-phase job, so it cannot exist earlier. Use a new run ID and session.
+   Lower its limits by what the first scope spent or still holds.
+5. **Run Batch** with `start`, `submit probe`, `inspect` and `settle probe`.
+   Settlement needs the final priced usage and billing, which must agree
+   exactly.
+
+**Recovery needs an open session.** Every inspection checks the original model
+reservation. It must still be unsettled, and `session_seconds` must not have
+passed. Allow for the queue, both phases and a later recovery. After it expires
+the accountant reconciles outside this tool.

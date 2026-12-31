@@ -23,8 +23,8 @@ def test_cpu_request_and_image_command() -> None:
     # Exact option sets exclude extra mounts, inherited exports, partition and GPUs.
     assert sorted(request["sbatch"]) == sorted(
         [
-            "--account=<verified-account>",
-            "--qos=<verified-nonpreemptible-qos>",
+            "--account=<account>",
+            "--qos=<qos>",
             "--nodes=1",
             "--ntasks=1",
             "--cpus-per-task=1",
@@ -32,10 +32,11 @@ def test_cpu_request_and_image_command() -> None:
             "--mem=512M",
             "--no-requeue",
             "--export=NIL",
-            "--comment=<persisted-attempt-id>",
-            "--chdir=<restricted-attempt-dir>",
-            "--output=<restricted-attempt-dir>/job-%j.out",
-            "--error=<restricted-attempt-dir>/job-%j.err",
+            "--job-name=<attempt-name>",
+            "--deadline=<deadline-utc>",
+            "--chdir=<attempt-dir>",
+            "--output=<attempt-dir>/job-%j.out",
+            "--error=<attempt-dir>/job-%j.err",
         ]
     )
     dockerfile = (ROOT / "Dockerfile").read_text()
@@ -49,12 +50,12 @@ def test_cpu_request_and_image_command() -> None:
     assert dockerfile.splitlines()[-1] == "CMD " + json.dumps(command)
     assert request["srun"] == [
         "--export=NONE",
-        "--container-image=<verified-absolute-squashfs-path>",
+        "--container-image=<squashfs-path>",
         "--container-readonly",
         "--no-container-mount-home",
         "--no-container-remap-root",
         "--no-container-entrypoint",
-        "--container-mounts=<restricted-attempt-dir>/probe:/work:rw",
+        "--container-mounts=<attempt-dir>/probe:/work:rw",
         "--container-workdir=/work",
         *command,
     ]

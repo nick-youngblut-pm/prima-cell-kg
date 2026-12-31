@@ -73,6 +73,7 @@ def pin(tmp_path: Path) -> Path:
         "v2",
     ):
         text = text.replace('""', f'"{value}"', 1)
+    text = text.replace("project_number = 0", "project_number = 42")
     path.write_text(text)
     return path
 
@@ -149,17 +150,32 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         result["gar"]["image"], "sha256:" + "c" * 64, "sha256:" + "b" * 64
     )
     assert image.matches_target(PROJECT, result["region"])
-    # The recovery planner requires a separate worker. No live pull path yet.
-    with pytest.raises(ValueError, match="dedicated worker"):
-        plan_probe(
-            result,
-            owner_project=PROJECT,
-            worker=result["service_accounts"]["batch_pull"],
-            approved_reference=image.reference,
-            conversion=image,
-            slurm_job_id="123",
-            maximum_usd_micros=1,
-        )
+    assert result["project_number"] == 42
+    assert result["batch"] == {
+        "subnetwork": f"projects/{PROJECT}/regions/test-region"
+        "/subnetworks/test-batch-subnetwork",
+        "machine_type": "test-batch-machine-type",
+        "worker": "batch_pull",
+    }
+    # Only the identity that can read the registry may run the Batch job.
+    for duty, account in result["service_accounts"].items():
+
+        def propose(worker: str = account) -> str:
+            return plan_probe(
+                result,
+                owner_project=PROJECT,
+                worker=worker,
+                approved_reference=image.reference,
+                conversion=image,
+                slurm_job_id="123",
+                maximum_usd_micros=1,
+            ).worker
+
+        if duty == "batch_pull":
+            assert propose() == account
+        else:
+            with pytest.raises(ValueError, match="registry reader"):
+                propose()
     database = result["sql"]
     assert database["administrator"] == f"test-admin@{PROJECT}.iam"
     assert database["roles"] == tomllib.loads(pin.read_text())["roles"]
@@ -194,6 +210,12 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
             "if_generation_match": 0,
             "retention_seconds": 10,
             "retention_lock": "pending separate approval",
+        },
+        "checkpoint": {
+            "bucket": "test-checkpoint-bucket",
+            "object_prefix": "checkpoints/",
+            "create": "accountant",
+            "get": ["accountant"],
         },
     }
     for channel, unit in (

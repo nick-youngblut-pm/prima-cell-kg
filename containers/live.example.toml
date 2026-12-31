@@ -1,0 +1,16 @@
+# Copy outside the checkout. One file per deployment, shared by every session.
+settings = "" # filled copy of development/environment.example.toml
+owner_pin = "" # controlled by the infrastructure owner
+runs = "" # restricted directory with <run-id>.toml and <run-id>.meters.toml
+accounting = "" # connection string of the keyless accountant session, no password
+writers = ["manual", "scheduled"] # sessions that may hold the lease
+lease_seconds = 300
+
+[slurm]
+bin = "/usr/bin" # absolute directory of sbatch, srun, squeue and sacct
+account = ""
+qos = "" # verified as not preemptible
+allocation_cpus = 0 # CPUs allocated to a one-CPU request, 2 for whole cores
+kill_grace_seconds = 0 # KillWait + OverTimeLimit + time between limit checks
+attempts = "" # restricted directory visible to workers
+squashfs = "" # absolute path of the converted image

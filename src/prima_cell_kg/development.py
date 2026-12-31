@@ -105,6 +105,7 @@ def development_plan(
             pin,
             {
                 "development_project",
+                "development_project_number",
                 "iam_marker",
                 "administrator",
                 "allow_postgres_creator",
@@ -118,6 +119,7 @@ def development_plan(
     except ValueError:
         raise ValueError("Invalid private development configuration") from None
     project = _name(pin["development_project"], _PROJECT)
+    project_number = _limit(pin["development_project_number"])
     if pin["iam_marker"] not in ("", "cloudsqliamserviceaccount"):
         raise ValueError("Unsupported IAM marker")
     allow_creator = pin["allow_postgres_creator"]
@@ -133,11 +135,14 @@ def development_plan(
         "region",
         "worker_region",
         "network",
+        "batch_subnetwork",
+        "batch_machine_type",
         "instance",
         "staging_bucket",
         "staging_prefix",
         "release_prefix",
         "release_bucket",
+        "checkpoint_bucket",
         "registry",
         "image",
         "managed_credential_name",
@@ -161,7 +166,8 @@ def development_plan(
         _limit(config[key])
     if config["retention_seconds"] > 3_155_760_000:
         raise ValueError("Retention exceeds storage limit")
-    if config["staging_bucket"] == config["release_bucket"]:
+    buckets = ("staging_bucket", "release_bucket", "checkpoint_bucket")
+    if len({config[key] for key in buckets}) != len(buckets):
         raise ValueError("Separate buckets required")
     databases = _distinct(
         config["databases"], {"private", *_READERS}, r"[a-z][a-z0-9_]{0,62}"
@@ -209,10 +215,17 @@ def development_plan(
     return {
         "environment": "development",
         "project": project,
+        "project_number": project_number,
         "project_flag": f"--project={project}",
         "region": region,
         "worker_region": config["worker_region"],
         "network": f"projects/{project}/global/networks/{config['network']}",
+        "batch": {
+            "subnetwork": f"projects/{project}/regions/{region}"
+            f"/subnetworks/{config['batch_subnetwork']}",
+            "machine_type": config["batch_machine_type"],
+            "worker": "batch_pull",
+        },
         "registry": repository,
         "gar": {
             "format": "DOCKER",
@@ -273,6 +286,13 @@ def development_plan(
                 "if_generation_match": 0,
                 "retention_seconds": config["retention_seconds"],
                 "retention_lock": "pending separate approval",
+            },
+            # The broker holds the accountant session and is the only client.
+            "checkpoint": {
+                "bucket": config["checkpoint_bucket"],
+                "object_prefix": "checkpoints/",
+                "create": "accountant",
+                "get": ["accountant"],
             },
         },
         "max_parallel_jobs": config["max_parallel_jobs"],

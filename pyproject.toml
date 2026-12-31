@@ -16,6 +16,14 @@ dependencies = [
     "sqlalchemy>=2.1.10,<3",
 ]
 
+[project.optional-dependencies]
+# Only the trusted broker process needs the cloud clients.
+compute = [
+    "google-cloud-batch>=0.17,<1",
+    "google-cloud-logging>=3.11,<4",
+    "google-cloud-storage>=3,<4",
+]
+
 [dependency-groups]
 dev = ["mypy>=1.15,<2", "pytest>=8.3,<10", "ruff>=0.11,<1"]
 

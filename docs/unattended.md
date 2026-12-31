@@ -127,6 +127,12 @@ checks at any later action.
 
 On a hold, preserve the object and all receipts for independent reconciliation.
 A write may have committed even if the response was lost. Never clear a marker
-or retry a job automatically. Interrupted preparation, cancellation and lease
-takeover need separate resolution. This method supplies no cloud credentials,
-provider collection, lease service, submission fence or dispatch operation.
+or retry a job automatically. Interrupted preparation and cancellation need
+separate resolution. This method supplies no cloud credentials, provider
+collection, lease or dispatch. The [broker](checkpoint-storage.md#broker) adds
+those for the [authorized probe](../containers/README.md#run-the-authorized-probe).
+
+**Order across backends.** The Batch request names the finished Slurm job, so
+one schedule cannot hold both. Finish and settle the Slurm scope, then approve
+a new scope, run ID and model session for Batch. Recovery in a fresh session
+works only while that run's original model reservation is open and unexpired.

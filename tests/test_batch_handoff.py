@@ -47,7 +47,14 @@ def development(registry: str = "test-registry", digest: str = OCI) -> dict[str,
             "image": f"{repository}/probe@{digest}",
         },
         "network": f"projects/{PROJECT}/global/networks/test-network",
-        "service_accounts": {"reader": WORKER.replace("worker", "reader")},
+        "batch": {
+            "subnetwork": f"projects/{PROJECT}/regions/{REGION}/subnetworks/test-subnet",
+            "machine_type": "test-machine",
+        },
+        "service_accounts": {
+            "reader": WORKER.replace("worker", "reader"),
+            "batch_pull": WORKER,
+        },
         "proposed_routes": {"batch": {"unit": "usd_micros", "ceiling": 100}},
     }
 
@@ -58,7 +65,7 @@ def plan(**changes: Any) -> Probe:
     fields: dict[str, Any] = {
         "development": target,
         "owner_project": PROJECT,
-        "worker": WORKER,
+        "worker": target["service_accounts"]["batch_pull"],
         "approved_reference": reference,
         "conversion": ContainerImage(reference, "sha256:" + "c" * 64, SQUASHFS),
         "slurm_job_id": "123",
@@ -150,7 +157,12 @@ def test_lost_ack_and_delayed_billing() -> None:
         {"development": development() | {"environment": "production"}},
         {"development": development() | {"region": ""}},
         {"development": development() | {"network": "other-network"}},
+        {
+            "development": development()
+            | {"batch": {"subnetwork": "other", "machine_type": "test-machine"}}
+        },
         {"worker": WORKER.replace("worker", "reader")},
+        {"worker": WORKER.replace("worker", "second")},
         {"worker": WORKER.replace(PROJECT, "other-project")},
         {"approved_reference": JOB.image.replace(OCI, SQUASHFS)},
         {"approved_reference": JOB.image.replace("probe@", "other@")},
@@ -263,9 +275,9 @@ def test_running_cannot_return_to_pending() -> None:
         )
 
 
-def test_v1_request_digest() -> None:
+def test_v2_request_digest() -> None:
     assert PROBE.request_digest == (
-        "8af1baebce05b942827c6f9ac6872ccee09b87415ba32ed2b7ab06743d7c0454"
+        "c02deb70a3658f3d85ed16b4641c832e1e0f6a2411a2b9b326b764581186cc6b"
     )
 
 
@@ -277,7 +289,14 @@ def test_v1_request_digest() -> None:
             | {"network": f"projects/{PROJECT}/global/networks/other-network"}
         ),
         plan(development=development(registry="other-registry")),
-        plan(worker=WORKER.replace("worker", "second")),
+        plan(
+            development=development()
+            | {"service_accounts": {"batch_pull": WORKER.replace("worker", "second")}}
+        ),
+        plan(
+            development=development()
+            | {"batch": development()["batch"] | {"machine_type": "other-machine"}}
+        ),
         plan(conversion=replace(PROBE.container, recipe="sha256:" + "d" * 64)),
         plan(conversion=replace(PROBE.container, squashfs="sha256:" + "e" * 64)),
         plan(

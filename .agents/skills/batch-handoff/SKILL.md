@@ -1,19 +1,35 @@
 ---
 name: batch-handoff
-description: Rehearse a synthetic Google Cloud Batch submission and inspect a saved attempt offline, including lost acknowledgement and delayed billing.
+description: Rehearse a synthetic Google Cloud Batch submission offline, or submit and inspect the one authorized probe job, including lost acknowledgement and delayed billing.
 ---
 
 # Batch handoff
 
-**Offline only.** Follow the [shared instructions](../../../AGENTS.md) and
+**Offline unless the owner approved the exact scope.** Follow the
+[shared instructions](../../../AGENTS.md) and
 [compute and recovery rules](../graph-research/SKILL.md#compute-and-recovery).
 Keep normal development compute on Slurm. Start with the locked
 environment or the required cache already available. From the repository
 root, run `uv run --offline --locked pytest tests/test_batch_handoff.py`.
 The [tool](../../../tools/batch_handoff.py) compares normalized records in
 memory. One test reloads synthetic files after the writer exits.
-The tool has no provider client, durable store, submission or settlement
-capability. Stop at a proposal for any live action.
+That tool has no provider client, durable store, submission or settlement
+capability. Without a current approval, stop at a proposal.
+
+## Submit or resume the authorized probe
+
+Require the approved scope in the protected ledger, private configuration
+outside the checkout and a passing offline rehearsal. Then follow the
+[ordered live steps](../../../containers/README.md#run-the-authorized-probe).
+
+- **Submit** with `tools.live ... submit probe`. The broker takes the lease,
+  saves the UUID and intended job ID, reserves the maximum and only then sends
+  one request without retries.
+- **Resume in a fresh session** with `tools.live ... --run-id <run-id> inspect`.
+  It needs only the run ID and private configuration. It never submits.
+- **Settle** by giving the printed arguments to the independent accountant.
+- On any `Hold`, stop and report it. A disabled Batch service is the owner's
+  decision. Never enable it. The rules below apply to both paths.
 
 ## Prepare one submission
 
@@ -23,11 +39,11 @@ capability. Stop at a proposal for any live action.
    limits before any future test, including a smoke test.
 2. Pass the verified `development_plan` result to `plan_probe`. Use the
    owner's independent project pin. Verify the explicit client and resource
-   projects, region, registry and private network on every operation. Use
-   a separately approved short-lived worker identity with only the access
-   needed for the probe image, isolated work volume and restricted logging.
-   Verify effective permissions, including denial of submission, account
-   administration, graph and release access. A distinct name proves no grant.
+   projects, region, registry and private network on every operation. Only
+   the plan's `batch_pull` identity can read the registry, so it is the only
+   accepted worker. Limit it to that read, Batch agent reporting and log
+   writing. Verify effective permissions, including denial of submission,
+   account administration, graph and release access.
 3. Require a verified Linux amd64 conversion. Pass the independently
    approved full Google Artifact Registry (GAR) platform reference as
    `approved_reference` and the [verified conversion](../../../containers/README.md)
@@ -112,8 +128,8 @@ capability. Stop at a proposal for any live action.
 
 ## Pending deployment proof
 
-Require a separately reviewed provider adapter, protected accounting and
-durable fenced broker. Under separate approval, demonstrate one submission,
+The provider adapter and durable broker are tested with fakes only. Under
+separate approval, demonstrate one submission,
 end the initiating session, then recover by run ID in a fresh invocation
 without chat history or access to other repositories. Retain private audit
 evidence of identity, one submission, output parity and final charges.

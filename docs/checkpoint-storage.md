@@ -43,10 +43,29 @@ balances, approvals, ownership or time.
 
 Run `uv run --locked pytest tests/test_checkpoint_storage.py` for the
 synthetic transport, fresh-process readback and lost acknowledgement cases.
-The tests use no cloud identity or live scheduler. This is a persistence
-component only. A deployment still needs restricted identities, a protected
-clock, independently verified receipts and a broker that serializes lease
-takeover with job acceptance. Every submitting path must persist intent
-before dispatch and fence stale holders at acceptance. A generation check
-alone cannot do that. Keep live execution disabled until separately approved
-and demonstrated.
+The tests use no cloud identity or live scheduler. A deployment still needs
+restricted identities and independently verified receipts. Keep live
+execution disabled until separately approved and demonstrated.
+
+## Broker
+
+[JournalStore](../src/prima_cell_kg/broker.py) runs the same state machine as
+the in-memory rehearsal on this journal. It alone may write the object.
+
+- A lease has one holder, a random fencing token and an expiry of at most
+  five minutes. A holder can renew or release it. Others wait for the expiry.
+- A generation check alone cannot fence a submission. The broker therefore
+  also holds an exclusive lock on the accountant's database session, from the
+  last lease check until the scheduler has answered. Acquiring a lease needs
+  the same lock. The database also supplies the time.
+- It saves the attempt, reserves its maximum and saves again before it submits
+  once. A missing answer leaves the attempt unknown. Later sessions look for
+  that exact attempt and never submit it again.
+- A crash during an inspection or a reservation leaves a marker. That needs
+  independent resolution. No command clears it.
+
+Open the bucket with [open_bucket](../src/prima_cell_kg/cloud_storage.py). It
+requires the project ID and number from the owner pin and checks who owns the
+bucket and that it is private before returning a handle. It ignores the active
+gcloud project. Test with `uv run --locked pytest tests/test_broker.py
+tests/test_cloud_storage.py`.

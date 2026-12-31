@@ -32,7 +32,9 @@ for container jobs. Keep the full private Google Artifact Registry reference,
 platform digest, conversion recipe digest and SquashFS digest together. Verify
 Batch uses the same pinned reference on submission and recovery.
 Rehearse the [Batch handoff](../batch-handoff/SKILL.md) offline with
-synthetic records. The tool cannot submit jobs or settle charges.
+synthetic records. Submit or resume the probe only through the
+[authorized live path](../../../containers/README.md#run-the-authorized-probe)
+after the owner approved its exact scope.
 
 Before dispatch, have the independent accountant use
 [protected accounting](../../../docs/authority.md) to check limits against
@@ -43,7 +45,7 @@ Bound resources and wall time.
 - Acquire an expiring single-writer lease through the trusted broker.
   The broker must condition [checkpoint writes](../../../docs/checkpoint-storage.md)
   on storage generation and reject stale holders at dispatch.
-- Persist a unique attempt token first. Include it in Slurm job metadata and
+- Persist a unique attempt token first. Use it as the Slurm job name and
   save the assigned ID on receipt. For a separate Google Cloud Batch recovery
   test, save the intended job ID before submission.
 - After interruption or lost acknowledgement, reconcile tokens and IDs with

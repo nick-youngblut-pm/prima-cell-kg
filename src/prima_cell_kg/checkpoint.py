@@ -1,13 +1,14 @@
 """Offline checkpoint primitives for one run per approved scope.
 
 The caller chooses work and when to retry. Only the in-memory simulation can
-accept jobs here. A deployed broker would need independently protected scope,
-accounting and dispatch identities, a server clock and restricted object storage.
+accept jobs here. The durable broker in `broker.py` reuses `StateMachine` with
+protected accounting, a server clock and restricted object storage.
 Never use a manifest, a local fixture or a recovered result as authorization.
 """
 
 import re
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from threading import Lock
@@ -525,75 +526,34 @@ class MemoryBackend:
         )
 
 
-class MemoryStore:
-    """One restricted object, shared by simulated manual and scheduled sessions.
+class StateMachine:
+    """Reconcile and dispatch for one run, shared by the simulation and the broker.
 
-    One lock models a trusted service serializing lease changes, independent
-    accounting and scheduler acceptance. Fixture setup and fault injection
-    happen outside concurrent calls. No network, persistence or live authority.
+    Subclasses supply an exclusive section, a guard that rejects stale holders,
+    a conditional write and one submission. A submission that is not positively
+    acknowledged must raise Hold and leaves the saved attempt unknown.
     """
 
-    def __init__(
-        self,
-        manifest: Manifest,
-        writers: frozenset[str],
-        clock: Callable[[], int],
-        accounting: Accounting,
-        backend: MemoryBackend,
-        max_ttl: int = 300,
-    ) -> None:
-        self._max_ttl = max_ttl
-        self._lock = Lock()
-        self._manifest = manifest
-        self._writers = writers
-        self._clock = clock
-        self._accounting = accounting
-        self._backend = backend
-        self._generation = 0
-        self._lease: Lease | None = None
-
-    def acquire(self, run_id: str, holder: str, ttl: int) -> Checkpoint:
-        with self._lock:
-            _require(
-                run_id == self._manifest.run.run_id and holder in self._writers,
-                "access denied",
-            )
-            now = self._clock()
-            _require(
-                type(ttl) is int and 0 < ttl <= self._max_ttl, "invalid lease duration"
-            )
-            _require(self._lease is None or now >= self._lease.expires_at, "busy")
-            self._lease = Lease(run_id, holder, uuid4(), now + ttl)
-            self._generation += 1
-            return Checkpoint(self._lease, self._generation, self._manifest)
-
-    def read(self, lease: Lease) -> Checkpoint:
-        with self._lock:
-            current = Checkpoint(lease, self._generation, self._manifest)
-            self._guard(current)
-            return current
+    _lock: AbstractContextManager[object]
+    _accounting: Accounting
+    _backend: Inspector
 
     def _guard(self, current: Checkpoint) -> int:
-        now = self._clock()
-        _require(
-            current.lease == self._lease
-            and current.lease.holder in self._writers
-            and current.generation == self._generation
-            and current.manifest == self._manifest
-            and now < current.lease.expires_at,
-            "stale checkpoint",
-        )
-        return now
+        """Return protected time only to the current, unexpired holder."""
+        raise NotImplementedError
 
     def _write(self, current: Checkpoint, manifest: Manifest) -> Checkpoint:
-        self._guard(current)
-        self._generation += 1
-        self._manifest = manifest
-        return Checkpoint(current.lease, self._generation, manifest)
+        raise NotImplementedError
+
+    def _submit(
+        self, manifest: Manifest, attempt: Attempt, now: int, until: int
+    ) -> str:
+        """Submit once and return the assigned ID, giving up before `until`."""
+        raise NotImplementedError
 
     def save(self, current: Checkpoint, notes: Notes) -> Checkpoint:
         with self._lock:
-            return self._write(current, replace(self._manifest, notes=notes))
+            return self._write(current, replace(current.manifest, notes=notes))
 
     def _budget(self, current: Checkpoint, manifest: Manifest) -> Exposure:
         snapshot = self._accounting.check(manifest, self._guard(current))
@@ -704,7 +664,6 @@ class MemoryStore:
             pending = Attempt(intent, intent.intended_id)
             planned = replace(manifest, attempts=(*manifest.attempts, pending))
             current = self._write(current, planned)
-            job = Observation(intent, pending.job_id or str(uuid4()), "pending")
             _require(
                 self._accounting.reservation(manifest.run, intent) == "reserved",
                 "missing reservation",
@@ -721,12 +680,88 @@ class MemoryStore:
                 current, replace(planned, last_budget=budget.balances)
             )
             # The broker serializes this acceptance instant with takeover.
-            _require(self._guard(current) < budget.valid_until, "expired authority")
-            self._backend.jobs.append(job)
-            if self._backend.lose_ack:
-                raise Hold("lost acknowledgement")
-            bound = replace(pending, job_id=job.job_id, state=job.state)
+            now = self._guard(current)
+            _require(now < budget.valid_until, "expired authority")
+            until = min(budget.valid_until, current.lease.expires_at)
+            job_id = self._submit(current.manifest, pending, now, until)
+            bound = replace(pending, job_id=job_id, state="pending")
             return self._write(
                 current,
                 replace(current.manifest, attempts=(*manifest.attempts, bound)),
             )
+
+
+class MemoryStore(StateMachine):
+    """One restricted object, shared by simulated manual and scheduled sessions.
+
+    One lock models a trusted service serializing lease changes, independent
+    accounting and scheduler acceptance. Fixture setup and fault injection
+    happen outside concurrent calls. No network, persistence or live authority.
+    """
+
+    def __init__(
+        self,
+        manifest: Manifest,
+        writers: frozenset[str],
+        clock: Callable[[], int],
+        accounting: Accounting,
+        backend: MemoryBackend,
+        max_ttl: int = 300,
+    ) -> None:
+        self._max_ttl = max_ttl
+        self._lock = Lock()
+        self._manifest = manifest
+        self._writers = writers
+        self._clock = clock
+        self._accounting = accounting
+        self._backend: MemoryBackend = backend
+        self._generation = 0
+        self._lease: Lease | None = None
+
+    def acquire(self, run_id: str, holder: str, ttl: int) -> Checkpoint:
+        with self._lock:
+            _require(
+                run_id == self._manifest.run.run_id and holder in self._writers,
+                "access denied",
+            )
+            now = self._clock()
+            _require(
+                type(ttl) is int and 0 < ttl <= self._max_ttl, "invalid lease duration"
+            )
+            _require(self._lease is None or now >= self._lease.expires_at, "busy")
+            self._lease = Lease(run_id, holder, uuid4(), now + ttl)
+            self._generation += 1
+            return Checkpoint(self._lease, self._generation, self._manifest)
+
+    def read(self, lease: Lease) -> Checkpoint:
+        with self._lock:
+            current = Checkpoint(lease, self._generation, self._manifest)
+            self._guard(current)
+            return current
+
+    def _guard(self, current: Checkpoint) -> int:
+        now = self._clock()
+        _require(
+            current.lease == self._lease
+            and current.lease.holder in self._writers
+            and current.generation == self._generation
+            and current.manifest == self._manifest
+            and now < current.lease.expires_at,
+            "stale checkpoint",
+        )
+        return now
+
+    def _write(self, current: Checkpoint, manifest: Manifest) -> Checkpoint:
+        self._guard(current)
+        self._generation += 1
+        self._manifest = manifest
+        return Checkpoint(current.lease, self._generation, manifest)
+
+    def _submit(
+        self, manifest: Manifest, attempt: Attempt, now: int, until: int
+    ) -> str:
+        job_id = attempt.job_id or str(uuid4())
+        self._backend.jobs.append(Observation(attempt.intent, job_id, "pending"))
+        if self._backend.lose_ack:
+            raise Hold("lost acknowledgement")
+        return job_id
