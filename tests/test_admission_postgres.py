@@ -4,6 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -49,7 +50,14 @@ from prima_cell_kg.schema import upgrade, verify_revision
 from tests import test_authority
 from tests.test_adapter_validation import evaluate, implementation
 from tests.test_adapter_validation_postgres import approve_rules, checkpoint
-from tests.test_admission import FIRST, PRECISION, REPORT, SECOND, staged
+from tests.test_admission import (
+    FIRST,
+    PRECISION,
+    REPORT,
+    SECOND,
+    change_rules,
+    staged,
+)
 from tests.test_evidence_review import BATCH
 from tests.test_evidence_review_postgres import Sessions
 
@@ -171,6 +179,8 @@ def seed_admission(db: Database) -> None:
         VALUES (1,1,'alpha','atlas'),(1,1,'beta','atlas'),(2,1,'corrected','atlas'),
                (2,1,'retired','atlas'),(1,1,'mention','atlas'),(3,1,'site','atlas'),
                (1,1,'beta','digest');
+        INSERT INTO kg.technical_context(stable_id,context_id,confounded,detail_count)
+        SELECT 'elsewhere',id,true,0 FROM kg.context WHERE stable_id='partial';
     """)
 
 
@@ -356,7 +366,9 @@ def _check_expiration(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> None:
     ).fetchall() == [("ineligible",)]
 
 
-def test_atomic_lifecycle(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_atomic_lifecycle(
+    graph: Sessions, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     db = graph["owner"]
     payload = staged(FIRST, SECOND)
     unsigned = prepare(graph, payload, persist=False)
@@ -387,6 +399,8 @@ def test_atomic_lifecycle(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> N
     for invalid in (
         staged(FIRST, dict(SECOND, report=dict(REPORT, cells=[1]))),
         staged(FIRST, dict(SECOND, assertion="absent")),
+        staged(FIRST, dict(SECOND, report=dict(REPORT, technical="absent"))),
+        staged(FIRST, dict(SECOND, report=dict(REPORT, technical="elsewhere"))),
     ):
         with pytest.raises(ValueError):
             project_batch(db, replace(inputs, staged=invalid))
@@ -442,10 +456,22 @@ def test_atomic_lifecycle(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> N
     """,
         (standing,),
     )
-    for _ in range(2):
-        excluded = prepare(graph, payload, rules=standing)
-        with pytest.raises(PermissionError, match="Excluded"):
-            admit(db, *excluded)
+    with monkeypatch.context() as patch:
+        patch.setattr(admission, "rules_digest", lambda: standing)
+        for _ in range(2):
+            excluded = prepare(graph, payload, rules=standing)
+            with pytest.raises(PermissionError, match="Excluded"):
+                admit(db, *excluded)
+    # The approval above names rules that are not the ones in force.
+    with pytest.raises(PermissionError, match="Admission rules differ"):
+        prepare(graph, payload, rules=standing)
+    # A process started on changed rules refuses the same reviewed attempt.
+    with monkeypatch.context() as patch:
+        change_rules(patch, tmp_path / "package")
+        patch.setattr(admission, "_IN_FORCE", admission._package_rules())
+        with pytest.raises(PermissionError, match="Admission rules differ"):
+            admit(db, *first)
+    assert cutoff(db) == 0
 
     with (
         test_authority.connect(db.info.dbname, db.info.user) as other,

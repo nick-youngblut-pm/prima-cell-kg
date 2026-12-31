@@ -4,6 +4,7 @@ import json
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
@@ -13,14 +14,18 @@ import psycopg
 import pytest
 from psycopg import errors, sql
 
-from prima_cell_kg import export
+from prima_cell_kg import export, snapshot
 from prima_cell_kg._projection import TABLES
 from prima_cell_kg.consensus import SCORING_VERSION, build_consensus
 from prima_cell_kg.context import Component, store_context
+from prima_cell_kg.development import VIEWS
+from prima_cell_kg.evidence import group_reports, load_reports
 from prima_cell_kg.export import export_release, restore_release, verify_projection
+from prima_cell_kg.release_storage import ObjectPin, archive, fetch, verify_object
 from prima_cell_kg.schema import Database, upgrade, verify_revision
 from prima_cell_kg.snapshot import freeze_default
 from tests import test_schema, test_snapshot
+from tests.fixture_storage import Store
 from tests.test_lineage import release
 from tests.test_snapshot import POLICY, version
 
@@ -68,7 +73,7 @@ def test_upgrade_preserves_baseline(empty_db: Database) -> None:
     assert verify_revision(db, "serving", "s000_base") == "s000_base"
     for _ in range(2):
         upgrade(db, "serving", "s001_projection")
-        assert verify_revision(db, "serving") == "s001_projection"
+        verify_revision(db, "serving", "s001_projection")
         assert db.execute("SELECT id FROM public.seed").fetchall() == [(42,)]
         assert db.execute("SELECT * FROM serving.relationship").fetchall() == []
         with pytest.raises(errors.ForeignKeyViolation), db.transaction():
@@ -80,8 +85,8 @@ def test_upgrade_preserves_baseline(empty_db: Database) -> None:
         verify_revision(db, "serving", "s001_projection")
 
 
-def _queries(db: Database) -> list[tuple[object, ...]]:
-    assert verify_revision(db, "serving") == "s001_projection"
+def _queries(db: Database, revision: str = export.SERVING) -> list[tuple[object, ...]]:
+    verify_revision(db, "serving", revision)
     assert (
         db.execute("""
         SELECT to_regnamespace('kg'), to_regnamespace('authority'),
@@ -184,22 +189,29 @@ def test_restore_without_upstream(graph: Database, tmp_path: Path) -> None:
 
 
 def test_prior_sealed_revision(graph: Database, tmp_path: Path) -> None:
-    """The lock-only upgrade leaves the sealed projection format unchanged."""
+    """Artifacts sealed before s002 keep their format, archive and restore."""
+    prior = "s001_projection"
+    # The digest every s001 manifest carries. It must never change.
+    assert export._schema_digest(export.FORMATS[prior][0]) == (
+        "5396be5fd03b5019e88862ff286b48e35630864e5f082fcc9fa8a6af2899a4bc"
+    )
     _freeze(graph)
     build_consensus(graph, "example")
     with graph.transaction():
         graph.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         graph.execute("SET LOCAL row_security = off")
-        rows = export._working(graph, "example")
+        rows = export._working(graph, "example", prior)
         answers = export._answers(graph, "example", working=True)
     graph.close()
     # Construct synthetic prior bytes without altering any migration table.
     header = list(rows["snapshot"][0])
     index = TABLES[0].columns.split().index("working_revision")
-    header[index] = "w008_snapshot"
-    rows["snapshot"] = [tuple(header)]
-    with pytest.raises(ValueError, match="Incompatible"):
-        export._stage(tmp_path / "older", rows, answers)
+    # Later snapshots can hold details that the prior format cannot show.
+    for unsupported in ("w008_snapshot", export.WORKING):
+        header[index] = unsupported
+        rows["snapshot"] = [tuple(header)]
+        with pytest.raises(ValueError, match="Incompatible"):
+            export._stage(tmp_path / "older", rows, answers)
     header[index] = "w009_consensus"
     rows["snapshot"] = [tuple(header)]
     path = tmp_path / "prior"
@@ -208,12 +220,194 @@ def test_prior_sealed_revision(graph: Database, tmp_path: Path) -> None:
     (path / "manifest.json").write_bytes(manifest)
     digest = sha256(manifest).hexdigest()
     with _closed_database() as db:
+        sealed = restore_release(db, path, digest)
+    store = Store()
+
+    def verify(pin: ObjectPin) -> str:
+        return verify_object(
+            Store(objects=store.objects),
+            pin,
+            bucket=store.name,
+            prefix="closed/",
+            release_id=sealed.release_id,
+        )
+
+    receipt = archive(store, sealed, bucket=store.name, prefix="closed/", verify=verify)
+    root = tmp_path / "fetched"
+    root.mkdir()
+    path = fetch(
+        Store(objects=store.objects),
+        receipt,
+        root,
+        bucket=store.name,
+        prefix="closed/",
+        manifest_sha256=digest,
+    )
+    with _closed_database() as db:
         release = restore_release(db, path, digest)
+        assert release == replace(sealed, directory=path)
         with db.transaction():
             db.execute("SET LOCAL row_security = off")
             assert export.verify_restore(db, path, digest) == release
             assert export._answers(db, "example", working=False) == answers
-            _queries(db)
+            before = _queries(db, prior)
+        db.commit()
+        for _ in range(2):
+            upgrade(db, "serving", export.SERVING)
+            assert _queries(db) == before
+            assert db.execute("""SELECT DISTINCT serving_revision, technical_id, confounded
+                FROM serving.snapshot CROSS JOIN serving.evidence""").fetchall() == [
+                (prior, None, None)
+            ]
+            db.commit()
+        # The upgraded copy still answers but no longer matches its release.
+        with db.transaction(), pytest.raises(RuntimeError, match="revision"):
+            db.execute("SET LOCAL row_security = off")
+            export.verify_restore(db, path, digest)
+
+
+@pytest.mark.parametrize("frozen", ["w009_consensus", "w010_admission_lock"])
+def test_prior_snapshot_exports_in_the_current_format(
+    graph: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frozen: str
+) -> None:
+    """A snapshot reserved before the upgrade needs no fresh freeze."""
+    with monkeypatch.context() as patch:
+        patch.setattr(snapshot, "verify_revision", lambda *_: frozen)
+        _freeze(graph)
+    build_consensus(graph, "example")
+    with _closed_database() as db:
+        result = export_release(graph, db, tmp_path, "example")
+        assert result.serving_revision == export.SERVING
+        _queries(db)
+        assert db.execute("""SELECT DISTINCT working_revision, serving_revision, technical_id
+            FROM serving.snapshot CROSS JOIN serving.evidence""").fetchall() == [
+            (frozen, export.SERVING, None)
+        ]
+    with _closed_database() as db:
+        assert restore_release(db, result.directory, result.manifest_sha256) == result
+
+
+def test_removed_reports_stay_with_the_owner(graph: Database, tmp_path: Path) -> None:
+    """One more hidden report changes the owner's count and nothing released."""
+    names = ["release_id", "snapshot_id", "source_cutoff"]
+    derived = ["logical_sha256", "consensus_sha256", "parent_sha256"]
+    released = []
+    for name, removed in (("before", 3), ("after", 4)):
+        freeze_default(
+            graph,
+            release_id="release-" + name,
+            snapshot_id=name,
+            audience="team",
+            policy_sha256=POLICY,
+            scoring_version=SCORING_VERSION,
+        )
+        build_consensus(graph, name)
+        assert test_snapshot.excluded(graph, name)["up"] == removed
+        graph.commit()
+        with _closed_database() as db:
+            result = export_release(graph, db, tmp_path, name)
+            views = {
+                view: sorted(
+                    json.dumps(row[0], sort_keys=True)
+                    for row in db.execute(
+                        sql.SQL("SELECT to_jsonb(v) - %s::text[] FROM {} v").format(
+                            sql.Identifier("serving", view)
+                        ),
+                        (names,),
+                    )
+                )
+                for view in VIEWS
+            }
+        manifest = json.loads((result.directory / "manifest.json").read_bytes())
+        for key in names + derived:
+            del manifest[key]
+        released.append((views, manifest))
+        with graph.transaction():
+            test_snapshot.seed_report(graph, "concealed-" + name, "x", "up")
+    assert released[0] == released[1]
+
+
+def test_shared_sample_bounds_stay_outside_the_vote(
+    graph: Database, tmp_path: Path
+) -> None:
+    """Two experiments share one of their samples, so neither can vote."""
+    db = graph
+    with db.transaction():
+        db.execute("""
+            INSERT INTO kg.study(stable_id,accession) VALUES ('shared','shared');
+            INSERT INTO kg.sample(stable_id,accession,study_id)
+            SELECT name,name,id FROM kg.study, unnest(ARRAY['n1','n2','n3']) AS name
+            WHERE stable_id='shared';
+        """)
+        for name, samples in (("left", ["n1", "n2"]), ("right", ["n2", "n3"])):
+            release(db, name)
+            db.execute(
+                """INSERT INTO kg.experiment(stable_id,study_id,assay,sample_count)
+                   SELECT %s,id,'activity_panel',2 FROM kg.study WHERE stable_id='shared'""",
+                (name,),
+            )
+            db.execute(
+                """INSERT INTO kg.experiment_sample
+                   SELECT e.id,s.id,e.study_id FROM kg.experiment e, kg.sample s
+                   WHERE e.stable_id=%s AND s.stable_id=ANY(%s)""",
+                (name, samples),
+            )
+            db.execute(
+                """INSERT INTO kg.dataset_version(stable_id,accession,version,manifest_sha256)
+                   VALUES (%s,%s,'v1',repeat('d',64))""",
+                (name, name),
+            )
+            db.execute(
+                """INSERT INTO kg.artifact(stable_id,dataset_version_id,experiment_count)
+                   SELECT stable_id,id,1 FROM kg.dataset_version WHERE stable_id=%s""",
+                (name,),
+            )
+            db.execute(
+                """INSERT INTO kg.artifact_experiment
+                   SELECT a.id,e.id FROM kg.artifact a JOIN kg.experiment e USING (stable_id)
+                   WHERE a.stable_id=%s""",
+                (name,),
+            )
+        db.execute("""
+            INSERT INTO terms_observation
+              (artifact_id,terms_version,terms_sha256,terms_url,terms_retrieved_at)
+            SELECT artifact_id,1,repeat('e',64),'https://example.org/terms',now()
+            FROM source_release WHERE artifact_id IN ('left','right');
+            INSERT INTO license_decision
+              (artifact_id,terms_version,decision_version,evaluator,status,audience,effective_at,
+               cost,permissions,providers,notices,required_controls)
+            SELECT s.artifact_id,1,1,d.evaluator,d.status,d.audience,now(),d.cost,d.permissions,
+                   d.providers,d.notices,d.required_controls
+            FROM license_decision d, source_release s
+            WHERE d.artifact_id='atlas' AND s.artifact_id IN ('left','right');
+        """)
+        for name in ("left", "right"):
+            test_snapshot.seed_report(db, name, name, "next")
+    _freeze(db)
+    build_consensus(db, "example")
+    # One vote remains from the original panel. The paper-only citation and
+    # both withheld experiments could each add at most one more.
+    columns = """SELECT eligible, voting, support_fraction, unknown_origin,
+                        overlapping, sensitivity_low, sensitivity_high FROM """
+    expected = (1, 1, Decimal(1), 1, 2, 0, 3)
+    ids = frozenset(version(n) for n in ("link", "citation", "left", "right"))
+    grouping = group_reports(list(load_reports(db, ids).values()))
+    assert grouping.sensitivity_bounds == expected[-2:]
+    assert (
+        db.execute(
+            columns + "kg.consensus_fraction WHERE assertion_id='next'"
+        ).fetchone()
+        == expected
+    )
+    db.commit()
+    with _closed_database() as target:
+        export_release(db, target, tmp_path, "example")
+        assert (
+            target.execute(
+                columns + "serving.relationship WHERE assertion_id='next'"
+            ).fetchone()
+            == expected
+        )
 
 
 def _still_empty(db: Database) -> None:

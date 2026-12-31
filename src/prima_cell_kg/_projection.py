@@ -221,4 +221,11 @@ TABLES = (
                   i.group_id, i.stance, i.outcome
            FROM selected JOIN kg.consensus_input i USING (snapshot_id)""",
     ),
+    # Added in s002. Keep it last so that s001 artifacts use a prefix.
+    Table(
+        "technical",
+        "evidence_id technical_id confounded",
+        """SELECT e.stable_id, t.stable_id, t.confounded
+           FROM members e JOIN kg.technical_context t ON t.id = e.technical_id""",
+    ),
 )

@@ -166,7 +166,8 @@ even after a later publication. A stale request cannot replace a newer
 generation. A rollback must pass the same checks again.
 
 `rehearsal.active` records the latest committed selection. It conveys no
-right to read historical or active data. A separate restricted resolver
-must check current rights, purpose, audience and serving generation on
-every access. Live calibration, deployed metering, enforcement of scheduler
+right to read historical or active data. The [resolver](snapshots.md#resolve-a-published-name)
+checks publication and the serving generation. The restricted job that
+calls it must also check current rights, purpose and audience on every
+access. Live calibration, deployed metering, enforcement of scheduler
 limits, immutable storage and consumer access remain outside this rehearsal.

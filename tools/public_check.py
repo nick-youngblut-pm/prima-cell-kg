@@ -6,7 +6,14 @@ import sys
 from pathlib import PurePosixPath
 
 TEXT = {".py", ".typed", ".toml", ".md", ".yml", ".yaml", ".sql", ".sh"}
-SPECIAL = {".gitignore", ".python-version", "uv.lock", "Dockerfile", ".dockerignore"}
+SPECIAL = {
+    ".gitattributes",
+    ".gitignore",
+    ".python-version",
+    "uv.lock",
+    "Dockerfile",
+    ".dockerignore",
+}
 RULES = {
     "private reference": re.compile(
         r"(?i)(?:/(?:home|users|mnt|scratch|shared|root)/|[a-z]:\\users\\|"

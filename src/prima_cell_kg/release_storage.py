@@ -8,11 +8,13 @@ from pathlib import Path
 from typing import Protocol
 
 from prima_cell_kg import export
-from prima_cell_kg._projection import TABLES
 from prima_cell_kg.checkpoint_storage import Bucket
 from prima_cell_kg.export import VerifiedRelease
 
-_FILES = (*(export._file(t) for t in TABLES), "release.json", "manifest.json")
+_LAYOUTS = {
+    revision: (*map(export._file, tables), "release.json", "manifest.json")
+    for revision, (tables, _) in export.FORMATS.items()
+}
 
 
 class NamedBucket(Bucket, Protocol):
@@ -91,7 +93,9 @@ def archive(
         release.manifest_sha256,
     ]
     pins = []
-    for filename, digest in zip(_FILES, digests, strict=True):
+    for filename, digest in zip(
+        _LAYOUTS[release.serving_revision], digests, strict=True
+    ):
         name = base + filename
         try:
             data = export._checked(root / filename, digest)
@@ -118,7 +122,9 @@ def verify_object(
 ) -> str:
     """Builder-side check. Supply independently trusted scope and object metadata."""
     base = _prefix(reader, bucket, prefix, release_id)
-    if pin.name not in {base + filename for filename in _FILES}:
+    if pin.name not in {
+        base + filename for files in _LAYOUTS.values() for filename in files
+    }:
         raise ValueError("Unexpected release object")
     return export._digest(_read(reader, pin))
 
@@ -134,18 +140,23 @@ def fetch(
 ) -> Path:
     """Recover a pinned set into a fresh private directory for restore_release."""
     base = _prefix(reader, bucket, prefix, pin.release_id)
-    if (
-        tuple(obj.name for obj in pin.objects) != tuple(base + name for name in _FILES)
-        or pin.objects[-1].sha256 != manifest_sha256
-    ):
+    names = tuple(obj.name for obj in pin.objects)
+    layouts = {
+        tuple(base + name for name in files): files for files in _LAYOUTS.values()
+    }
+    files = layouts.get(names)
+    if files is None or pin.objects[-1].sha256 != manifest_sha256:
         raise ValueError("Inconsistent release pins")
     directory = root / export._digest(pin.release_id.encode())
     directory.mkdir(mode=0o700)
-    for filename, obj in zip(_FILES, pin.objects, strict=True):
+    for filename, obj in zip(files, pin.objects, strict=True):
         data = _read(reader, obj)
         if filename == "manifest.json":
             verified = export._decode(directory, data)[1]
-            if verified.release_id != pin.release_id:
+            if (
+                verified.release_id != pin.release_id
+                or _LAYOUTS[verified.serving_revision] != files
+            ):
                 raise ValueError("Inconsistent release identity")
         export._write(directory / filename, data)
     export._sync_directory(directory)

@@ -1,12 +1,24 @@
 """Synthetic delta format and negative cases for each schema level."""
 
 import json
+import os
+import re
+import shutil
+import subprocess
+import sys
 from dataclasses import replace
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
-from prima_cell_kg.admission import _check_expansion, parse_changes, review_strength
+from prima_cell_kg import admission
+from prima_cell_kg.admission import (
+    _check_expansion,
+    parse_changes,
+    review_strength,
+    rules_digest,
+)
 
 PRECISION = {
     "ci_low": "-0.01",
@@ -51,6 +63,19 @@ def test_precision_and_withdrawal() -> None:
     )
     assert changes[0].report and changes[0].report.ci_high == Decimal("0.01")
     assert changes[1].report is None
+
+
+def test_optional_technical_record() -> None:
+    linked = dict(REPORT, technical="platform")
+    changes = parse_changes(staged(FIRST, dict(SECOND, report=linked)))
+    plain, report = (change.report for change in changes)
+    assert plain and plain.technical is None
+    # Earlier reports have no such field. Keep their reviewed encoding.
+    assert "technical" not in json.loads(review_strength(plain))
+    assert report and json.loads(review_strength(report))["technical"] == "platform"
+    for invalid in (None, "", " platform", 7, ["platform"]):
+        with pytest.raises(ValueError):
+            parse_changes(staged(dict(FIRST, report=dict(REPORT, technical=invalid))))
 
 
 @pytest.mark.parametrize(
@@ -180,3 +205,61 @@ def test_review_bounds_compare_by_value() -> None:
     for spelling in ("0.10", "0.100"):
         other = replace(item, ci_low=Decimal("-0.00"), margin_high=Decimal(spelling))
         assert review_strength(item) == review_strength(other)
+
+
+def change_rules(
+    monkeypatch: pytest.MonkeyPatch, root: Path, name: str = "admission"
+) -> None:
+    """Stand in for an installed package with one edited rules module."""
+    shutil.copytree(admission._PACKAGE, root)
+    with (root / f"{name}.py").open("a") as stream:
+        stream.write("# weaker\n")
+    monkeypatch.setattr(admission, "_PACKAGE", root)
+
+
+def test_rules_digest_covers_every_admission_module(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in admission._RULES:
+        text = (admission._PACKAGE / f"{name}.py").read_text()
+        assert set(re.findall(r"from prima_cell_kg\.(\w+) import", text)) <= set(
+            admission._RULES
+        )
+    digests = {rules_digest(), admission._package_rules()}
+    for name in admission._RULES:
+        with monkeypatch.context() as patch:
+            change_rules(patch, tmp_path / name, name)
+            digests.add(admission._package_rules())
+    with monkeypatch.context() as patch:
+        patch.setattr(admission, "head_revision", lambda _: "later")
+        digests.add(admission._package_rules())
+    assert len(digests) == len(admission._RULES) + 2
+
+
+def test_running_process_keeps_its_rules_digest(tmp_path: Path) -> None:
+    """An in-place upgrade changes the digest only for the next process."""
+    package = tmp_path / "prima_cell_kg"
+    shutil.copytree(admission._PACKAGE, package)
+    script = """if True:
+        from pathlib import Path
+        from prima_cell_kg import admission
+        print(admission.__file__, admission.rules_digest())
+        with Path(admission.__file__).open("a") as stream:
+            stream.write("# upgraded\\n")
+        print(admission.__file__, admission.rules_digest())"""
+
+    def run() -> list[str]:
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            env={**os.environ, "PYTHONPATH": str(tmp_path)},
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.splitlines()
+
+    before, during = run()
+    assert before == during
+    assert before == f"{package / 'admission.py'} {rules_digest()}"
+    assert run()[0] != before
