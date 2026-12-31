@@ -1,19 +1,28 @@
 # Offline operational reports
 
-The functions in [operations.py](../src/prima_cell_kg/operations.py) perform
-no I/O. Only the return value of `telemetry_json` is intended for routine
+The functions in [operations.py](../src/prima_cell_kg/operations.py) build
+restricted reports. Only the output of `telemetry_json` is intended for routine
 logs. Keep all other inputs, reports and diagnostics in restricted storage.
 
 ## Telemetry
 
-Assign opaque random UUIDs to runs, releases, snapshots, policy versions and
-software revisions in a protected registry. Reuse an ID only for the same
-object or revision. The payload contains deterministic SHA-256 tags of the
-UUID bytes, a result count, latency in milliseconds and a fixed error class
+`export_release`, `restore_release` and `promote` each log one record to
+`prima_cell_kg.telemetry` at level `INFO`, whether they succeed or fail.
+Attach a handler to collect them. None is attached by default. Wrap related
+calls in `telemetry_run(run_id)` to tag them with the registered run UUID.
+Otherwise each outer call gets a random run ID, which a restore inside a
+promotion shares.
+
+`revision_id(kind, digest)` derives the release, snapshot and policy IDs from
+the manifest, membership and policy digests, and the software ID from the
+installed package files. Use it to look up a known release in the log. The
+payload contains the stage, deterministic SHA-256 tags of the
+UUID bytes, the released record count, latency in milliseconds and a fixed error class
 or null. On failure, pass an explicit `None` for an unresolved release,
 snapshot, policy or result count. These appear as JSON null. Run and
 software IDs remain required. Tags support correlation but cannot anonymize
-sensitive data. Map exceptions to `ErrorClass` at the caller. Never forward prompts,
+sensitive data. The log holds the `ErrorClass` of an exception and never its
+message. Never forward prompts,
 evidence, credentials, tracebacks, request dictionaries or exception messages.
 Validate actual log routing, field access and retention before enabling a sink.
 
@@ -25,6 +34,24 @@ database compute, primary storage, backups, snapshot copies and transfers
 separately. A confirmed zero is distinct from an unknown amount. Read
 `release`, `components` and `total_micro_usd` together. The total stays
 unknown until all seven amounts are known.
+
+The independent accountant builds the report from final receipts.
+
+```python
+costs = release_costs(
+    accountant, release, scopes, Rates(model_unit=..., cpu_second=..., gpu_second=...)
+)
+saved = costs.encode()
+```
+
+List every [accounting scope](authority.md) that produced the release and
+pass approved exact rates. Slurm and Batch charges form the worker amount.
+An amount stays unknown with no receipt, a missing rate, an outstanding
+reservation or a held scope. The ledger meters no database, storage,
+backup, snapshot or transfer charges, so these stay null until measured
+elsewhere. The encoded report names every component, including nulls.
+`ReleaseCosts.decode` reads it back and rejects missing fields. Allocate a
+scope shared between releases outside this function.
 
 For SDK measurement, use the same component names and units for the costs
 attributable to the call window. Record the release, window and call count

@@ -4,6 +4,7 @@ import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from fractions import Fraction
 from threading import Barrier
 from time import monotonic, sleep
 from uuid import UUID, uuid4
@@ -12,7 +13,13 @@ import psycopg
 import pytest
 from psycopg import errors, sql
 
-from prima_cell_kg.authority import AUTHORITY_REVISION, install_authority
+from prima_cell_kg.authority import (
+    AUTHORITY_REVISION,
+    Rates,
+    install_authority,
+    release_costs,
+)
+from prima_cell_kg.operations import ReleaseCosts
 from prima_cell_kg.schema import upgrade, verify_revision
 
 pytestmark = [
@@ -279,6 +286,58 @@ def test_disabled_actor(logins: dict[str, Connection], scope: str, duty: str) ->
             "UPDATE authority.principal SET enabled = true WHERE login = %s",
             (caller.info.user,),
         )
+
+
+def test_release_costs_from_receipts(logins: dict[str, Connection], scope: str) -> None:
+    approver, accountant = logins["approver"], logins["accountant"]
+    for channel in ("model", "batch"):
+        approver.execute(ALLOW, (scope, channel, 100, 0))
+    rates = Rates(Fraction(1, 3), Fraction(2), Fraction(5))
+
+    def costs(prices: Rates = rates) -> ReleaseCosts:
+        report = release_costs(accountant, UUID(int=9), {scope}, prices)
+        assert ReleaseCosts.decode(report.encode()) == report
+        # The ledger never invents an amount for a component it does not meter.
+        assert report.total_micro_usd is None
+        assert {k for k, v in report.components.items() if v is None} >= {
+            "database",
+            "storage",
+            "backup",
+            "snapshot",
+            "transfer",
+        }
+        return report
+
+    def reserve(channel: str, units: int, gpu: int = 0) -> UUID:
+        attempt = uuid4()
+        accountant.execute(RESERVE, (scope, "v1", attempt, channel, HASH, units, gpu))
+        return attempt
+
+    def settle(attempt: UUID, units: int, gpu: int, expected: str = "settled") -> None:
+        (stamp,) = accountant.execute("SELECT clock_timestamp()").fetchall()[0]
+        values = (attempt, "meter", uuid4().hex, stamp, units, gpu, False)
+        assert accountant.execute(SETTLE, values).fetchone() == (expected,)
+
+    assert (costs().model, costs().worker) == (None, None)
+    model, slurm, batch = (
+        reserve("model", 50),
+        reserve("slurm", 10, 4),
+        reserve("batch", 90),
+    )
+    settle(model, 10, 0)
+    settle(slurm, 7, 3)
+    # A pending maximum is not a cost. The settled model charge is complete.
+    assert (costs().model, costs().worker) == (4, None)
+    settle(batch, 60, 0)
+    assert (costs().model, costs().worker) == (4, 7 * 2 + 3 * 5 + 60)
+    assert (
+        costs(Rates(cpu_second=Fraction(2))).components
+        == ReleaseCosts(release=UUID(int=9)).components
+    )
+    with pytest.raises(ValueError, match="unknown accounting scope"):
+        release_costs(accountant, UUID(int=9), {scope, "missing"}, rates)
+    settle(reserve("model", 1), 2, 0, "overrun")
+    assert (costs().model, costs().worker) == (None, None)
 
 
 def test_route_limits(logins: dict[str, Connection], scope: str) -> None:

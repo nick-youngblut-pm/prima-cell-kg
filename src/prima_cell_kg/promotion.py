@@ -28,13 +28,17 @@ from prima_cell_kg.operations import (
     IntegrityChecks,
     ReleaseProfile,
     Removal,
+    Stage,
     compare_releases,
+    measured,
+    observe,
 )
 from prima_cell_kg.rights import Artifact, Operation, Use, assess_rights
 from prima_cell_kg.schema import Database, verify_revision
 
 if TYPE_CHECKING:
     from prima_cell_kg.export import VerifiedRelease
+    from prima_cell_kg.snapshot import Snapshot
 
 
 def _digest(*parts: object) -> str:
@@ -464,6 +468,15 @@ def _names(value: object) -> set[str]:
     return {str(item) for item in value}
 
 
+def _observe(request: Request, frozen: Snapshot) -> None:
+    observe(
+        request.manifest_sha256,
+        frozen.membership_sha256,
+        frozen.policy_sha256,
+        len(frozen.evidence_ids),
+    )
+
+
 def _check_drift(db: Database, validation: Validation, snapshot_id: str) -> None:
     """Rebuild both profiles and explain every loss from the working history."""
     previous, removed = validation.previous, None
@@ -524,6 +537,7 @@ def _check_proof(
     snapshot_id = registration[0]
     release_id, logical = registration[1:]
     frozen = load_snapshot(db, snapshot_id)
+    _observe(request, frozen)
     if frozen.release_id != release_id or (validation.previous is None) != (
         request.expected_generation == 0
     ):
@@ -644,18 +658,24 @@ def _check_unattended(
 
 
 def _published(db: Database, request: Request) -> bool:
+    from prima_cell_kg.snapshot import load_snapshot
+
     db.execute("SET LOCAL search_path = pg_catalog, public, pg_temp")
     db.execute("SET LOCAL row_security = off")
     verify_revision(db, "protected", AUTHORITY_REVISION)
     if db.execute("SELECT session_user = current_user").fetchone() != (True,):
         raise PermissionError("Dedicated publisher login required")
     db.execute("SELECT rehearsal.begin_change()")
-    return db.execute(
-        "SELECT generation FROM rehearsal.history WHERE request = %s",
-        (request.digest,),
-    ).fetchone() == (request.expected_generation + 1,)
+    row = db.execute(
+        "SELECT snapshot_id FROM rehearsal.history WHERE request = %s AND generation = %s",
+        (request.digest, request.expected_generation + 1),
+    ).fetchone()
+    if row is not None:
+        _observe(request, load_snapshot(db, str(row[0])))
+    return row is not None
 
 
+@measured(Stage.PROMOTION)
 def promote(
     db: Database,
     request: Request,

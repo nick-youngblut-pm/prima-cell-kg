@@ -1,5 +1,6 @@
 """Carry one scheduled export from its release request to the active pointer."""
 
+import logging
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -14,6 +15,7 @@ from prima_cell_kg.unattended import Schedule, request_publication
 from tests import test_admission_postgres as admission
 from tests import test_authority as ledger
 from tests import test_promotion_postgres as promotion
+from tests import test_telemetry
 from tests import test_unattended_postgres as scheduled
 from tests.test_evidence_review_postgres import Sessions
 from tests.test_operations import PASSED
@@ -38,7 +40,9 @@ def test_request_reaches_the_active_pointer(
     evidence: scheduled.BatchEvidence,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.DEBUG)
     owner = graph["owner"]
     promotion.reserve_before_review(monkeypatch)
     pair = promotion.reviewed_pair(graph, monkeypatch)
@@ -81,3 +85,28 @@ def test_request_reaches_the_active_pointer(
     promotion.confirm(graph, scope, request.digest)
     assert promotion.publish(publisher, candidate, proof, (pair,)) == 1
     assert owner.execute(active).fetchall() == [(1, "one", request.manifest_sha256)]
+    # A replay reports the original release again.
+    assert promotion.publish(publisher, candidate, proof, (pair,)) == 1
+
+    logged = test_telemetry.records(caplog)
+    assert [(r["stage"], r["error_class"]) for r in logged] == [
+        ("export", None),
+        ("promotion", "denied"),
+        ("restore", None),
+        ("promotion", None),
+        ("promotion", None),
+    ]
+    # Every attempt, including the refused one, names the same two-record release.
+    for field in ("release", "snapshot", "policy", "software", "result_count"):
+        assert len({r[field] for r in logged}) == 1
+    assert logged[0]["result_count"] == 2
+    assert logged[2]["run"] == logged[3]["run"] != logged[1]["run"]
+    claim = pair.evidence.batch.rows[0].proposal
+    for secret in (
+        claim.strength,
+        claim.locator,
+        pair.evidence.batch.access.producer.login,
+        request.manifest_sha256,
+        str(tmp_path),
+    ):
+        assert secret not in caplog.text
