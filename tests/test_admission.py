@@ -1,12 +1,21 @@
 """Synthetic delta format and negative cases for each schema level."""
 
 import json
+import re
+import shutil
 from dataclasses import replace
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
-from prima_cell_kg.admission import _check_expansion, parse_changes, review_strength
+from prima_cell_kg import admission
+from prima_cell_kg.admission import (
+    _check_expansion,
+    parse_changes,
+    review_strength,
+    rules_digest,
+)
 
 PRECISION = {
     "ci_low": "-0.01",
@@ -180,3 +189,32 @@ def test_review_bounds_compare_by_value() -> None:
     for spelling in ("0.10", "0.100"):
         other = replace(item, ci_low=Decimal("-0.00"), margin_high=Decimal(spelling))
         assert review_strength(item) == review_strength(other)
+
+
+def change_rules(
+    monkeypatch: pytest.MonkeyPatch, root: Path, name: str = "admission"
+) -> None:
+    """Stand in for an installed package with one edited rules module."""
+    shutil.copytree(admission._PACKAGE, root)
+    with (root / f"{name}.py").open("a") as stream:
+        stream.write("# weaker\n")
+    monkeypatch.setattr(admission, "_PACKAGE", root)
+
+
+def test_rules_digest_covers_every_admission_module(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in admission._RULES:
+        text = (admission._PACKAGE / f"{name}.py").read_text()
+        assert set(re.findall(r"from prima_cell_kg\.(\w+) import", text)) <= set(
+            admission._RULES
+        )
+    digests = {rules_digest()}
+    for name in admission._RULES:
+        with monkeypatch.context() as patch:
+            change_rules(patch, tmp_path / name, name)
+            digests.add(rules_digest())
+    with monkeypatch.context() as patch:
+        patch.setattr(admission, "head_revision", lambda _: "later")
+        digests.add(rules_digest())
+    assert len(digests) == len(admission._RULES) + 2

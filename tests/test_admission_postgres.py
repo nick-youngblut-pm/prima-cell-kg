@@ -4,6 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -49,7 +50,14 @@ from prima_cell_kg.schema import upgrade, verify_revision
 from tests import test_authority
 from tests.test_adapter_validation import evaluate, implementation
 from tests.test_adapter_validation_postgres import approve_rules, checkpoint
-from tests.test_admission import FIRST, PRECISION, REPORT, SECOND, staged
+from tests.test_admission import (
+    FIRST,
+    PRECISION,
+    REPORT,
+    SECOND,
+    change_rules,
+    staged,
+)
 from tests.test_evidence_review import BATCH
 from tests.test_evidence_review_postgres import Sessions
 
@@ -356,7 +364,9 @@ def _check_expiration(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> None:
     ).fetchall() == [("ineligible",)]
 
 
-def test_atomic_lifecycle(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_atomic_lifecycle(
+    graph: Sessions, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     db = graph["owner"]
     payload = staged(FIRST, SECOND)
     unsigned = prepare(graph, payload, persist=False)
@@ -442,10 +452,21 @@ def test_atomic_lifecycle(graph: Sessions, monkeypatch: pytest.MonkeyPatch) -> N
     """,
         (standing,),
     )
-    for _ in range(2):
-        excluded = prepare(graph, payload, rules=standing)
-        with pytest.raises(PermissionError, match="Excluded"):
-            admit(db, *excluded)
+    with monkeypatch.context() as patch:
+        patch.setattr(admission, "rules_digest", lambda: standing)
+        for _ in range(2):
+            excluded = prepare(graph, payload, rules=standing)
+            with pytest.raises(PermissionError, match="Excluded"):
+                admit(db, *excluded)
+    # The approval above names rules that are not the ones in force.
+    with pytest.raises(PermissionError, match="Admission rules differ"):
+        prepare(graph, payload, rules=standing)
+    # The same reviewed attempt is refused once the packaged rules change.
+    with monkeypatch.context() as patch:
+        change_rules(patch, tmp_path / "package")
+        with pytest.raises(PermissionError, match="Admission rules differ"):
+            admit(db, *first)
+    assert cutoff(db) == 0
 
     with (
         test_authority.connect(db.info.dbname, db.info.user) as other,

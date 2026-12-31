@@ -50,13 +50,38 @@ rows. A passing result confers no live permissions.
 5. In the admission transaction call
    `verify_adapter(readers, manifest, expected, batch, code, evidence)`.
    Reconstruct `expected` and `batch` independently from the current run,
-   actual executable, effective rules and staged bytes. Use trusted record
+   actual executable and staged bytes. Take the effective rules from
+   `rules_digest()` as described below. Use trusted record
    types and fresh readers with complete ledger visibility and `SELECT`
    on their respective Alembic revision tables. The evidence checks require
    both targets at the installed heads. Hold on any error.
    The returned sample describes coverage. The caller must still serialize
    against concurrent changes, validate all rows, rights and lineage and
    check current authority before merge.
+
+## Pin the admission rules in force
+
+`Adapter.rules_sha256` must equal `prima_cell_kg.admission.rules_digest()`
+for the installed package. The digest covers the source of every module that
+decides admission and the working and protected revision heads. The approver
+computes it from the reviewed package before calling `authority.approve_scope`:
+
+```bash
+uv run --locked python -c "from prima_cell_kg.admission import rules_digest; print(rules_digest())"
+```
+
+`project_batch` and `admit` recompute the digest and refuse any other value.
+Any edit to those modules, even a comment, and any new working or protected
+revision needs separate approval for a new run. Finish or abandon open runs
+before upgrading the package. A replay of a batch admitted under earlier rules
+is also refused, so reconcile uncertain commits against `kg.admission_batch`
+first. Records already admitted keep their original digest and stay publishable.
+
+A `kg.artifact_exclusion` keyed by a rules digest covers only batches admitted
+under that digest. After a rules change, record the exclusion again under the
+new digest before admitting anything. An exclusion keyed by the
+[snapshot policy digest](snapshots.md) keeps blocking the source in new
+snapshots across rules changes.
 
 ## Corrections
 

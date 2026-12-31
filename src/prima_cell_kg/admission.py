@@ -20,7 +20,9 @@ Use review_strength on the independently reconstructed Observation, including
 resolved experiment IDs. Access pins reporting rights. Batch.mapping_version
 pins the origin rights digest and the applicable cross-scope review digests.
 Batch.mapping_sha256 identifies the mappings alone. Exclude both Access.policy_version and the standing
-Adapter.rules_sha256 across all scopes authorized under those rules.
+Adapter.rules_sha256 across all scopes authorized under those rules. Set that
+digest to rules_digest(). Projection and admission refuse any other value, so
+changed rules need a separate approval.
 
 Submit the same Inputs to admit after review. Keep retry histories in their
 original scopes. For a ledger with other model scopes, retrieve every negative
@@ -64,6 +66,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from hashlib import sha256
+from pathlib import Path
 
 from psycopg import IntegrityError
 from psycopg.pq import TransactionStatus
@@ -84,7 +87,32 @@ from prima_cell_kg.evidence_review import (
 )
 from prima_cell_kg.lineage import trace_artifacts
 from prima_cell_kg.rights import Artifact, Finding, Operation, Use, assess_rights
-from prima_cell_kg.schema import verify_revision
+from prima_cell_kg.schema import head_revision, verify_revision
+
+# Admission and every package module it imports. The revision heads below pin
+# the database constraints because committed migrations never change.
+_PACKAGE = Path(__file__).parent
+_RULES = (
+    "adapter_validation",
+    "admission",
+    "checkpoint",
+    "evidence",
+    "evidence_review",
+    "images",
+    "lineage",
+    "rights",
+    "schema",
+)
+
+
+def rules_digest() -> str:
+    """Identify the admission rules in force. The approver pins this value."""
+    files = [
+        (name, sha256((_PACKAGE / f"{name}.py").read_bytes()).hexdigest())
+        for name in _RULES
+    ]
+    heads = head_revision("working"), head_revision("protected")
+    return _digest("admission-rules-v1", files, heads)
 
 
 @dataclass(frozen=True)
@@ -430,6 +458,9 @@ def _check_expansion(rows: int) -> None:
 
 
 def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
+    # The caller supplies the approved digest. Never admit under other rules.
+    if inputs.adapter.rules_sha256 != rules_digest():
+        raise PermissionError("Admission rules differ from the approved digest")
     changes = parse_changes(inputs.staged)
     if sha256(inputs.source_bytes).hexdigest() != inputs.source.file_sha256:
         raise ValueError("Changed source bytes")

@@ -9,6 +9,7 @@ from platform import python_version
 import pytest
 
 from prima_cell_kg.adapter_validation import Adapter, CodeReview, KnownAnswer
+from prima_cell_kg.admission import rules_digest
 from prima_cell_kg.checkpoint import Hold, Run
 from prima_cell_kg.evidence_review import Batch
 from prima_cell_kg.images import ContainerImage
@@ -44,7 +45,7 @@ def implementation(batch: Batch) -> Adapter:
         run,
         getsource(adapt).encode(),
         (f"python=={python_version()}",),
-        sha256(b"synthetic-admission-v1").hexdigest(),
+        rules_digest(),
         b"inhibit",
         b"-1",
     )
