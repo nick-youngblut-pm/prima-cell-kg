@@ -430,6 +430,7 @@ def test_archive_checks_before_upload(
 
     for message, code in (
         ("no storage.objects.get access", 2),
+        ("no storage.objects.get or storage.objects.list access", 2),
         ("timeout", 2),
         ("no storage.objects.list access", 0),
     ):
@@ -529,23 +530,26 @@ def test_storage_denials_need_every_refusal(
     assert builder not in calls
 
 
+EMPTY: tuple[object, ...] = (True, [], [], 0)
+
+
 @pytest.mark.parametrize(
-    ("change", "row"),
+    ("change", "row", "refusal"),
     [
-        ({}, (True, [], [], 0)),
-        ({"host": "/run/postgresql", "hostaddr": ""}, (True, [], [], 0)),
-        ({"hostaddr": "192.0.2.1"}, None),
-        ({"hostaddr": ""}, None),
-        ({"server_version": 170000}, None),
-        ({"dbname": "other"}, None),
-        ({}, (False, [], [], 0)),
-        ({}, (True, ["cloudsqlsuperuser"], [], 0)),
-        ({}, (True, [], ["cloudsqladmin"], 0)),
-        ({}, (True, [], [], 1)),
+        ({}, EMPTY, None),
+        ({"host": "/run/postgresql", "hostaddr": ""}, EMPTY, None),
+        ({"hostaddr": "192.0.2.1"}, EMPTY, "Loopback"),
+        ({"hostaddr": ""}, EMPTY, "Loopback"),
+        ({"server_version": 170000}, EMPTY, "PostgreSQL 16"),
+        ({"dbname": "other"}, EMPTY, "PostgreSQL 16"),
+        ({}, (False, [], [], 0), "not empty"),
+        ({}, (True, ["cloudsqlsuperuser"], [], 0), "not empty"),
+        ({}, (True, [], ["cloudsqladmin"], 0), "not empty"),
+        ({}, (True, [], [], 1), "not empty"),
     ],
 )
 def test_fixture_needs_a_disposable_cluster(
-    change: dict[str, Any], row: tuple[object, ...] | None
+    change: dict[str, Any], row: tuple[object, ...], refusal: str | None
 ) -> None:
     info = {
         "host": "localhost",
@@ -557,8 +561,8 @@ def test_fixture_needs_a_disposable_cluster(
         info=SimpleNamespace(**(info | change)),
         execute=lambda query: SimpleNamespace(fetchone=lambda: row),
     )
-    if row == (True, [], [], 0):
+    if refusal is None:
         seal_fixture.require_disposable(db)
     else:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=refusal):
             seal_fixture.require_disposable(db)
