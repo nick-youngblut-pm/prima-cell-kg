@@ -22,6 +22,10 @@ disagree = ["g"]
 link = ["a"]
 citation = ["p2"]
 
+# Reports flagged as technically confounded. The flag changes no vote.
+[confounded]
+second = "one_platform"
+
 [snapshots.default]
 authorized = ["original", "mention", "repeat", "second", "contrary", "precise", "weak",
               "shift", "agree", "disagree", "link", "citation"]

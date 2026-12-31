@@ -52,6 +52,7 @@ unit pass leaves this integration check pending.
    granting reader access. Compare the immutable release descriptors and
    read both databases as restricted readers. Compare each restored
    confidence interval and equivalence margin to the synthetic source.
+   Check that the one confounded report carries its flag to the reader.
    Check that the readers cannot query private tables, write the revision
    or connect to the working database.
 

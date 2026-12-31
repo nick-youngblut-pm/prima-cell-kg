@@ -80,10 +80,16 @@ a new version separately.
 
 ## Before importing study data
 
-This synthetic format covers reports without a separate technical record.
-Hold imports that require assay-specific strata, replicate counts or
-confounding flags. Before the first such import, extend the working
-revision with a scope-checked link to `kg.technical_context`, bind that
-link in the reviewed mapping and retain authorized details in the serving
-projection. The existing context alone cannot identify a report's technical
-record. Do not write an incomplete append-only report to fill in later.
+A staged report can name one record in `kg.technical_context` with the
+optional `technical` key. Store the record first. Admission refuses an
+unknown record or one from another biological scope. The reviewer
+reconstructs the record ID and its state (`confounded`, `unconfounded` or
+`unassessed`) from the source. Omit the key when the source describes no
+technical record. Reports are append-only, so a later link needs a correction.
+
+`serving.evidence` shows `technical_id` and `confounded`. An empty
+`technical_id` means no record was cited. An empty `confounded` beside a
+record means nobody assessed it. The flag changes no vote or count.
+
+Only the flag reaches readers. Hold imports that need assay-specific strata
+or replicate counts in the serving copy.

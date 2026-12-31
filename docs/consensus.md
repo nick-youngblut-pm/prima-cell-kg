@@ -1,7 +1,7 @@
 # Descriptive consensus for a frozen snapshot
 
 The consensus tables start at `w009_consensus`. For current snapshots,
-explicitly apply and verify the working head `w010_admission_lock` under
+explicitly apply and verify the working head `w011_report_coverage` under
 the working migration owner before building. Use the trusted builder
 and a private [frozen snapshot](snapshots.md) with scoring version
 `descriptive-v1`. The builder needs full read access to the selected working

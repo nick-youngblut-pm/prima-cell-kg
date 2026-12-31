@@ -292,6 +292,10 @@ def _read(reader: Database, pins: dict[str, str]) -> Answers:
             assert {item.file_sha256 for item in paths} == {"a" * 64}
             assert {item.reporting_sha256 for item in paths} == {pins[locator]}
             for item in paths:
+                flagged = EXPECTED["confounded"].get(locator)
+                assert (item.technical_id, item.confounded) == (
+                    (flagged, True) if flagged else (None, None)
+                )
                 assert (
                     item.ci_low,
                     item.ci_high,

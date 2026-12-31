@@ -13,6 +13,7 @@ from fractions import Fraction
 from psycopg.pq import TransactionStatus
 from psycopg.rows import class_row
 
+from prima_cell_kg.export import SERVING
 from prima_cell_kg.schema import Database, verify_revision
 
 RELEASE = "two-context-release"
@@ -72,6 +73,8 @@ class Origin:
     margin_high: Decimal | None
     quality_assessment: str
     sample_size: int | None
+    technical_id: str | None
+    confounded: bool | None
     study_id: str | None
     file_sha256: str
     reporting_id: str
@@ -87,11 +90,11 @@ def _snapshot(db: Database) -> Iterator[None]:
     with db.transaction():
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         db.execute("SET LOCAL statement_timeout = '5s'")
-        verify_revision(db, "serving", "s001_projection")
+        verify_revision(db, "serving", SERVING)
         if db.execute(
             """SELECT snapshot_id, release_id, serving_revision, audience
                FROM serving.snapshot"""
-        ).fetchall() != [(SNAPSHOT, RELEASE, "s001_projection", "team")]:
+        ).fetchall() != [(SNAPSHOT, RELEASE, SERVING, "team")]:
             raise LookupError("Unexpected fixture snapshot")
         yield
 
@@ -135,6 +138,7 @@ def lineage(db: Database, claim: Result) -> tuple[Origin, ...]:
                    e.ci_low::numeric, e.ci_high::numeric,
                    e.margin_low::numeric, e.margin_high::numeric,
                    e.quality_assessment, e.sample_size,
+                   e.technical_id, e.confounded,
                    l.study_id, l.file_sha256, e.reporting_id,
                    f.resource, f.release_version AS reporting_version,
                    f.file_sha256 AS reporting_sha256

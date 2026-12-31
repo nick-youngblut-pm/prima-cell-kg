@@ -134,6 +134,7 @@ class Observation:
     ci_high: Decimal | None
     margin_low: Decimal | None
     margin_high: Decimal | None
+    technical: str | None = None
 
 
 def review_strength(report: Observation) -> str:
@@ -144,9 +145,10 @@ def review_strength(report: Observation) -> str:
         text = format(value, "f") if value else "0"
         return text.rstrip("0").rstrip(".") if "." in text else text
 
-    return json.dumps(
-        asdict(report), sort_keys=True, separators=(",", ":"), default=fixed
-    )
+    fields = asdict(report)
+    if report.technical is None:
+        del fields["technical"]  # Keep the digests of earlier reports.
+    return json.dumps(fields, sort_keys=True, separators=(",", ":"), default=fixed)
 
 
 def correction_caveats(
@@ -210,6 +212,8 @@ def _number(value: object) -> Decimal:
 
 
 def _observation(value: object) -> Observation:
+    # Omit the technical key when the source describes no technical record.
+    linked = type(value) is dict and "technical" in value
     fields = _fields(
         value,
         "source_form",
@@ -226,6 +230,7 @@ def _observation(value: object) -> Observation:
         "precision",
         "independence",
         "publication",
+        *(["technical"] if linked else []),
     )
     independence = _choice(
         fields["independence"], "traceable", "publication_only", "unknown"
@@ -288,6 +293,7 @@ def _observation(value: object) -> Observation:
         high,
         left,
         right,
+        _label(fields["technical"]) if linked else None,
     )
 
 
@@ -374,6 +380,8 @@ class _Identity:
     site: int | None
     after_state: str | None
     publication_id: int | None
+    technical_id: int | None
+    confounded: bool | None
     experiments: list[str]
     prior_locator: str | None
     prior_assertion: str | None
@@ -406,6 +414,11 @@ class _Entry:
                 if key.publication_id is None or not key.experiments:
                     raise ValueError("Unknown or unlinked publication")
                 caveats += f"/{report.independence}/{report.publication}"
+            if report.technical is not None:
+                if key.technical_id is None:
+                    raise ValueError("Unknown or out-of-scope technical record")
+                state = {True: "confounded", False: "unconfounded", None: "unassessed"}
+                caveats += f"/technical/{report.technical}/{state[key.confounded]}"
             strength = review_strength(report)
             if row.previous is not None:
                 if key.prior_locator is None or key.prior_assertion is None:
@@ -479,7 +492,8 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
                      a.sequence_ref, a.residue, a.site, a.after_state)::text AS qualifiers,
                    a.mechanism, a.source_state, a.target_state,
                    a.sequence_ref, a.residue, a.site, a.after_state,
-                   p.id AS publication_id, prior.locator AS prior_locator,
+                   p.id AS publication_id, t.id AS technical_id,
+                   t.confounded, prior.locator AS prior_locator,
                    old.stable_id AS prior_assertion,
                    -- Look strictly before this record's first version so that
                    -- later renumberings cannot change the review on replay.
@@ -498,13 +512,16 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
                          JOIN kg.experiment e ON e.id = ep.experiment_id
                          WHERE ep.publication_id = p.id
                          ORDER BY e.stable_id COLLATE "C") AS experiments
-            FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::text[]) WITH ORDINALITY
-                AS i(record, assertion, locator, publication, predecessor, pos)
+            FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::text[], %s::text[])
+                WITH ORDINALITY
+                AS i(record, assertion, locator, publication, technical, predecessor, pos)
             LEFT JOIN kg.publication p ON p.stable_id = i.publication
             JOIN kg.assertion a ON a.stable_id = i.assertion
             JOIN kg.entity x ON x.id = a.source_id
             JOIN kg.entity y ON y.id = a.target_id
             JOIN kg.context c ON c.stable_id = a.scope_id AND c.digest IS NOT NULL
+            LEFT JOIN kg.technical_context t
+              ON t.stable_id = i.technical AND t.context_id = c.id
             JOIN kg.assertion_artifact o ON o.assertion_id = a.id AND o.locator = i.locator
             JOIN kg.artifact f ON f.id = o.artifact_id
             JOIN public.source_release s ON s.artifact_id = o.reporting_id
@@ -529,6 +546,7 @@ def _project(db: Database, inputs: Inputs) -> tuple[Batch, list[_Entry]]:
                 [r.assertion for r in changes],
                 [r.locator for r in changes],
                 [r.report.publication if r.report else None for r in changes],
+                [r.report.technical if r.report else None for r in changes],
                 [r.previous for r in changes],
                 inputs.source.artifact_id,
                 inputs.source.release_version,
@@ -949,6 +967,7 @@ def _write(
                     report.quality_assessment,
                     report.sample_size,
                     list(report.experiment_ids),
+                    key.technical_id,
                 )
             )
     with db.cursor() as cursor:
@@ -959,9 +978,9 @@ def _write(
                    (stable_id, assertion_id, artifact_id, locator, source_form, study_design,
                     method, epistemic_status, quality_rule, stance, ci_low, ci_high, margin_low,
                     margin_high, readout, conditions, grouping_rule, grouping_reason, independence, publication_id, reporting_id,
-                    quality_assessment, sample_size, experiment_ids)
+                    quality_assessment, sample_size, experiment_ids, technical_id)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                        %s,%s,%s,%s,%s,%s,%s)
+                        %s,%s,%s,%s,%s,%s,%s,%s)
             """,
                 reports,
             )

@@ -62,6 +62,19 @@ def test_precision_and_withdrawal() -> None:
     assert changes[1].report is None
 
 
+def test_optional_technical_record() -> None:
+    linked = dict(REPORT, technical="platform")
+    changes = parse_changes(staged(FIRST, dict(SECOND, report=linked)))
+    plain, report = (change.report for change in changes)
+    assert plain and plain.technical is None
+    # Earlier reports have no such field. Keep their reviewed encoding.
+    assert "technical" not in json.loads(review_strength(plain))
+    assert report and json.loads(review_strength(report))["technical"] == "platform"
+    for invalid in (None, "", " platform", 7, ["platform"]):
+        with pytest.raises(ValueError):
+            parse_changes(staged(dict(FIRST, report=dict(REPORT, technical=invalid))))
+
+
 @pytest.mark.parametrize(
     "field",
     [

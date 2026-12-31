@@ -50,6 +50,11 @@ f = { study = "five",  sample = "s6", paper = "p5", allowed = true }
 g = { study = "six",   sample = "s7", paper = "p6", allowed = true }
 x = { study = "seven", sample = "s8", paper = "p7", allowed = false }
 
+# A technical record belongs to one context. Here the platform and the biology
+# cannot be separated, so the reader has to see the flag.
+[technical]
+one_platform = { context = "rest", confounded = true }
+
 [derivations]
 mirror = ["a"]
 analysis = ["x"]
@@ -59,7 +64,7 @@ mixed = ["analysis", "e"]
 original = { source = "atlas",  claim = "up", origin = "a" }
 mention  = { source = "digest", claim = "up", paper = "p1" }
 repeat   = { source = "digest", claim = "up", origin = "mirror" }
-second   = { source = "atlas",  claim = "up", origin = "b" }
+second   = { source = "atlas",  claim = "up", origin = "b", technical = "one_platform" }
 contrary = { source = "atlas",  claim = "down", origin = "c" }
 precise  = { source = "atlas",  claim = "up", origin = "d", null_ci95 = [-0.04, 0.06] }
 weak     = { source = "atlas",  claim = "up", origin = "e", null_ci95 = [-0.4, 0.6] }

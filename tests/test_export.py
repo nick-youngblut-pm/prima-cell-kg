@@ -4,6 +4,7 @@ import json
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
@@ -18,9 +19,11 @@ from prima_cell_kg._projection import TABLES
 from prima_cell_kg.consensus import SCORING_VERSION, build_consensus
 from prima_cell_kg.context import Component, store_context
 from prima_cell_kg.export import export_release, restore_release, verify_projection
+from prima_cell_kg.release_storage import ObjectPin, archive, fetch, verify_object
 from prima_cell_kg.schema import Database, upgrade, verify_revision
 from prima_cell_kg.snapshot import freeze_default
 from tests import test_schema, test_snapshot
+from tests.fixture_storage import Store
 from tests.test_lineage import release
 from tests.test_snapshot import POLICY, version
 
@@ -68,7 +71,7 @@ def test_upgrade_preserves_baseline(empty_db: Database) -> None:
     assert verify_revision(db, "serving", "s000_base") == "s000_base"
     for _ in range(2):
         upgrade(db, "serving", "s001_projection")
-        assert verify_revision(db, "serving") == "s001_projection"
+        verify_revision(db, "serving", "s001_projection")
         assert db.execute("SELECT id FROM public.seed").fetchall() == [(42,)]
         assert db.execute("SELECT * FROM serving.relationship").fetchall() == []
         with pytest.raises(errors.ForeignKeyViolation), db.transaction():
@@ -80,8 +83,8 @@ def test_upgrade_preserves_baseline(empty_db: Database) -> None:
         verify_revision(db, "serving", "s001_projection")
 
 
-def _queries(db: Database) -> list[tuple[object, ...]]:
-    assert verify_revision(db, "serving") == "s001_projection"
+def _queries(db: Database, revision: str = export.SERVING) -> list[tuple[object, ...]]:
+    verify_revision(db, "serving", revision)
     assert (
         db.execute("""
         SELECT to_regnamespace('kg'), to_regnamespace('authority'),
@@ -184,22 +187,29 @@ def test_restore_without_upstream(graph: Database, tmp_path: Path) -> None:
 
 
 def test_prior_sealed_revision(graph: Database, tmp_path: Path) -> None:
-    """The lock-only upgrade leaves the sealed projection format unchanged."""
+    """Artifacts sealed before s002 keep their format, archive and restore."""
+    prior = "s001_projection"
+    # The digest every s001 manifest carries. It must never change.
+    assert export._schema_digest(export.FORMATS[prior][0]) == (
+        "5396be5fd03b5019e88862ff286b48e35630864e5f082fcc9fa8a6af2899a4bc"
+    )
     _freeze(graph)
     build_consensus(graph, "example")
     with graph.transaction():
         graph.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         graph.execute("SET LOCAL row_security = off")
-        rows = export._working(graph, "example")
+        rows = export._working(graph, "example", prior)
         answers = export._answers(graph, "example", working=True)
     graph.close()
     # Construct synthetic prior bytes without altering any migration table.
     header = list(rows["snapshot"][0])
     index = TABLES[0].columns.split().index("working_revision")
-    header[index] = "w008_snapshot"
-    rows["snapshot"] = [tuple(header)]
-    with pytest.raises(ValueError, match="Incompatible"):
-        export._stage(tmp_path / "older", rows, answers)
+    # Later snapshots can hold details that the prior format cannot show.
+    for unsupported in ("w008_snapshot", export.WORKING):
+        header[index] = unsupported
+        rows["snapshot"] = [tuple(header)]
+        with pytest.raises(ValueError, match="Incompatible"):
+            export._stage(tmp_path / "older", rows, answers)
     header[index] = "w009_consensus"
     rows["snapshot"] = [tuple(header)]
     path = tmp_path / "prior"
@@ -208,12 +218,46 @@ def test_prior_sealed_revision(graph: Database, tmp_path: Path) -> None:
     (path / "manifest.json").write_bytes(manifest)
     digest = sha256(manifest).hexdigest()
     with _closed_database() as db:
+        sealed = restore_release(db, path, digest)
+    store = Store()
+
+    def verify(pin: ObjectPin) -> str:
+        return verify_object(
+            Store(objects=store.objects),
+            pin,
+            bucket=store.name,
+            prefix="closed/",
+            release_id=sealed.release_id,
+        )
+
+    receipt = archive(store, sealed, bucket=store.name, prefix="closed/", verify=verify)
+    root = tmp_path / "fetched"
+    root.mkdir()
+    path = fetch(
+        Store(objects=store.objects),
+        receipt,
+        root,
+        bucket=store.name,
+        prefix="closed/",
+        manifest_sha256=digest,
+    )
+    with _closed_database() as db:
         release = restore_release(db, path, digest)
+        assert release == replace(sealed, directory=path)
         with db.transaction():
             db.execute("SET LOCAL row_security = off")
             assert export.verify_restore(db, path, digest) == release
             assert export._answers(db, "example", working=False) == answers
-            _queries(db)
+            before = _queries(db, prior)
+        db.commit()
+        for _ in range(2):
+            upgrade(db, "serving", export.SERVING)
+            assert _queries(db) == before
+            assert db.execute("""SELECT DISTINCT serving_revision, technical_id, confounded
+                FROM serving.snapshot CROSS JOIN serving.evidence""").fetchall() == [
+                (prior, None, None)
+            ]
+            db.commit()
 
 
 def _still_empty(db: Database) -> None:

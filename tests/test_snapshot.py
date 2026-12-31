@@ -147,6 +147,42 @@ def seed_report(
     )
 
 
+def test_upgrade_keeps_reports_and_checks_new_links(empty_db: Database) -> None:
+    db = populate(empty_db)
+    upgrade(db, "working", "w010_admission_lock")
+    db.execute("SET CONSTRAINTS ALL DEFERRED")
+    for scope, state in (("rest", "still"), ("pulse", "moving")):
+        store_context(db, scope, terms={"taxon": "toy", "cell_state": state})
+    db.execute("""
+        INSERT INTO kg.entity(stable_id,kind,taxon,display_name)
+        VALUES ('alpha','protein',1,'alpha'),('beta','protein',1,'beta');
+        INSERT INTO kg.assertion
+          (stable_id,predicate,source_id,source_kind,target_id,target_kind,scope_id,
+           is_symmetric,sign_rule,sign)
+        SELECT 'up','regulates',x.id,'protein',y.id,'protein','rest',false,'required',1
+        FROM kg.entity x, kg.entity y WHERE x.stable_id='alpha' AND y.stable_id='beta';
+        INSERT INTO kg.technical_context(stable_id,context_id,confounded,detail_count)
+        SELECT 'record-' || stable_id,id,true,0 FROM kg.context;
+    """)
+    seed_report(db, "prior", "a", "up")
+    db.commit()
+    for _ in range(2):
+        upgrade(db, "working", "w011_report_coverage")
+        assert db.execute(
+            "SELECT locator,technical_id FROM kg.admitted_at(%s)", (cutoff(db),)
+        ).fetchall() == [("prior", None)]
+        db.commit()
+    link = """INSERT INTO kg.evidence OVERRIDING SYSTEM VALUE
+        SELECT (jsonb_populate_record(e, jsonb_build_object(
+            'id', 99, 'stable_id', repeat('9',64), 'technical_id', t.id))).*
+        FROM kg.evidence e, kg.technical_context t WHERE t.stable_id=%s"""
+    with pytest.raises(errors.CheckViolation, match="scope"), db.transaction():
+        db.execute(link, ("record-pulse",))
+    db.execute(link, ("record-rest",))
+    with pytest.raises(errors.CheckViolation, match="append-only"), db.transaction():
+        db.execute("UPDATE kg.evidence SET technical_id=NULL")
+
+
 @pytest.fixture
 def graph(empty_db: Database) -> Database:
     db = populate(empty_db)

@@ -50,6 +50,8 @@ def test_upgrade_preserves_reservation(empty_db: Database) -> None:
             ("prior", "unpublished")
         ]
         db.commit()
+    upgrade(db, "working")
+    db.commit()
     assert not _freeze(db, "empty")
     assert build_consensus(db, "empty") == verify_consensus(db, "empty") == ()
 

@@ -179,6 +179,8 @@ def seed_admission(db: Database) -> None:
         VALUES (1,1,'alpha','atlas'),(1,1,'beta','atlas'),(2,1,'corrected','atlas'),
                (2,1,'retired','atlas'),(1,1,'mention','atlas'),(3,1,'site','atlas'),
                (1,1,'beta','digest');
+        INSERT INTO kg.technical_context(stable_id,context_id,confounded,detail_count)
+        SELECT 'elsewhere',id,true,0 FROM kg.context WHERE stable_id='partial';
     """)
 
 
@@ -397,6 +399,8 @@ def test_atomic_lifecycle(
     for invalid in (
         staged(FIRST, dict(SECOND, report=dict(REPORT, cells=[1]))),
         staged(FIRST, dict(SECOND, assertion="absent")),
+        staged(FIRST, dict(SECOND, report=dict(REPORT, technical="absent"))),
+        staged(FIRST, dict(SECOND, report=dict(REPORT, technical="elsewhere"))),
     ):
         with pytest.raises(ValueError):
             project_batch(db, replace(inputs, staged=invalid))
