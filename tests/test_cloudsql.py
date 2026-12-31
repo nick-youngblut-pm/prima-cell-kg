@@ -224,13 +224,16 @@ def test_private_iam_session(
     )
 
 
-@pytest.mark.parametrize("field", [0, 1, 2])
+@pytest.mark.parametrize("field", [0, 1, 2, None])
 def test_refuse_unexpected_session(
-    settings: Path, pin: Path, connector: SimpleNamespace, field: int
+    settings: Path, pin: Path, connector: SimpleNamespace, field: int | None
 ) -> None:
-    identity = list(connector.db.identity)
-    identity[field] = "other"
-    connector.db.identity = tuple(identity)
+    if field is None:
+        connector.db.login = "other"
+    else:
+        identity = list(connector.db.identity)
+        identity[field] = "other"
+        connector.db.identity = tuple(identity)
     with (
         pytest.raises(PermissionError, match="session"),
         deployment(settings, pin).session("reader", "snapshot"),
