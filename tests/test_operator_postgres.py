@@ -24,7 +24,7 @@ from prima_cell_kg.provision import PROTECTED, WORKING, Target, plan_digest
 from prima_cell_kg.schema import Database
 from tests import test_authority
 from tests import test_development as dev
-from tests import test_live as unit
+from tests import test_operator as unit
 from tests.fixture_storage import Store
 from tools import seal_fixture
 

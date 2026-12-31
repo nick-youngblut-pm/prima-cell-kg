@@ -555,6 +555,6 @@ Run `uv run --locked pytest -m 'not postgres'` for offline checks. Run the
 grant tests only on the fresh, disposable PostgreSQL 16 CI cluster. They
 change the maintenance database ACL and create and drop roles and databases.
 Never point them at an administered instance. The
-[command tests](../tests/test_live_postgres.py) replace only the transport.
+[command tests](../tests/test_operator_postgres.py) replace only the transport.
 Real cloud logins, network paths, token renewal, provider policies and
 deployment remain pending.
