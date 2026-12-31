@@ -78,6 +78,7 @@ def _source(name: str) -> bytes:
             DATA["sources"][report["source"]]["form"],
             samples,
             {"rule": "assay-v1", "assessment": "pass"},
+            DATA["technical"].get(report.get("technical")),
         ],
         sort_keys=True,
     ).encode()
@@ -96,12 +97,27 @@ def _origin(name: str) -> Artifact:
 
 def _reconstruct(source: Artifact, locator: str) -> Claim:
     assert source == _pin(locator)
-    report, claim, context, predicate, regulator, target, form, samples, quality = (
-        json.loads(_source(locator))
-    )
+    (
+        report,
+        claim,
+        context,
+        predicate,
+        regulator,
+        target,
+        form,
+        samples,
+        quality,
+        technical,
+    ) = json.loads(_source(locator))
     caveats = f"{predicate['readout']}/{context['condition']}"
     if "paper" in report:
         caveats += "/publication_only/" + report["paper"]
+    if technical is not None:
+        assert technical["context"] == claim["context"]
+        state = {True: "confounded", False: "unconfounded", None: "unassessed"}[
+            technical.get("confounded")
+        ]
+        caveats += f"/technical/{report['technical']}/{state}"
     # Independent reading of the recorded interval against the assay bounds.
     stance = Stance.SUPPORT
     lo = hi = left = right = None
@@ -127,6 +143,7 @@ def _reconstruct(source: Artifact, locator: str) -> Claim:
         ci_high=hi,
         margin_low=left,
         margin_high=right,
+        technical=report.get("technical"),
     )
     return Claim(
         claim["regulator"],
@@ -188,6 +205,8 @@ def stage_report(name: str) -> bytes:
     )
     if "paper" in row:
         report.update(independence="publication_only", publication=row["paper"])
+    if "technical" in row:
+        report.update(technical=row["technical"])
     if "null_ci95" in row:
         low, high = row["null_ci95"]
         left, right = DATA["predicate"]["equivalence"]
@@ -230,6 +249,12 @@ def _identities(db: Database) -> None:
                 "cell_state": context["condition"],
             },
             design="observational",
+        )
+    for key, record in DATA["technical"].items():
+        db.execute(
+            """INSERT INTO kg.technical_context(stable_id,context_id,confounded,detail_count)
+               SELECT %s,id,%s,0 FROM kg.context WHERE stable_id=%s""",
+            (key, record.get("confounded"), record["context"]),
         )
     for key, claim in DATA["claims"].items():
         if claim["regulator"] not in DATA["proteins"]:

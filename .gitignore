@@ -21,3 +21,9 @@ outputs/
 *.fastq
 *.bam
 *.rds
+.terraform/
+*.tfstate*
+*.tfvars*
+*.tfplan*
+*.tfbackend
+crash*.log

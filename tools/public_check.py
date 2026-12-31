@@ -6,7 +6,14 @@ import sys
 from pathlib import PurePosixPath
 
 TEXT = {".py", ".typed", ".toml", ".md", ".yml", ".yaml", ".sql", ".sh"}
-SPECIAL = {".gitignore", ".python-version", "uv.lock", "Dockerfile", ".dockerignore"}
+SPECIAL = {
+    ".gitattributes",
+    ".gitignore",
+    ".python-version",
+    "uv.lock",
+    "Dockerfile",
+    ".dockerignore",
+}
 RULES = {
     "private reference": re.compile(
         r"(?i)(?:/(?:home|users|mnt|scratch|shared|root)/|[a-z]:\\users\\|"
@@ -44,7 +51,14 @@ def file_violation(name: str, data: bytes) -> str | None:
     path = PurePosixPath(name)
     if path.parts[:1] == ("review",):
         return "review report"
-    if path.suffix not in TEXT and path.name not in SPECIAL:
+    terraform = name in {
+        "infrastructure/versions.tf",
+        "infrastructure/bootstrap/bucket.tf",
+        "infrastructure/imports.tf",
+        "infrastructure/main.tf",
+        "infrastructure/.terraform.lock.hcl",
+    }
+    if not terraform and path.suffix not in TEXT and path.name not in SPECIAL:
         return "file type"
     # Only the writer's exact suffix constant. Keep artifact paths, captured
     # output and every other source string subject to the same checks.

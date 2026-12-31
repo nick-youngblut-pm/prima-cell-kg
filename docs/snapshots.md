@@ -7,9 +7,10 @@ transition or active release pointer. Production use remains out of scope.
 ## Build and consume
 
 Apply the working Alembic history through the package head, including
-`w008_snapshot`. Give only the trusted builder `SELECT` and `INSERT` on all
-six working tables below. Give downstream jobs read-only access to the
-frozen tables they check. Both need full visibility over their inputs.
+`w011_report_coverage`. Give only the trusted builder `SELECT` and `INSERT` on
+the first six working tables below, and `INSERT` alone on the last. Give
+downstream jobs read-only access to those of the first six they check. Both
+need full visibility over their inputs.
 Deny untrusted writes to admission receipts, evidence, lineage and rights.
 The builder, exporter and publisher need `USAGE` on schema `kg`, `EXECUTE`
 on `kg.admitted_at(bigint)` and `SELECT` on `public.alembic_working` with
@@ -45,6 +46,13 @@ membership digest under fresh names.
 | `kg.snapshot_origin` | Exact observation artifact, terms and license decision versions per member, including inherited dependencies |
 | `kg.snapshot_reporting` | Independent reporting release and all upstream rights pins per member |
 | `kg.snapshot_publication` | Publication links for eligible experiments at freeze, excluding later discoveries |
+| `kg.snapshot_exclusion` | Owner-only count per claim of the admitted reports for this audience that rights, lineage or policy removed at freeze |
+
+Never grant a service `SELECT` on `kg.snapshot_exclusion` or copy its counts
+into an export, reader view, error or released summary. They reveal hidden
+sources. A claim without a row lost no report. Snapshots frozen before
+`w011_report_coverage` have no rows because nothing was counted. Candidates
+rejected at admission are separate.
 
 The membership digest is SHA-256 over the concatenation of sorted 64-character
 lowercase evidence IDs encoded as ASCII. For no members, hash the empty byte
@@ -130,3 +138,22 @@ snapshot. Retired rows stay in history and cannot reappear in
 `snapshot_catalog.ready_generation`. This restricted view reports only
 technical readiness. A separate publisher must control availability.
 Retirement must also revoke grants and drain sessions outside this inventory.
+
+## Resolve a published name
+
+`resolve(db, release_id=...)` or `resolve(db, snapshot_id=...)` from
+`prima_cell_kg.resolver` returns the ready serving location. It requires a
+publication in `rehearsal.history` with the same release, snapshot and
+manifest digest. A draft, an unapproved release, an unknown name and a release
+whose copy is retired all raise the same `LookupError`. An earlier published
+release stays resolvable after a newer one or a rollback. Retire its
+generation to close it.
+
+Run it on an idle connection in the restricted job, on the database that holds
+both histories. An open transaction is refused because it could still see a
+retired copy. The
+login needs `SELECT` on both revision tables, `kg.snapshot`,
+`snapshot_catalog.generation`, `snapshot_catalog.manifest`,
+`snapshot_catalog.ready_generation` and `rehearsal.history`. The development
+script grants this combination to no service. A resolved location grants no
+access. Check the caller's purpose, audience and current rights separately.

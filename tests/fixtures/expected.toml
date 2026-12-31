@@ -22,6 +22,12 @@ disagree = ["g"]
 link = ["a"]
 citation = ["p2"]
 
+# Technical record and state per report. The state changes no vote.
+[technical]
+second = ["one_platform", "confounded"]
+contrary = ["two_platforms", "unconfounded"]
+precise = ["mixed_lots", "unassessed"]
+
 [snapshots.default]
 authorized = ["original", "mention", "repeat", "second", "contrary", "precise", "weak",
               "shift", "agree", "disagree", "link", "citation"]

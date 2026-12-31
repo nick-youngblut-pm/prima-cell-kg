@@ -147,6 +147,42 @@ def seed_report(
     )
 
 
+def test_upgrade_keeps_reports_and_checks_new_links(empty_db: Database) -> None:
+    db = populate(empty_db)
+    upgrade(db, "working", "w010_admission_lock")
+    db.execute("SET CONSTRAINTS ALL DEFERRED")
+    for scope, state in (("rest", "still"), ("pulse", "moving")):
+        store_context(db, scope, terms={"taxon": "toy", "cell_state": state})
+    db.execute("""
+        INSERT INTO kg.entity(stable_id,kind,taxon,display_name)
+        VALUES ('alpha','protein',1,'alpha'),('beta','protein',1,'beta');
+        INSERT INTO kg.assertion
+          (stable_id,predicate,source_id,source_kind,target_id,target_kind,scope_id,
+           is_symmetric,sign_rule,sign)
+        SELECT 'up','regulates',x.id,'protein',y.id,'protein','rest',false,'required',1
+        FROM kg.entity x, kg.entity y WHERE x.stable_id='alpha' AND y.stable_id='beta';
+        INSERT INTO kg.technical_context(stable_id,context_id,confounded,detail_count)
+        SELECT 'record-' || stable_id,id,true,0 FROM kg.context;
+    """)
+    seed_report(db, "prior", "a", "up")
+    db.commit()
+    for _ in range(2):
+        upgrade(db, "working", "w011_report_coverage")
+        assert db.execute(
+            "SELECT locator,technical_id FROM kg.admitted_at(%s)", (cutoff(db),)
+        ).fetchall() == [("prior", None)]
+        db.commit()
+    link = """INSERT INTO kg.evidence OVERRIDING SYSTEM VALUE
+        SELECT (jsonb_populate_record(e, jsonb_build_object(
+            'id', 99, 'stable_id', repeat('9',64), 'technical_id', t.id))).*
+        FROM kg.evidence e, kg.technical_context t WHERE t.stable_id=%s"""
+    with pytest.raises(errors.CheckViolation, match="scope"), db.transaction():
+        db.execute(link, ("record-pulse",))
+    db.execute(link, ("record-rest",))
+    with pytest.raises(errors.CheckViolation, match="append-only"), db.transaction():
+        db.execute("UPDATE kg.evidence SET technical_id=NULL")
+
+
 @pytest.fixture
 def graph(empty_db: Database) -> Database:
     db = populate(empty_db)
@@ -229,6 +265,15 @@ def freeze(db: Database, name: str) -> Snapshot:
     )
 
 
+def excluded(db: Database, name: str) -> dict[object, object]:
+    rows = db.execute(
+        """SELECT a.stable_id, x.report_count FROM kg.snapshot_exclusion x
+           JOIN kg.assertion a ON a.id=x.assertion_id WHERE x.snapshot_id=%s""",
+        (name,),
+    ).fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
 def test_default_and_downstream_guards(graph: Database) -> None:
     db = graph
     expected = frozenset(
@@ -242,6 +287,8 @@ def test_default_and_downstream_guards(graph: Database) -> None:
         == replay.membership_sha256
         == sha256("".join(sorted(expected)).encode()).hexdigest()
     )
+    # Two reports cite papers outside their lineage and one has a denied parent.
+    assert excluded(db, "first") == excluded(db, "second") == {"up": 3, "hidden": 1}
     assert first == load_snapshot(db, "first")
     assert db.execute("SELECT DISTINCT status FROM kg.release").fetchall() == [
         ("unpublished",)
@@ -284,6 +331,9 @@ def test_default_and_downstream_guards(graph: Database) -> None:
            WHERE locator='derived'""",
         """INSERT INTO kg.snapshot_origin SELECT 'first',stable_id,'x',1,1 FROM kg.evidence
            WHERE locator='original'""",
+        "UPDATE kg.snapshot_exclusion SET report_count=1",
+        "DELETE FROM kg.snapshot_exclusion",
+        "INSERT INTO kg.snapshot_exclusion SELECT 'first',id,1 FROM kg.assertion WHERE stable_id='next'",
     ):
         with pytest.raises(errors.CheckViolation), db.transaction():
             db.execute(query)
@@ -744,3 +794,18 @@ def test_freeze_reviewed_admissions(logins: Sessions, tmp_path: Path) -> None:
     with db.transaction():
         db.execute("SET LOCAL row_security = off")
         assert {pin[0] for pin in verify_origins(db, "reviewed")} == first.evidence_ids
+    # Study one contributes a single experiment and artifact in the fixture.
+    db.execute(
+        """INSERT INTO kg.artifact_exclusion (policy_sha256, artifact_id, reason)
+           SELECT %s,id,'held out' FROM kg.artifact WHERE stable_id='a'""",
+        (POLICY,),
+    )
+    db.commit()
+    freeze(db, "held-out")
+    for name, key in (("reviewed", "default"), ("held-out", "holdout")):
+        expected = EXPECTED["snapshots"][key]
+        counts = excluded(db, name)
+        for query in expected["answers"]:
+            answer = EXPECTED["answers"][query]
+            assert counts.pop(answer["claim"], 0) == answer["excluded"]
+        assert counts == {"hidden": 1}  # No answer covers the blocked claim.
