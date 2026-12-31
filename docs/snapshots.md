@@ -130,3 +130,20 @@ snapshot. Retired rows stay in history and cannot reappear in
 `snapshot_catalog.ready_generation`. This restricted view reports only
 technical readiness. A separate publisher must control availability.
 Retirement must also revoke grants and drain sessions outside this inventory.
+
+## Resolve a published name
+
+`resolve(db, release_id=...)` or `resolve(db, snapshot_id=...)` from
+`prima_cell_kg.resolver` returns the ready serving location. It requires a
+publication in `rehearsal.history` with the same release, snapshot and
+manifest digest. A draft, an unapproved release, an unknown name and a release
+whose copy is retired all raise the same `LookupError`. An earlier published
+release stays resolvable after a newer one or a rollback. Retire its
+generation to close it.
+
+Run it in the restricted job on the database that holds both histories. The
+login needs `SELECT` on both revision tables, `kg.snapshot`,
+`snapshot_catalog.generation`, `snapshot_catalog.manifest`,
+`snapshot_catalog.ready_generation` and `rehearsal.history`. The development
+script grants this combination to no service. A resolved location grants no
+access. Check the caller's purpose, audience and current rights separately.
