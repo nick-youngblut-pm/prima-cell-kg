@@ -3,8 +3,8 @@
 import json
 import os
 import signal
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 from multiprocessing import get_context
@@ -323,32 +323,94 @@ def test_interrupted_drill_keeps_its_record(
     assert [row["identity"] for row in last["failures"]] == ["reader"]
 
 
-def interrupt(target: Callable[[Any], object], *signals: signal.Signals) -> int | None:
-    """Send real signals to a child once it reports that it is ready."""
-    context = get_context("fork")
+def local_session(dsn: str) -> Any:
+    """Replace only the transport, on a disposable cluster with real logins."""
+
+    @contextmanager
+    def session(
+        self: Deployment, duty: str, database: str, *, autocommit: bool = False
+    ) -> Iterator[Any]:
+        account = self.plan()["service_accounts"][duty]
+        login = account.removesuffix(".gserviceaccount.com")
+        with closing(
+            psycopg.connect(dsn, dbname=database, user=login, autocommit=autocommit)
+        ) as db:
+            yield db
+
+    return session
+
+
+def _drill(
+    ready: Any, paths: tuple[Path, Path, Path], moment: str, nohup: bool, dsn: str
+) -> None:
+    """Run one drill in a fresh process and pause it at the given moment."""
+    patch = pytest.MonkeyPatch()
+    patch.setattr(cloudsql, "operator", lambda project: (None, OPERATOR))
+    if nohup:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    holds: list[str] = []
+
+    def pause(name: str) -> None:
+        if name == moment and len(holds) < 2:
+            ready.set()
+            sleep(60)
+
+    def race(connect: object, database: str, scope: str, checks: object) -> None:
+        # The record already names the scope that is about to be approved.
+        last = records(paths[2])[-1][-1]
+        assert (last["event"], last["scope"]) == ("approving", scope)
+        pause("race")
+
+    def hold(connect: object, database: str, scope: str) -> str:
+        holds.append(scope)
+        pause("hold")
+        return "held"
+
+    if dsn:
+        patch.setattr(Deployment, "session", local_session(dsn))
+        patch.setattr(drill, "_together", lambda count, contend: pause("race"))
+    else:
+        patch.setattr(Deployment, "session", lambda *args, **_: nullcontext())
+        patch.setattr(drill, "_require_synthetic", lambda *args: None)
+        patch.setattr(drill, "_refusal", lambda *args: "denied")
+        patch.setattr(drill, "_matrix", lambda *args: None)
+        patch.setattr(drill, "_race", race)
+        patch.setattr(drill, "_hold", hold)
+    run(*paths, "drill", "private")
+
+
+def interrupt(
+    paths: tuple[Path, Path, Path],
+    *signals: signal.Signals,
+    moment: str = "race",
+    nohup: bool = False,
+    dsn: str = "",
+) -> list[dict[str, Any]]:
+    """Send real signals to a drill once it is paused and return its record."""
+    context = get_context("spawn")
     ready = context.Event()
-    child = context.Process(target=target, args=(ready,))
+    child = context.Process(target=_drill, args=(ready, paths, moment, nohup, dsn))
     child.start()
     try:
         assert ready.wait(60) and child.pid is not None
         for number in signals:
             os.kill(child.pid, number)
         child.join(60)
-        return child.exitcode
+        assert child.exitcode == 1
     finally:
         # Only this child, and only if it is still running
         child.kill()
         child.join()
+    return records(paths[2])[-1]
 
 
 @pytest.mark.parametrize("moment", ["race", "hold"])
 @pytest.mark.parametrize(
-    ("ignored", "signals"),
+    ("nohup", "signals"),
     [
         (False, (signal.SIGHUP,)),
         (False, (signal.SIGTERM,)),
         (False, (signal.SIGHUP, signal.SIGTERM)),
-        # As under nohup
         (True, (signal.SIGHUP, signal.SIGTERM)),
     ],
 )
@@ -357,46 +419,16 @@ def test_signal_still_holds_the_scope(
     pin: Path,
     evidence: Path,
     moment: str,
-    ignored: bool,
+    nohup: bool,
     signals: tuple[signal.Signals, ...],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def child(ready: Any) -> None:
-        if ignored:
-            signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        holds = []
-
-        def pause(name: str) -> None:
-            if name == moment and not ready.is_set():
-                ready.set()
-                sleep(60)
-
-        def race(connect: object, database: str, scope: str, checks: object) -> None:
-            # The record already names the scope that is about to be approved.
-            last = records(evidence)[-1][-1]
-            assert (last["event"], last["scope"]) == ("approving", scope)
-            pause("race")
-
-        def hold(connect: object, database: str, scope: str) -> str:
-            holds.append(scope)
-            pause("hold")
-            return "held"
-
-        monkeypatch.setattr(drill, "_require_synthetic", lambda *args: None)
-        monkeypatch.setattr(drill, "_refusal", lambda *args: "denied")
-        monkeypatch.setattr(drill, "_matrix", lambda *args: None)
-        monkeypatch.setattr(Deployment, "session", lambda *args, **_: nullcontext())
-        monkeypatch.setattr(drill, "_race", race)
-        monkeypatch.setattr(drill, "_hold", hold)
-        run(settings, pin, evidence, "drill", "private")
-
-    assert interrupt(child, *signals) == 1
-    rows = records(evidence)[-1]
+    paths = (settings, pin, evidence)
+    rows = interrupt(paths, *signals, moment=moment, nohup=nohup)
     assert [row["event"] for row in rows] == [
         *("started", "identified", "approving", "failed")
     ]
     assert rows[-1]["error"] == "Interrupted"
-    assert rows[-1]["message"] == signals[ignored].name
+    assert rows[-1]["message"] == signals[nohup].name
     assert rows[-1]["scope"] == rows[-2]["scope"]
     assert rows[-1]["checks"][-1]["action"] == "hold the drill scope"
     assert rows[-1]["checks"][-1]["observed"] == "held"

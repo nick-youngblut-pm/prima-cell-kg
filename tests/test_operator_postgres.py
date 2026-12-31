@@ -11,7 +11,6 @@ from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from time import sleep
 from typing import Any
 from uuid import uuid4
 
@@ -88,18 +87,7 @@ def _cluster(
     plan = dev.plan(settings, pin)
     config = plan["sql"]
 
-    @contextmanager
-    def session(
-        self: Deployment, duty: str, database: str, *, autocommit: bool = False
-    ) -> Iterator[Database]:
-        account = self.plan()["service_accounts"][duty]
-        login = account.removesuffix(".gserviceaccount.com")
-        with closing(
-            psycopg.connect(dsn, dbname=database, user=login, autocommit=autocommit)
-        ) as db:
-            yield db
-
-    monkeypatch.setattr(Deployment, "session", session)
+    monkeypatch.setattr(Deployment, "session", unit.local_session(dsn))
     monkeypatch.setattr(cloudsql, "operator", lambda project: (None, unit.OPERATOR))
     with psycopg.connect(dsn, autocommit=True) as root, ExitStack() as cleanup:
         root.execute("CREATE ROLE cloudsqliamserviceaccount NOLOGIN")
@@ -311,17 +299,8 @@ def _interruptions(
             ).fetchone() == (True,)
 
     for number in (signal.SIGHUP, signal.SIGTERM):
-
-        def child(ready: Any) -> None:
-            def pause(count: int, race: object) -> None:
-                ready.set()
-                sleep(60)
-
-            drill._together = pause  # type: ignore[assignment]
-            run("drill", "private")
-
-        assert unit.interrupt(child, number) == 1
-        last = run.last()
+        paths = (run.settings, run.pin, run.evidence)
+        last = unit.interrupt(paths, number, dsn=dsn)[-1]
         assert (last["event"], last["message"]) == ("failed", number.name)
         assert last["checks"][-1]["observed"] == "held"
         with psycopg.connect(dsn, dbname=database) as root:
