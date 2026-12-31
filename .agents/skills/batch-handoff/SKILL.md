@@ -131,7 +131,8 @@ outside the checkout and a passing offline rehearsal. Then follow the
   digest through fenced reconciliation. Keep the full reservation charged
   until independent settlement. Supply `Receipt` only for authenticated,
   fresh final evidence for this job from approved sources. Reconcile priced
-  usage with billing once. `Inspection` describes exposure for one attempt
+  usage with billing once, within the tolerance in the owner pin. Charge the
+  billed amount and hold a bill above the reservation. `Inspection` describes exposure for one attempt
   and must never be added as another ledger entry.
 
 ## Pending deployment proof

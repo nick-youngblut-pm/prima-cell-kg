@@ -14,6 +14,7 @@ from uuid import UUID
 
 from prima_cell_kg.checkpoint import Amount, Attempt, BatchTarget, Hold, Intent, State
 from prima_cell_kg.checkpoint import Observation as JobRecord
+from prima_cell_kg.development import MAX_BILLING_TOLERANCE_USD_MICROS
 from prima_cell_kg.images import ContainerImage
 
 _CHECKPOINT = b"v1 10\n"
@@ -46,6 +47,7 @@ class Probe:
     squashfs: str
     slurm_job_id: str
     maximum_usd_micros: int
+    billing_tolerance_usd_micros: int
 
     @property
     def container(self) -> ContainerImage:
@@ -57,7 +59,7 @@ class Probe:
         # command against the verified second-phase input on a private volume.
         request = {
             **asdict(self),
-            "schema": "batch-probe-v2",
+            "schema": "batch-probe-v3",
             "platform": "linux/amd64",
             "command": "image-default",
             "mounts": [{"path": "/work", "private": True}],
@@ -130,6 +132,12 @@ def plan_probe(
         and 0 < maximum_usd_micros <= route["ceiling"],
         "invalid reservation bound",
     )
+    # Only the owner pin supplies this value. It has no default.
+    tolerance = batch.get("billing_tolerance_usd_micros")
+    _require(
+        type(tolerance) is int and 0 <= tolerance <= MAX_BILLING_TOLERANCE_USD_MICROS,
+        "missing or invalid billing tolerance",
+    )
     return Probe(
         project,
         region,
@@ -142,6 +150,7 @@ def plan_probe(
         conversion.squashfs,
         slurm_job_id,
         maximum_usd_micros,
+        tolerance,
     )
 
 
@@ -277,7 +286,10 @@ def inspect(
         and receipt.job == expected
         and type(receipt.usage_usd_micros) is int
         and type(receipt.billed_usd_micros) is int
-        and 0 <= receipt.usage_usd_micros == receipt.billed_usd_micros <= maximum,
+        and 0 <= receipt.usage_usd_micros <= maximum
+        and 0 <= receipt.billed_usd_micros <= maximum
+        and abs(receipt.billed_usd_micros - receipt.usage_usd_micros)
+        <= probe.billing_tolerance_usd_micros,
         "accounting mismatch",
     )
     return Inspection(state, digest, receipt.billed_usd_micros, False)

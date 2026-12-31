@@ -50,6 +50,7 @@ def development(registry: str = "test-registry", digest: str = OCI) -> dict[str,
         "batch": {
             "subnetwork": f"projects/{PROJECT}/regions/{REGION}/subnetworks/test-subnet",
             "machine_type": "test-machine",
+            "billing_tolerance_usd_micros": 0,
         },
         "service_accounts": {
             "reader": WORKER.replace("worker", "reader"),
@@ -261,6 +262,55 @@ def test_conflicting_accounting(receipt: Receipt) -> None:
         inspect(PROBE, SAVED, (DONE,), slurm=SLURM, receipt=receipt)
 
 
+def tolerant(tolerance: Any, maximum: int = 100_000) -> Probe:
+    target = development()
+    target["proposed_routes"]["batch"]["ceiling"] = maximum
+    target["batch"]["billing_tolerance_usd_micros"] = tolerance
+    return plan(development=target, maximum_usd_micros=maximum)
+
+
+@pytest.mark.parametrize(
+    ("usage", "billed", "accepted"),
+    [
+        (50_000, 50_000, True),
+        (50_000, 100_000, True),
+        (50_000, 0, True),
+        (49_999, 100_000, False),
+        (50_001, 0, False),
+        # Within the tolerance, but above the reservation.
+        (100_000, 100_001, False),
+        (100_001, 100_000, False),
+        (0, -1, False),
+    ],
+)
+def test_billing_tolerance(usage: int, billed: int, accepted: bool) -> None:
+    probe = tolerant(50_000)
+    saved = replace(SAVED, request_digest=probe.request_digest)
+    job = saved.bind(probe)
+    done = (replace(DONE, job=job),)
+    receipt = Receipt(job, usage, billed)
+    if not accepted:
+        with pytest.raises(ValueError, match="accounting mismatch"):
+            inspect(probe, saved, done, slurm=SLURM, receipt=receipt)
+        return
+    result = inspect(probe, saved, done, slurm=SLURM, receipt=receipt)
+    assert (result.charged_usd_micros, result.outstanding) == (billed, False)
+
+
+@pytest.mark.parametrize("tolerance", [None, 50_001, -1, True, "0"])
+def test_invalid_billing_tolerance(tolerance: Any) -> None:
+    with pytest.raises(ValueError, match="billing tolerance"):
+        tolerant(tolerance)
+
+
+def test_billing_tolerance_is_part_of_the_approved_request() -> None:
+    target = development()
+    del target["batch"]["billing_tolerance_usd_micros"]
+    with pytest.raises(ValueError, match="billing tolerance"):
+        plan(development=target)
+    assert tolerant(1).request_digest != tolerant(2).request_digest
+
+
 def test_no_settlement_while_running() -> None:
     with pytest.raises(ValueError):
         inspect(PROBE, SAVED, (Observation(JOB, "running", "test-log"),), receipt=FINAL)
@@ -275,9 +325,9 @@ def test_running_cannot_return_to_pending() -> None:
         )
 
 
-def test_v2_request_digest() -> None:
+def test_v3_request_digest() -> None:
     assert PROBE.request_digest == (
-        "c02deb70a3658f3d85ed16b4641c832e1e0f6a2411a2b9b326b764581186cc6b"
+        "397b3f57ab104bbe9470cfd991ba527079b3362ea55cf16fab71ad868fcdd8c1"
     )
 
 

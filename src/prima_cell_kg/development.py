@@ -43,6 +43,9 @@ HISTORIES: dict[str, History] = {
 _ROUTES = {"slurm": "cpu_seconds", "batch": "usd_micros", "model": "tokens"}
 _NAME = r"[a-z][a-z0-9-]{0,61}[a-z0-9]"
 _PROJECT = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
+# The most a final Batch bill may differ from priced usage, 0.05 USD per job.
+# The owner approved this for M1 development. The pin sets the value in force.
+MAX_BILLING_TOLERANCE_USD_MICROS = 50_000
 
 
 def _fields(value: object, fields: set[str]) -> dict[str, Any]:
@@ -106,6 +109,7 @@ def development_plan(
             {
                 "development_project",
                 "development_project_number",
+                "batch_billing_tolerance_usd_micros",
                 "iam_marker",
                 "administrator",
                 "allow_postgres_creator",
@@ -120,6 +124,9 @@ def development_plan(
         raise ValueError("Invalid private development configuration") from None
     project = _name(pin["development_project"], _PROJECT)
     project_number = _limit(pin["development_project_number"])
+    tolerance = _limit(pin["batch_billing_tolerance_usd_micros"], minimum=0)
+    if tolerance > MAX_BILLING_TOLERANCE_USD_MICROS:
+        raise ValueError("Batch billing tolerance exceeds the approved maximum")
     if pin["iam_marker"] not in ("", "cloudsqliamserviceaccount"):
         raise ValueError("Unsupported IAM marker")
     allow_creator = pin["allow_postgres_creator"]
@@ -225,6 +232,7 @@ def development_plan(
             f"/subnetworks/{config['batch_subnetwork']}",
             "machine_type": config["batch_machine_type"],
             "worker": "batch_pull",
+            "billing_tolerance_usd_micros": tolerance,
         },
         "registry": repository,
         "gar": {

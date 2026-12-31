@@ -1,6 +1,7 @@
 # The infrastructure owner supplies these independently, outside the checkout.
 development_project = ""
 development_project_number = 0 # proves who owns a globally named bucket
+batch_billing_tolerance_usd_micros = 0 # final bill against priced usage per job, at most 50000
 iam_marker = "" # empty for plain roles, cloudsqliamserviceaccount for verified IAM roles
 
 administrator = "" # one dedicated keyless service account ID

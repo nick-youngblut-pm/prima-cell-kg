@@ -156,6 +156,7 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         "/subnetworks/test-batch-subnetwork",
         "machine_type": "test-batch-machine-type",
         "worker": "batch_pull",
+        "billing_tolerance_usd_micros": 0,
     }
     # Only the identity that can read the registry may run the Batch job.
     for duty, account in result["service_accounts"].items():
@@ -239,6 +240,24 @@ def test_object_scope(settings: Path, pin: Path, tier: str) -> None:
     assert f"test-{tier}-prefix/file".startswith(prefix)
     assert not f"test-{tier}-prefix-other/file".startswith(prefix)
     assert not "other/file".startswith(prefix)
+
+
+def test_billing_tolerance_comes_only_from_the_owner(settings: Path, pin: Path) -> None:
+    field = "batch_billing_tolerance_usd_micros"
+    original = pin.read_text()
+    assert f"{field} = 0 " in original
+    pin.write_text(original.replace(f"{field} = 0 ", f"{field} = 50000 "))
+    assert plan(settings, pin)["batch"]["billing_tolerance_usd_micros"] == 50_000
+    for line in (f"{field} = 50001 ", f"{field} = -1 ", f"{field} = true ", "# "):
+        pin.write_text(original.replace(f"{field} = 0 ", line))
+        with pytest.raises(ValueError):
+            plan(settings, pin)
+    # The workload settings cannot supply it, with or without the pin.
+    settings.write_text(f"{field} = 50000\n" + settings.read_text())
+    for text in (original, original.replace(f"{field} = 0 ", "# ")):
+        pin.write_text(text)
+        with pytest.raises(ValueError, match="development"):
+            plan(settings, pin)
 
 
 def test_cpu_only(settings: Path, pin: Path) -> None:

@@ -129,7 +129,11 @@ def build(
         .replace("max_parallel_jobs = 10", "max_parallel_jobs = 1")
         .replace("max_age_seconds = 10", "max_age_seconds = 120")
     )
-    pin.write_text(pin.read_text().replace("p001_authority", AUTHORITY_REVISION))
+    pin.write_text(
+        pin.read_text()
+        .replace("p001_authority", AUTHORITY_REVISION)
+        .replace("tolerance_usd_micros = 0", "tolerance_usd_micros = 1")
+    )
     squashfs = root / "image.sqsh"
     squashfs.write_bytes(SQUASHFS)
     (root / "attempts").mkdir()
@@ -254,15 +258,16 @@ def rehearse_batch(world: World, approve: Approve, apply: Apply) -> None:
     bill = ["--usage-usd-micros", "315", "--receipt-id", "bill-1"]
     bill += ["--observed-at", str(world.now())]
     with pytest.raises(ValueError, match="accounting mismatch"):
-        world.execute("cloud", "settle", "probe", *bill, "--billed-usd-micros", "316")
+        world.execute("cloud", "settle", "probe", *bill, "--billed-usd-micros", "317")
     receipt = world.execute(
-        "cloud", "settle", "probe", *bill, "--billed-usd-micros", "315"
+        "cloud", "settle", "probe", *bill, "--billed-usd-micros", "316"
     )
-    assert receipt["units"] == 315
+    # One millionth is within the pinned tolerance. The bill is charged.
+    assert receipt["units"] == 316
     apply("cloud", receipt)
     final = world.execute("cloud", "inspect")
     balances = {b["route"]: b for b in final["balances"]}
-    assert balances["batch"]["charged"]["units"] == 315
+    assert balances["batch"]["charged"]["units"] == 316
     assert balances["batch"]["outstanding"] == 0
     with pytest.raises(Hold):
         world.execute("cloud", "submit", "probe")
@@ -482,6 +487,19 @@ def test_changed_configuration_leaves_the_approved_scope(local: Local) -> None:
     with pytest.raises(Hold, match="no approved scope"):
         world.execute("run", "submit", "write")
     assert not world.cluster.rows
+
+
+def test_run_file_cannot_set_the_billing_tolerance(local: Local) -> None:
+    world = local.world
+    world.configure("cloud", "batch", dict(BATCH))
+    path = world.root / "cloud.toml"
+    original = path.read_text()
+    for prefix in ("", "batch_"):
+        line = prefix + "billing_tolerance_usd_micros = 9\n"
+        for text in (line + original, original + line):
+            path.write_text(text)
+            with pytest.raises(Hold, match="invalid private configuration"):
+                world.execute("cloud", "scope")
 
 
 def test_batch_needs_the_named_slurm_result(local: Local) -> None:
