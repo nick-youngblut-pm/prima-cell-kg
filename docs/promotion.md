@@ -11,12 +11,13 @@ The independent administrator applies the protected history using the
 administrator login pinned in private configuration.
 
 ```python
-from prima_cell_kg.schema import upgrade, verify_revision
+from prima_cell_kg.authority import AUTHORITY_REVISION, install_authority
+from prima_cell_kg.schema import verify_revision
 
-upgrade(owner, "protected", "p003_control_lock", protected_admin=configured_login)
+install_authority(owner, protected_admin=configured_login)
 owner.commit()
 with fresh_owner.transaction():
-    verify_revision(fresh_owner, "protected", "p003_control_lock")
+    verify_revision(fresh_owner, "protected", AUTHORITY_REVISION)
 ```
 
 The migration preserves the [authority ledger](authority.md) and installs an
@@ -42,6 +43,8 @@ review and scope records, validation, requirements and history. Grant only
 the required verification, locking and recording functions. The accountant
 gets `rehearsal.confirm`. Development withholds `rehearsal.authorize` even
 from the approver. That separate authorization is only exercised in the fixture.
+The provisioned publication login therefore cannot read calibration or
+unattended records, and every automatic request there is refused.
 Never share these credentials, pool across identities or expose a general
 SQL interface. The publisher code is trusted to verify external files,
 the restore, the working graph and the retained reviews. The protected
@@ -64,8 +67,10 @@ request = Request(manifest_sha256, expected_generation, automatic=False)
 An independent validator registers the immutable manifest reference,
 manifest digest and logical digest against the private snapshot in
 `snapshot_catalog.manifest`. Create a `Validation` for this request using
-the [operational profiles and checks](operations.md). Use one accepted
-record per frozen member and the protected release UUID registry. Require
+the [operational profiles and checks](operations.md). Derive both profiles
+from their frozen snapshots and label them from the protected release UUID
+registry. The publisher rebuilds them and refuses any difference. It also
+refuses an unexplained loss of released evidence. Require
 the previous profile except on first publication. Bind both profiles,
 all checks and the request to `Validation.digest`. Require independent
 verification of the exact inputs, including the representative SDK
@@ -105,16 +110,26 @@ The accountant independently verifies actual dispatch times.
   `authority.approve_candidate(scope_id, request.digest)`.
 - For an automatic simulation, the scope approver calls
   `rehearsal.authorize` with the request digest, retry and concurrency caps,
-  independent evidence of recovery with outstanding costs and rejection
-  outside scope, and an expiry within the scope. Require both compute and
+  digests of the retained recovery and denial `Drill` reports, and an expiry within the scope. Require both compute and
   model limits. For compute, the publisher counts retries by task digest
   and concurrent reservations from creation through receipt or cancellation.
-  The administrator separately records current passing
-  challenge evidence in `rehearsal.calibration` for every required pair.
+  The administrator separately records every calibration outcome in
+  `rehearsal.calibration_outcome`, with its retained report digest, custodian,
+  producer login, result and expiry. The custodian cannot be a producer or
+  reviewer. `calibration_scopes` lists the scopes to evaluate and
+  `Scope.coverage` gives their keys.
+  Before the challenge, the scope approver calls
+  `rehearsal.approve_calibration(scope_id, coverage, maximum_false_acceptance, minimum_confidence)`
+  once per key. The publisher refuses a report with a looser error limit or
+  lower confidence. There is no default. An outcome recorded without an
+  earlier limit never counts. The ledger can only order the approval against
+  the recorded outcome, so the custodian must confirm when the challenge ran.
   Coverage binds source form, predicate, evidence class, both models and
   versions, both prompts, adapter rules and both review and snapshot
-  policies. Any gap requires a separate manually approved request. A local
-  [synthetic report](calibration.md) cannot grant authorization.
+  policies. Only the latest outcome counts. A failure, expiry or
+  `invalidated_at` blocks automatic publication until a new evaluation
+  passes. Any gap requires a separate manually approved request. A
+  [synthetic report](calibration.md) grants no live authority.
 - After approval, an independent accountant reconciles the complete
   provider and scheduler records, including the main model session,
   delegates, retries and every outstanding attempt. Check all enabled
@@ -134,7 +149,11 @@ The accountant independently verifies actual dispatch times.
 ## Publish and recover
 
 Call `promote` in the restricted job with idle connections, a trusted
-immutable directory and independently resolved records. Never take a path,
+immutable directory and independently resolved records. An automatic
+request also needs `reports`, the encoded `Calibration` for every required
+pair and the recovery and denial `Drill` for every scope. The job matches
+each one to its protected digest, repeats the evaluation and refuses a
+failed check or a different scope, policy, custodian or producer. Never take a path,
 database handle, Python object or asserted balance from a producer.
 Before reading the export, the job resolves the registered snapshot from
 the protected request. It serializes changes, locks the protected records
@@ -165,8 +184,30 @@ release. A completed retry returns the original generation
 even after a later publication. A stale request cannot replace a newer
 generation. A rollback must pass the same checks again.
 
+### Rebuild after an older profile
+
+Before revision `p004_calibration` the caller supplied the release profile.
+If a disposable database published with a profile that differs from the
+derived one, it refuses every later publication, because the active profile
+can never match its snapshot. Rebuild it. Never edit `rehearsal.history`.
+
+1. Keep the retained reviews, reports and exported files.
+2. Create a fresh database and install both histories.
+3. Admit the same reviewed records again under current approvals.
+4. Freeze a new snapshot, derive its profile and publish it as generation 1.
+
+### Clear a loss caused by a new experiment link
+
+A report that only cites a paper is released while every experiment linked
+to that paper is in its source. Linking another experiment later removes the
+report from the next snapshot, and promotion stops with `unexplained_loss`.
+The link has a time but no reviewer, so it is not an accepted reason. Check
+the link first. If it is right, submit a reviewed withdrawal or correction of
+the report and freeze again. The loss then counts as a correction.
+
 `rehearsal.active` records the latest committed selection. It conveys no
-right to read historical or active data. A separate restricted resolver
-must check current rights, purpose, audience and serving generation on
-every access. Live calibration, deployed metering, enforcement of scheduler
+right to read historical or active data. The [resolver](snapshots.md#resolve-a-published-name)
+checks publication and the serving generation. The restricted job that
+calls it must also check current rights, purpose and audience on every
+access. Live calibration, deployed metering, enforcement of scheduler
 limits, immutable storage and consumer access remain outside this rehearsal.

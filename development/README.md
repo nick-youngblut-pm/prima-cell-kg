@@ -351,9 +351,9 @@ step, target, time and result in restricted audit evidence.
    stop here.** Keep workloads out and end the access window as described
    below. Later steps require separate approval.
 3. For the private database call `migrate(db)` once per history.
-   The working owner uses `working` through `w010_admission_lock` and owns
+   The working owner uses `working` through `w011_report_coverage` and owns
    `kg`, `snapshot_catalog` and the public rights ledger. The protected owner
-   uses `authority` through `p003_control_lock` and owns `authority` and
+   uses `authority` through the protected head and owns `authority` and
    `rehearsal`. Each owns only its own revision table. Use
    `working.seal_private(db)` to revoke both CREATE grants from both owners.
    Keep the provisioner outside application operations.
@@ -377,8 +377,10 @@ step, target, time and result in restricted audit evidence.
    Call `restore_and_grant(db, directory)` as the development administrator
    with an idle, exclusive connection and an independently staged directory.
    The script calls [`restore_release`](../docs/export.md) on this fresh,
-   closed database. The loader applies `s001_projection` before copying
-   verified Parquet through `COPY FROM STDIN`.
+   closed database. The loader applies the serving revision sealed in the
+   release before copying verified Parquet through `COPY FROM STDIN`. Pin the
+   same revision in the plan (`s002_report_coverage` for new exports). A
+   mismatch leaves the copy closed.
    After the private load commits, the provisioner revokes serving CREATE
    on the database and public schema. The script rechecks the target and
    reader, read-only views, revision, sealed files and restored results

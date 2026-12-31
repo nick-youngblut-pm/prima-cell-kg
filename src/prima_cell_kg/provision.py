@@ -12,11 +12,12 @@ from typing import Any, Literal
 import psycopg
 from psycopg import sql
 
+from prima_cell_kg.authority import AUTHORITY_REVISION
 from prima_cell_kg.development import HISTORIES, VIEWS, development_plan
 from prima_cell_kg.schema import Database, _upgrade, verify_revision
 
-WORKING = "w010_admission_lock"
-PROTECTED = "p003_control_lock"
+WORKING = "w011_report_coverage"
+PROTECTED = AUTHORITY_REVISION
 
 
 def plan_digest(plan: dict[str, Any]) -> str:
@@ -138,9 +139,12 @@ class Target:
         ):
             raise ValueError("Unsupported authority target")
         if step == "restore":
-            from prima_cell_kg.export import SERVING
+            from prima_cell_kg.export import FORMATS
 
-            if not config["restores"].get(self.tier) or revisions["serving"] != SERVING:
+            if (
+                not config["restores"].get(self.tier)
+                or revisions["serving"] not in FORMATS
+            ):
                 raise ValueError("Approved serving restore required")
 
     @contextmanager
@@ -383,6 +387,8 @@ class Target:
             db.execute("SET LOCAL row_security = off")
             if verify_restore(db, directory, digest) != loaded:
                 raise RuntimeError("Restore receipt changed")
+            if loaded.serving_revision != config["revisions"]["serving"]:
+                raise ValueError("Release differs from the pinned serving revision")
             reader = sql.Identifier(login)
             db.execute(sql.SQL("GRANT USAGE ON SCHEMA serving TO {}").format(reader))
             views = sql.SQL(", ").join(sql.Identifier("serving", v) for v in VIEWS)
@@ -633,6 +639,7 @@ def _working(config: dict[str, Any]) -> Grants:
             kg.artifact kg.artifact_experiment kg.derivation kg.experiment kg.experiment_publication
             kg.experiment_sample kg.sample kg.publication kg.artifact_exclusion kg.artifact_supersession
             kg.predicate kg.entity kg.assertion kg.context kg.context_term kg.context_component
+            kg.technical_context
             kg.admission_batch kg.admission_change kg.evidence""",
         )
     grants |= _rights(admit, "SELECT", "kg.assertion_artifact kg.replacement_target")

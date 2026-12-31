@@ -19,6 +19,7 @@ from pyarrow import parquet
 
 from prima_cell_kg._projection import INTEGERS, LISTS, TABLES, Table
 from prima_cell_kg.consensus import SCORING_VERSION, verify_consensus
+from prima_cell_kg.operations import Stage, measured, observe
 from prima_cell_kg.schema import Database, upgrade, verify_revision
 from prima_cell_kg.snapshot import (
     default_policy,
@@ -27,8 +28,15 @@ from prima_cell_kg.snapshot import (
     verify_lineage,
 )
 
-SERVING = "s001_projection"
-WORKING = "w010_admission_lock"
+SERVING = "s002_report_coverage"
+WORKING = "w011_report_coverage"
+_PRIOR = ("w009_consensus", "w010_admission_lock")
+# Tables and working revisions of each sealed serving revision. New exports use
+# SERVING. Earlier artifacts restore at their own revision without the later tables.
+FORMATS = {
+    "s001_projection": (TABLES[:-1], _PRIOR),
+    SERVING: (TABLES, (*_PRIOR, WORKING)),
+}
 VOCABULARY = "w003_identity+w004_context"
 FORMAT = "default-parquet-v1"
 
@@ -67,7 +75,7 @@ def _schema(table: Table) -> pa.Schema:
     for name in table.columns.split():
         if name in INTEGERS:
             kind = pa.int64()
-        elif name == "is_symmetric":
+        elif name in ("is_symmetric", "confounded"):
             kind = pa.bool_()
         elif name in LISTS:
             kind = pa.list_(pa.field("element", pa.string()))
@@ -77,10 +85,10 @@ def _schema(table: Table) -> pa.Schema:
     return pa.schema(fields)
 
 
-def _schema_digest() -> str:
+def _schema_digest(tables: tuple[Table, ...]) -> str:
     return _digest(
         _canonical(
-            {t.name: [(f.name, str(f.type)) for f in _schema(t)] for t in TABLES}
+            {t.name: [(f.name, str(f.type)) for f in _schema(t)] for t in tables}
         )
     )
 
@@ -113,17 +121,17 @@ def _checked(path: Path, expected: str) -> bytes:
     return data
 
 
-def _working(db: Database, snapshot_id: str) -> Rows:
+def _working(db: Database, snapshot_id: str, serving: str = SERVING) -> Rows:
     verify_revision(db, "working", WORKING)
     snapshot = load_snapshot(db, snapshot_id)
     pins, reporting = verify_lineage(db, snapshot_id)
     verify_consensus(db, snapshot_id)
     rows: Rows = {}
-    for table in TABLES:
+    for table in FORMATS[serving][0]:
         params = [snapshot_id]
         if table.name == "snapshot":
             params.extend(
-                (SERVING, VOCABULARY, default_policy(snapshot.audience).decode())
+                (serving, VOCABULARY, default_policy(snapshot.audience).decode())
             )
         rows[table.name] = sorted(
             db.execute(table.query, params).fetchall(), key=_canonical
@@ -136,14 +144,22 @@ def _working(db: Database, snapshot_id: str) -> Rows:
     return rows
 
 
+def _format(header: dict[str, Any]) -> tuple[tuple[Table, ...], tuple[str, ...]]:
+    known = FORMATS.get(str(header.get("serving_revision")))
+    if known is None:
+        raise ValueError("Unsupported serving revision")
+    return known
+
+
 def _summary(rows: Rows, answers: str) -> dict[str, Any]:
     if len(rows["snapshot"]) != 1:
         raise ValueError("Expected one private default snapshot")
     header = dict(zip(TABLES[0].columns.split(), rows["snapshot"][0], strict=True))
     policy = default_policy(str(header["audience"]))
+    tables, compatible = _format(header)
     if (
-        header["working_revision"] not in ("w009_consensus", WORKING)
-        or header["serving_revision"] != SERVING
+        header["working_revision"] not in compatible
+        or rows.keys() != {t.name for t in tables}
         or header["vocabulary_version"] != VOCABULARY
         or header["scoring_version"] != SCORING_VERSION
         or header["policy"] != policy.decode()
@@ -165,7 +181,7 @@ def _summary(rows: Rows, answers: str) -> dict[str, Any]:
         "policy": json.loads(policy),
         "format": FORMAT,
         "answers_sha256": answers,
-        "schema_sha256": _schema_digest(),
+        "schema_sha256": _schema_digest(tables),
         "logical_sha256": _digest(_canonical(rows)),
         "consensus_sha256": _digest(
             _canonical([rows["consensus"], rows["consensus_input"]])
@@ -178,7 +194,7 @@ def _stage(directory: Path, rows: Rows, answers: str) -> bytes:
     directory.mkdir(mode=0o700)
     _sync_directory(directory.parent)
     files = []
-    for table in TABLES:
+    for table in _format(summary)[0]:
         columns = table.columns.split()
         records = [dict(zip(columns, row, strict=True)) for row in rows[table.name]]
         batch = pa.Table.from_pylist(records, schema=_schema(table))
@@ -205,19 +221,18 @@ def _stage(directory: Path, rows: Rows, answers: str) -> bytes:
 
 def _decode(directory: Path, manifest: bytes) -> tuple[Rows, VerifiedRelease]:
     info = json.loads(manifest)
-    if (
-        not isinstance(info, dict)
-        or info.get("format") != FORMAT
-        or (info.get("schema_sha256") != _schema_digest())
-    ):
-        raise ValueError("Unsupported Parquet format or schema")
+    if not isinstance(info, dict) or info.get("format") != FORMAT:
+        raise ValueError("Unsupported Parquet format")
+    tables = _format(info)[0]
+    if info.get("schema_sha256") != _schema_digest(tables):
+        raise ValueError("Unsupported Parquet schema")
     parent = _checked(directory / "release.json", info.get("parent_sha256", ""))
     inventory = json.loads(parent)
     files = inventory.get("files") if isinstance(inventory, dict) else None
-    if not isinstance(files, list) or len(files) != len(TABLES):
+    if not isinstance(files, list) or len(files) != len(tables):
         raise ValueError("Incomplete file inventory")
     rows: Rows = {}
-    for table, entry in zip(TABLES, files, strict=True):
+    for table, entry in zip(tables, files, strict=True):
         # Paths are always local constants. Decode the same bytes we verified.
         if not isinstance(entry, dict):
             raise TypeError("Invalid file entry")
@@ -458,10 +473,12 @@ def _check_closure(db: Database) -> None:
 
 
 def _projection(db: Database, release: VerifiedRelease) -> None:
-    verify_revision(db, "serving", SERVING)
+    # Never upgrade a restored copy in place. It stops matching its release, so
+    # this check refuses it. Restore the sealed files into a new database.
+    verify_revision(db, "serving", release.serving_revision)
     _check_closure(db)
     rows: Rows = {}
-    for table in TABLES:
+    for table in FORMATS[release.serving_revision][0]:
         query = sql.SQL("SELECT {} FROM {}").format(
             sql.SQL(", ").join(map(sql.Identifier, table.columns.split())),
             sql.Identifier("projection", table.name),
@@ -491,14 +508,20 @@ def _load(
     if db.info.transaction_status != TransactionStatus.IDLE:
         raise RuntimeError("Restore requires an idle target connection")
     rows, release = _decode(directory, manifest)
+    observe(
+        release.manifest_sha256,
+        release.membership_sha256,
+        release.policy_sha256,
+        len(rows["membership"]),
+    )
     with db.transaction():
         db.execute("SET LOCAL search_path = pg_catalog, public, pg_temp")
         db.execute("SET LOCAL row_security = off")
         db.execute("SET LOCAL statement_timeout = '30s'")
         _check_target(db, administrator)
-        upgrade(db, "serving", SERVING)
+        upgrade(db, "serving", release.serving_revision)
         with db.cursor() as cursor:
-            for table in TABLES:
+            for table in FORMATS[release.serving_revision][0]:
                 statement = sql.SQL("COPY {} ({}) FROM STDIN").format(
                     sql.Identifier("projection", table.name),
                     sql.SQL(", ").join(map(sql.Identifier, table.columns.split())),
@@ -510,6 +533,7 @@ def _load(
     return release
 
 
+@measured(Stage.RESTORE)
 def restore_release(
     target: Database,
     directory: Path,
@@ -526,6 +550,7 @@ def restore_release(
     )
 
 
+@measured(Stage.EXPORT)
 def export_release(
     working: Database, target: Database, root: Path, snapshot_id: str
 ) -> VerifiedRelease:
@@ -576,7 +601,7 @@ def verify_projection(
     verified = verify_restore(target, release.directory, release.manifest_sha256)
     if verified != release:
         raise ValueError("Unbound release receipt")
-    rows = _working(working, release.snapshot_id)
+    rows = _working(working, release.snapshot_id, release.serving_revision)
     summary = _summary(rows, _answers(working, release.snapshot_id, working=True))
     if (summary["logical_sha256"], summary["answers_sha256"]) != (
         release.logical_sha256,

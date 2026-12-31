@@ -41,7 +41,12 @@ from prima_cell_kg.checkpoint import (
 )
 from prima_cell_kg.checkpoint_storage import Journal, Stored
 from prima_cell_kg.images import ContainerImage
-from prima_cell_kg.operations import IntegrityChecks, ReleaseProfile, compare_releases
+from prima_cell_kg.operations import (
+    IntegrityChecks,
+    ReleaseProfile,
+    Removal,
+    compare_releases,
+)
 from prima_cell_kg.schema import verify_revision
 
 Connection = psycopg.Connection[tuple[object, ...]]
@@ -712,6 +717,7 @@ def request_publication(
     previous: ReleaseProfile | None,
     profile: ReleaseProfile,
     checks: IntegrityChecks,
+    removed: Mapping[Removal, int] | None = None,
     automatic: bool = False,
     calibration: tuple[SyntheticReport, ...] = (),
 ) -> Handoff:
@@ -730,7 +736,7 @@ def request_publication(
         (previous is None) == (publication.expected_generation == 0),
         "missing or unexpected previous release",
     )
-    compare_releases(previous, profile, checks).require_integrity()
+    compare_releases(previous, profile, checks, removed=removed).require_integrity()
     recovered = store.recover(current)
     manifest = recovered.manifest
     exposure = accounting.check(manifest, now)

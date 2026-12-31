@@ -36,7 +36,7 @@ def example(settings: Path, pin: Path) -> tuple[Schedule, Probe]:
         .replace("max_attempts = 10", "max_attempts = 2")
         .replace("max_age_seconds = 10", "max_age_seconds = 120")
     )
-    pin.write_text(pin.read_text().replace("p000_base", AUTHORITY_REVISION))
+    pin.write_text(pin.read_text().replace("p001_authority", AUTHORITY_REVISION))
     development = test_development.plan(settings, pin)
     controls = Controls.from_plan(development)
     cost = Amount(

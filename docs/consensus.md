@@ -1,7 +1,7 @@
 # Descriptive consensus for a frozen snapshot
 
 The consensus tables start at `w009_consensus`. For current snapshots,
-explicitly apply and verify the working head `w010_admission_lock` under
+explicitly apply and verify the working head `w011_report_coverage` under
 the working migration owner before building. Use the trusted builder
 and a private [frozen snapshot](snapshots.md) with scoring version
 `descriptive-v1`. The builder needs full read access to the selected working
@@ -41,8 +41,10 @@ lineages with `verify_lineage`. Publication requires its own current checks.
 Score observed `regulates` reports with an explicit pass under `assay-v1`,
 an activity readout, known conditions and exact or explicitly independent
 scope. A qualified null requires the evidence interval inside the assay's
-predefined bounds of −0.1 and 0.1. Reject mixed readouts or conditions on
-one assertion. Keep method-specific estimates and intervals on the evidence.
+predefined bounds of −0.1 and 0.1. Refuse the snapshot if eligible reports on
+one assertion mix conditions. A report that fails the rule is counted as
+excluded and cannot cause this refusal, whatever its readout or conditions.
+Keep method-specific estimates and intervals on the evidence.
 Inferred effects and hypotheses cannot establish observed effects.
 
 Compare signs only for the exclusive direct binding assay with the same
@@ -78,10 +80,14 @@ to see the disagreement.
   Source reporting capabilities are unknown for this synthetic version.
   Replication remains unassessed with fewer than two informative groups.
 - Unknown independence, including publication-only coverage, and overlapping
-  reports have separate report counts. Unknown independence appears only
+  reports have separate report counts. `sensitivity_low` and
+  `sensitivity_high` bound how many more independent estimates those
+  reports could add to the claim, from none to one each. The bounds never
+  enter eligible or voting. Unknown independence appears only
   under the report's own sign. Read both claims to check this coverage.
   Excluded counts authorized reports withheld by the scoring rule.
-  Outside-snapshot exclusions belong only to a separate audit.
+  Reports removed before the freeze are counted only in the owner's
+  [audit table](snapshots.md#build-and-consume), never in a release.
 - Traceable opposite reports considered for independence that do not report
   support appear as `comparison_only`. They enter the input count and digest
   only. These rows, unknown origins, overlaps and exclusions have no voting
