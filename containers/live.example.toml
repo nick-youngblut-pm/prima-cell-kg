@@ -11,6 +11,6 @@ bin = "/usr/bin" # absolute directory of sbatch, srun, squeue and sacct
 account = ""
 qos = "" # verified as not preemptible
 allocation_cpus = 0 # CPUs allocated to a one-CPU request, 2 for whole cores
-kill_grace_seconds = 0 # more than KillWait + OverTimeLimit, checked on use
+kill_grace_seconds = 0 # at least KillWait + OverTimeLimit + 60, checked on use
 attempts = "" # restricted directory visible to workers
 squashfs = "" # absolute path of the converted image

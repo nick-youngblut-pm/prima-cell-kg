@@ -116,7 +116,8 @@ Disable automatic retries and confirm site policy enforces the bounds.
   Charge allocated rather than requested CPUs, for the time limit plus the
   time the scheduler takes to end a job. Set both explicitly as
   `allocation_cpus` and `kill_grace_seconds`. The grace must exceed
-  `KillWait` plus `OverTimeLimit`. `scope` and every submission read both from
+  `KillWait` plus `OverTimeLimit` by at least 60 seconds, because jobs can end
+  later than those settings suggest. `scope` and every submission read both from
   `scontrol show config` and refuse a smaller one. For example, a scheduler
   that hands out two CPUs and a grace of 150 seconds require
   2 x (300 + 150) = 900 CPU-seconds per attempt, not 300.
@@ -222,7 +223,7 @@ No case below assumes that a job did not run.
 | Situation | What to do |
 | --- | --- |
 | The ledger refused a reservation | Fix the printed reason. `inspect` clears the unused attempt after the ledger and the backend both show nothing. |
-| Batch refused the request or never answered | Wait a minute and `inspect`. If the job is absent, the accountant looks for its creation in the audit log. Only if there is none, the accountant settles it as cancelled with zero use. `inspect` then accepts it. |
+| Batch refused the request or never answered | Wait at least 15 minutes and `inspect`. If the job is absent, the accountant looks for its creation in the audit log twice, a few minutes apart, because entries can arrive late. Only if both checks find none, the accountant settles it as cancelled with zero use. `inspect` then accepts it. |
 | Someone cancelled a job | `inspect`, then `settle`. A job that never started settles as cancelled. One that started counts as failed and settles with its real usage. |
 | Someone deleted a Batch job | Permanent hold. The accountant settles from billing records, outside this tool. Never delete a job before settlement. |
 | The process died during `inspect` | `inspect` again after the lease expires. This never submits. If an attempt then shows as failed or cancelled, the hold stays and that work needs a new scope. `settle` still works. |

@@ -436,7 +436,7 @@ def test_run_limits_stay_below_the_shared_ceilings(local: Local) -> None:
 
 
 def test_scope_refuses_a_short_kill_grace(local: Local) -> None:
-    local.world.cluster.config = "KillWait = 150 sec\nOverTimeLimit = 0 min\n"
+    local.world.cluster.config = "KillWait = 91 sec\nOverTimeLimit = 0 min\n"
     with pytest.raises(Hold, match="kill grace"):
         started(local)
 

@@ -35,6 +35,8 @@ from tools.batch_handoff import _CHECKPOINT, _RESULT
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "containers" / "slurm.toml"
 WALL_SECONDS = 300
+# Jobs have ended up to half a minute later than the scheduler settings allow.
+MARGIN_SECONDS = 60
 COMMAND_SECONDS = 60
 Phase = Literal["write", "resume"]
 OUTPUT: dict[str, bytes] = {"write": _CHECKPOINT, "resume": _RESULT}
@@ -113,7 +115,7 @@ class Site:
     # CPUs the scheduler allocates to a one-CPU request, for example 2 where it
     # hands out whole cores.
     allocation_cpus: int
-    # More than KillWait plus OverTimeLimit, to cover the time between checks.
+    # At least MARGIN_SECONDS over KillWait plus OverTimeLimit
     kill_grace_seconds: int
     attempts: str
     squashfs: str
@@ -151,8 +153,8 @@ def check_grace(site: Site, run: Runner = run) -> None:
     over = re.findall(r"^OverTimeLimit\s*= (\d+) min$", output, re.MULTILINE)
     _require(len(kill) == len(over) == 1, "unknown scheduler kill delay")
     _require(
-        site.kill_grace_seconds > int(kill[0]) + 60 * int(over[0]),
-        "kill grace does not exceed the scheduler's kill delay",
+        site.kill_grace_seconds >= int(kill[0]) + 60 * int(over[0]) + MARGIN_SECONDS,
+        "kill grace is too close to the scheduler's kill delay",
     )
 
 

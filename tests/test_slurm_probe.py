@@ -42,7 +42,7 @@ class Cluster:
     calls: list[tuple[list[str], str]] = field(default_factory=list)
     lose_ack: bool = False
     accounting: bool = True
-    config: str = "KillWait                = 120 sec\nOverTimeLimit           = 0 min\n"
+    config: str = "KillWait                = 90 sec\nOverTimeLimit           = 0 min\n"
 
     def __call__(self, argv: Sequence[str], *, stdin: str, timeout: int) -> str:
         assert 0 < timeout <= 60
@@ -157,8 +157,8 @@ def test_bound_uses_allocated_cpus_and_kill_grace(env: Env) -> None:
 @pytest.mark.parametrize(
     ("config", "reason"),
     [
-        ("KillWait = 150 sec\nOverTimeLimit = 0 min\n", "does not exceed"),
-        ("KillWait = 120 sec\nOverTimeLimit = 1 min\n", "does not exceed"),
+        ("KillWait = 91 sec\nOverTimeLimit = 0 min\n", "too close"),
+        ("KillWait = 31 sec\nOverTimeLimit = 1 min\n", "too close"),
         ("KillWait = 120 sec\nOverTimeLimit = UNLIMITED\n", "unknown"),
         ("", "unknown"),
     ],
