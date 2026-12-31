@@ -320,7 +320,21 @@ class Target:
                 model = config["models"].get(duty, {})
                 db.execute(
                     "SELECT authority.enroll(%s,%s,%s,%s)",
-                    (login, duty, model.get("name"), model.get("version")),
+                    (
+                        login,
+                        _ledger_duty(duty),
+                        model.get("name"),
+                        model.get("version"),
+                    ),
+                )
+            # Enrollment grants the accountant duty both functions. Leave each
+            # login one, so that nobody can release a reservation it made.
+            for duty, name in (("broker", "settle"), ("accountant", "reserve")):
+                db.execute(
+                    sql.SQL("REVOKE EXECUTE ON FUNCTION {} FROM {}").format(
+                        sql.Identifier("authority", name),
+                        sql.Identifier(config["principals"][duty]),
+                    )
                 )
 
     def grant_authority(self, db: Database) -> str:
@@ -342,7 +356,11 @@ class Target:
                        WHERE p.enabled AND p.login=%s FOR SHARE OF p""",
                     (login,),
                 ).fetchone()
-                if row != (duty, model.get("name"), model.get("version")):
+                if row != (
+                    _ledger_duty(duty),
+                    model.get("name"),
+                    model.get("version"),
+                ):
                     raise PermissionError("Missing or mismatched enrollment")
             if (
                 db.execute("SELECT count(*) FROM authority.principal").fetchone()
@@ -688,22 +706,30 @@ def _protected(config: dict[str, Any]) -> Grants:
     return grants
 
 
+def _ledger_duty(duty: str) -> str:
+    """The broker and the accountant split one duty of the protected ledger."""
+    return "accountant" if duty == "broker" else duty
+
+
 def _enrolled(config: dict[str, Any]) -> Grants:
     grants: Grants = set()
     for duty, names in {
         "reviewer": "authority.record_verdict",
         "approver": "authority.approve_scope authority.allow_route authority.approve_candidate",
-        "accountant": "authority.reserve authority.settle",
+        "accountant": "authority.settle",
+        "broker": "authority.reserve",
     }.items():
         login = config["principals"][duty]
         grants |= _rights(login, "USAGE", "authority")
         grants |= _rights(login, "SELECT", "public.alembic_protected")
         grants |= _rights(login, "EXECUTE", names)
-    return grants | _rights(
-        config["principals"]["accountant"],
-        "SELECT",
-        "authority.exposure authority.scope authority.route authority.reservation authority.receipt",
-    )
+    for duty in ("accountant", "broker"):
+        grants |= _rights(
+            config["principals"][duty],
+            "SELECT",
+            "authority.exposure authority.scope authority.route authority.reservation authority.receipt",
+        )
+    return grants
 
 
 def _grant(db: Database, grants: Grants) -> None:

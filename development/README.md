@@ -127,7 +127,7 @@ contents, service keys or static database passwords in configuration or logs.
   role ID. Grant it neither instance connection nor IAM login permissions
   nor database CONNECT. Verify actual connection attempts fail.
   Use the owner-only enrollment interface for the producer, reviewer,
-  approver and accountant. Record authenticated logins, role IDs, distinct
+  approver, accountant and broker. Record authenticated logins, role IDs, distinct
   producer and reviewer model identities and versions, the accountable
   approver and policy version. Never use run state as the authority store.
 
@@ -436,7 +436,8 @@ on revision metadata.
 | Publication service | Verify working inputs, validation and review controls. Serialize and record a synthetic generation through protected functions. |
 | Independent reviewer | Record verdicts through the authority interface using separately scoped review material. |
 | Designated approver | Approve scope, routes and candidate digest through authority functions only. |
-| Accountant | Read authority exposure, scope, route, reservation and receipt. Reserve and settle through authority functions. Confirm rehearsal accounting separately. |
+| Accountant | Read authority exposure, scope, route, reservation and receipt. Settle through the authority function. Cannot reserve. Confirm rehearsal accounting separately. |
+| Broker | Read the same ledger tables and reserve. Cannot settle, cancel or confirm. Holds the run checkpoints and submits jobs. |
 | Publisher | Read approved staging objects and create release objects after checks. No database access. |
 | Builder | Read authorized frozen objects. No database access. |
 | Reader and sibling reader | Each connects only to its own database and reads the `serving` views for snapshot, relationship, evidence, reporting, lineage, dependency, context, term and component. No access to `projection` tables. |
@@ -460,12 +461,18 @@ Keep deployment on hold for real identity, network, denial, accounting and
 operator evidence. No unattended authorization is granted.
 
 Batch limits are proposals only. The [handoff tool](../tools/batch_handoff.py)
-requires a runtime worker outside the plan's accounts. It rejects the
-proposed `batch_pull` reader as a worker. No image access is established
-for that separate runtime identity. Keep Batch closed pending a separately
-approved and tested identity arrangement for pulling the pinned image.
-Also verify submitter, job and account-use grants, logging, staging paths,
-denials and accounting before use.
+accepts only `batch_pull` as the job's worker, because that identity can read
+the registry. It rejects every other account. Grant it repository read, Batch
+agent reporting and log writing, nothing else. The job has no external IP.
+Its subnetwork needs private Google access, a default route to the internet
+gateway and permitted egress to reach the registry and the Batch, logging and
+storage APIs. It needs no address translation. Keep Batch closed until submitter,
+job and account-use grants, denials and accounting are verified.
+
+`checkpoint_bucket` holds only run checkpoints. Only the `broker` identity may
+use it. The [permission list](../containers/README.md#permissions) names what
+each identity needs. Give no other workload access. `development_project_number` in the owner pin proves who owns
+that globally named bucket.
 
 Release export and restoration checks also require separate approval.
 Keep publication closed until an isolated exporter has verified access to

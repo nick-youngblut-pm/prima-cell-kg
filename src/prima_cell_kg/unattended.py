@@ -1,7 +1,7 @@
-"""Offline rehearsal with the protected accountant and synthetic checkpoints.
+"""Protected accounting for one approved schedule and its checkpoint.
 
-Only the independent fixture operator supplies configuration, meter evidence
-and the accountant connection. No scheduler, provider or publisher access.
+An independent operator supplies configuration, meter evidence and the
+accountant connection. No scheduler, provider or publisher access.
 """
 
 import json
@@ -60,6 +60,25 @@ _UNITS: dict[Route, str] = {
 def _require(ok: bool, reason: str) -> None:
     if not ok:
         raise Hold(reason)
+
+
+def server_time(db: Connection, *, database: str, accountant: str) -> int:
+    """Read protected time on the pinned accountant session."""
+    _require(
+        db.autocommit and db.info.transaction_status == TransactionStatus.IDLE,
+        "dedicated idle accountant required",
+    )
+    row = db.execute(
+        """SELECT pg_catalog.current_database(), session_user, current_user,
+                  floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint"""
+    ).fetchone()
+    if (
+        row is None
+        or row[:3] != (database, accountant, accountant)
+        or type(row[3]) is not int
+    ):
+        raise Hold("unexpected accountant session")
+    return row[3]
 
 
 def _positive(value: int) -> bool:
@@ -373,6 +392,10 @@ class ScheduledAccounting:
                     "session reservation mismatch",
                 )
                 yield
+        except psycopg.errors.RaiseException as error:
+            # The ledger functions raise fixed texts without private values.
+            reason = error.diag.message_primary
+            raise Hold(f"protected accounting refused: {reason}") from error
         except psycopg.Error as error:
             raise Hold("protected accounting unavailable or denied") from error
 
@@ -603,20 +626,8 @@ class ScheduledAccounting:
         """
 
         def clock() -> int:
-            _require(
-                self.db.autocommit
-                and self.db.info.transaction_status == TransactionStatus.IDLE,
-                "dedicated idle accountant required",
-            )
-            row = self.db.execute(
-                """SELECT pg_catalog.current_database(), session_user, current_user,
-                          floor(extract(epoch FROM pg_catalog.clock_timestamp()))::bigint"""
-            ).fetchone()
-            if row is None or row[:3] != (database, accountant, accountant):
-                raise Hold("unexpected accountant session")
-            now = row[3]
-            if type(now) is not int or now >= lease.expires_at:
-                raise Hold("expired recovery lease")
+            now = server_time(self.db, database=database, accountant=accountant)
+            _require(now < lease.expires_at, "expired recovery lease")
             return now
 
         try:

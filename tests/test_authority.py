@@ -67,6 +67,7 @@ def logins(database: str) -> Iterator[dict[str, Connection]]:
             "producer",
             "peer",
             "alternate",
+            "broker",
         )
     }
     with psycopg.connect(os.environ["TEST_DATABASE_URL"], autocommit=True) as admin:
@@ -120,17 +121,25 @@ def logins(database: str) -> Iterator[dict[str, Connection]]:
                     "producer",
                     "peer",
                     "alternate",
+                    "broker",
                 ):
                     owner.execute(
                         "SELECT authority.enroll(%s, %s, %s, '1')",
                         (
                             roles[duty],
-                            {"peer": "reviewer", "alternate": "approver"}.get(
-                                duty, duty
-                            ),
+                            {
+                                "peer": "reviewer",
+                                "alternate": "approver",
+                                "broker": "accountant",
+                            }.get(duty, duty),
                             "independent" if duty == "reviewer" else "original",
                         ),
                     )
+                owner.execute(
+                    sql.SQL(
+                        "REVOKE EXECUTE ON FUNCTION authority.settle FROM {}"
+                    ).format(sql.Identifier(roles["broker"]))
+                )
                 yield sessions
         finally:
             if installed:

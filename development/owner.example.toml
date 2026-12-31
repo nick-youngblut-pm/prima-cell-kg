@@ -1,5 +1,6 @@
 # The infrastructure owner supplies these independently, outside the checkout.
 development_project = ""
+development_project_number = 0 # proves who owns a globally named bucket
 iam_marker = "" # empty for plain roles, cloudsqliamserviceaccount for verified IAM roles
 
 administrator = "" # one dedicated keyless service account ID
