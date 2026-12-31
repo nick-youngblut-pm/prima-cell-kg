@@ -221,18 +221,29 @@ def test_quality_requires_explicit_pass_before_comparison(assessment: str) -> No
     assert up.support == up.voting == 1 and not up.opposition
 
 
-@pytest.mark.parametrize(
-    "second",
-    [
-        replace(_metadata("second"), conditions="stimulated"),
-        replace(_metadata("second"), readout="other"),
-    ],
-)
-def test_one_assertion_cannot_mix_assays(second: _Metadata) -> None:
+def test_one_assertion_cannot_mix_eligible_assays() -> None:
     reports = _reports("original", "second")
+    second = replace(_metadata("second"), conditions="stimulated")
     for metadata in ([_metadata("original"), second], [second, _metadata("original")]):
         with pytest.raises(ValueError, match="Mixed readouts or conditions"):
             _score(metadata, reports)
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        replace(_metadata("second"), readout="other"),
+        replace(_metadata("second"), conditions="unreported"),
+        replace(
+            _metadata("second"), conditions="stimulated", quality_assessment="fail"
+        ),
+    ],
+)
+def test_ineligible_assay_cannot_block_the_snapshot(second: _Metadata) -> None:
+    reports = _reports("original", "second")
+    for metadata in ([_metadata("original"), second], [second, _metadata("original")]):
+        (result,) = _score(metadata, reports)
+        assert result.support == result.voting == result.excluded == 1
 
 
 def test_inconclusive_query_can_still_have_independent_opposition() -> None:

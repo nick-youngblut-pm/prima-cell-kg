@@ -1135,7 +1135,7 @@ def test_restore_grants(
     logins = expected_logins(settings)
     pin.write_text(
         pin.read_text()
-        .replace("s000_base", "s001_projection")
+        .replace("s000_base", export.SERVING)
         .replace(f'{tier} = ""', f'{tier} = "{release.manifest_sha256}"')
     )
     with _database(settings, pin, tier, "serving") as (target, db):
@@ -1179,7 +1179,7 @@ def test_restore_grants(
                 wrong.restore_and_grant(db, release.directory)
             assert_closed(db, logins)
         pin.write_text(original)
-        assert target.restore_and_grant(db, release.directory) == "s001_projection"
+        assert target.restore_and_grant(db, release.directory) == export.SERVING
         assert_reset(db)
         with db.transaction():
             assert (
@@ -1187,9 +1187,17 @@ def test_restore_grants(
                 has_schema_privilege('app_serving','public','CREATE')""").fetchone()
                 == (False, False)
             )
-        check_access(db, logins, "serving", "s001_projection", {reader})
+        check_access(db, logins, "serving", export.SERVING, {reader})
         with pytest.raises(PermissionError, match="closed"):
             target.restore_and_grant(db, release.directory)
+
+    # A pin for another packaged format never opens this copy.
+    pin.write_text(original.replace(export.SERVING, "s001_projection"))
+    with _database(settings, pin, tier, "serving") as (target, db):
+        with pytest.raises(ValueError, match="pinned serving revision"):
+            target.restore_and_grant(db, release.directory)
+        assert_closed(db, logins)
+    pin.write_text(original)
 
     # An unexpected default grant must leave even a successfully loaded copy closed.
     with _database(settings, pin, tier, "serving") as (target, db):
@@ -1225,4 +1233,4 @@ def test_restore_grants(
         with pytest.raises(ValueError, match="differs"):
             target.restore_and_grant(db, release.directory)
         assert_closed(db, logins)
-        check_access(db, logins, "serving", "s001_projection", set())
+        check_access(db, logins, "serving", export.SERVING, set())

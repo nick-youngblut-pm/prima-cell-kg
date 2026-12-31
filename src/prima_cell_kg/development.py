@@ -198,7 +198,7 @@ def development_plan(
     for digest in manifests.values():
         if digest != "":
             _name(digest, r"[0-9a-f]{64}")
-            if revisions["serving"] != "s001_projection":
+            if revisions["serving"] == "s000_base":
                 raise ValueError("Unsupported projection revision")
     accounts["administrator"] = administrator
     logins = {duty: f"{account}@{project}.iam" for duty, account in accounts.items()}

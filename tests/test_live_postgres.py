@@ -20,7 +20,7 @@ from psycopg import sql
 from prima_cell_kg import drill, inventory, live, release_storage
 from prima_cell_kg.cloudsql import Deployment
 from prima_cell_kg.consensus import build_consensus
-from prima_cell_kg.export import export_release
+from prima_cell_kg.export import SERVING, export_release
 from prima_cell_kg.provision import PROTECTED, WORKING, Target, plan_digest
 from prima_cell_kg.schema import Database
 from tests import test_authority, test_export
@@ -305,7 +305,7 @@ def test_serving_deployment(
     digest = release.manifest_sha256
     pin.write_text(
         pin.read_text()
-        .replace("s000_base", "s001_projection")
+        .replace("s000_base", SERVING)
         .replace('snapshot = ""', f'snapshot = "{digest}"')
     )
     store = Store(name="test-release-bucket")

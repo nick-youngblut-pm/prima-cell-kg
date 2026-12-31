@@ -223,18 +223,18 @@ def _score(
     sample_ids = {key: sorted(r.units) for key, r in reports.items()}
     selected: dict[str, list[Report]] = defaultdict(list)
     excluded: dict[str, list[str]] = defaultdict(list)
-    # The storage key represents one proposition. Mixing assays cannot
+    # The storage key represents one proposition. Mixing eligible assays cannot
     # produce a unique answer, even when both reports use the same sign.
     assays: dict[str, tuple[str, str]] = {}
     for m in metadata:
-        assay = m.readout, m.conditions
-        if assays.setdefault(m.assertion_id, assay) != assay:
-            raise ValueError("Mixed readouts or conditions on one assertion")
         items = selected[m.assertion_id]
         report = reports[m.evidence_id]
         if not m.eligible(report.stance):
             excluded[m.assertion_id].append(m.evidence_id)
             continue
+        assay = m.readout, m.conditions
+        if assays.setdefault(m.assertion_id, assay) != assay:
+            raise ValueError("Mixed readouts or conditions on one assertion")
         items.append(report)
 
     # Resolve footprints jointly across matched signs, before converting

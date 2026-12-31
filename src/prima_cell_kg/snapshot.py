@@ -166,6 +166,7 @@ class _Population:
     origins: Pins
     reporting: Pins
     assessed: frozenset[_Pin]
+    candidates: frozenset[str]
 
     @property
     def ids(self) -> frozenset[str]:
@@ -287,7 +288,12 @@ def _population(
         ):
             origins.update((report.evidence_id, *pin) for pin in pins)
             reporting.update((report.evidence_id, *pin) for pin in reporters)
-    return _Population(frozenset(origins), frozenset(reporting), frozenset(assessed))
+    return _Population(
+        frozenset(origins),
+        frozenset(reporting),
+        frozenset(assessed),
+        frozenset(r.evidence_id for r in reports),
+    )
 
 
 def _publications(db: Database, origins: Pins) -> list[tuple[object, ...]]:
@@ -363,6 +369,13 @@ def freeze_default(
                FROM kg.admission_change c JOIN kg.admission_batch b ON b.id = c.batch_id
                WHERE c.version_sha256 = ANY(%s)""",
             (snapshot_id, sorted(ids)),
+        )
+        # Keep these totals with the owner. No export or reader may see them.
+        db.execute(
+            """INSERT INTO kg.snapshot_exclusion
+               SELECT %s, assertion_id, count(*) FROM kg.evidence
+               WHERE stable_id = ANY(%s) GROUP BY assertion_id""",
+            (snapshot_id, sorted(members.candidates - ids)),
         )
         _write_pins(db, "snapshot_origin", snapshot_id, members.origins)
         _write_pins(db, "snapshot_reporting", snapshot_id, members.reporting)

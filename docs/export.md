@@ -51,10 +51,15 @@ grants access, registers a generation or changes a publication pointer.
 
 ## Format and compatibility
 
-The default format `default-parquet-v1` accepts working revision
-`w010_admission_lock` (or `w009_consensus` for prior sealed artifacts),
-serving revision `s001_projection` and scoring version
-`descriptive-v1`. The identity and context revisions define the synthetic
+The default format `default-parquet-v1` writes serving revision
+`s002_report_coverage` and scoring version `descriptive-v1`. It accepts
+snapshots frozen at working revisions `w009_consensus` through
+`w011_report_coverage`. Artifacts sealed at `s001_projection` keep their
+original files and digests. They restore, archive and verify at that revision
+without `projection.technical`. Never upgrade a restored copy in place. It can
+no longer be verified. Restore the sealed files into a new database instead.
+A snapshot frozen at `w011_report_coverage`
+cannot use the earlier format. The identity and context revisions define the synthetic
 vocabulary. Reader compatibility is separate. A reader needs permission to
 verify the serving revision in `public.alembic_serving` and can use only its
 approved views in `serving`. Keep the underlying `projection` tables private.
@@ -89,8 +94,9 @@ and its dependencies appear in `serving.lineage`. Publication links come
 from the frozen snapshot. Multiple reporters for the same observation
 retain their distinct attributions and share the same independent vote.
 
-The evidence view preserves the report's experiment IDs, quality assessment
-and optional sample size. In the lineage view, `selected_experiment` marks
+The evidence view preserves the report's experiment IDs, quality assessment,
+optional sample size and [technical record](grouping.md#before-importing-study-data)
+with its confounding flag. In the lineage view, `selected_experiment` marks
 only contributing experiments. Every traceable report must already have an
 explicit selection, even with one experiment in its ancestry. Reports with
 unknown independence or only a publication link select no experiments and

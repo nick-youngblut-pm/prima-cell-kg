@@ -297,7 +297,7 @@ did not pass and 2 a hold. On a hold, reconcile before retrying.
 | 2 | `create` | Same | Create one closed database |
 | 3 | `check` | Same | Repeat the role check on the new database |
 | 4 | `prepare` | Same | Restrict `public` and allow the owners to install objects. **Stop here for empty setup.** |
-| 5 | `migrate` | `working`, then `authority` | Apply `w010_admission_lock` and `p003_control_lock` under separate owners |
+| 5 | `migrate` | `working`, then `authority` | Apply `w011_report_coverage` and `p003_control_lock` under separate owners |
 | 6 | `seal` | `working` | Revoke CREATE from both owners |
 | 7 | `stage` | `working` | Grant named working rights to the two services |
 | 8 | `enroll` | `authority` | Enroll the pinned [principals](../docs/authority.md) |
@@ -310,8 +310,9 @@ Revoke it immediately afterwards, even on failure. Creation cannot roll
 back. Never drop or adopt a target on retry.
 
 Never migrate a serving target. Pin the approved manifest SHA-256 in
-`manifest_sha256` first. A blank entry disables that restore. A new pin needs
-a new digest and approval. A failed restore can leave a loaded, closed copy.
+`manifest_sha256` first. A blank entry disables that restore. Pin the serving
+revision sealed in the release too (`s002_report_coverage` for new exports).
+A mismatch leaves the copy closed. A new pin needs a new digest and approval. A failed restore can leave a loaded, closed copy.
 Use a new generation for a rebuild. Keep the independent
 [export rehearsal](../docs/export.md) on its own target and login.
 Changes and rotation require a separately approved drain, audit, revocation
