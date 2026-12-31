@@ -29,8 +29,8 @@ Never reuse an ID or delete and recreate a checkpoint to resolve a hold.
 4. Any error is a hold. A write timeout can follow a successful commit.
    Re-read the current object and reconcile the attempt against independent
    accounting, scheduler and artifact records before deciding what to do.
-   Missing or invalid objects, an interrupted inspection or contradictory
-   evidence require independent resolution. Never infer absence of work
+   Missing or invalid objects or contradictory evidence require independent
+   resolution. The [broker](#broker) can repeat an interrupted inspection. Never infer absence of work
    from a missing acknowledgement.
 
 Keep records below the one MiB limit. Store references to restricted
@@ -43,10 +43,35 @@ balances, approvals, ownership or time.
 
 Run `uv run --locked pytest tests/test_checkpoint_storage.py` for the
 synthetic transport, fresh-process readback and lost acknowledgement cases.
-The tests use no cloud identity or live scheduler. This is a persistence
-component only. A deployment still needs restricted identities, a protected
-clock, independently verified receipts and a broker that serializes lease
-takeover with job acceptance. Every submitting path must persist intent
-before dispatch and fence stale holders at acceptance. A generation check
-alone cannot do that. Keep live execution disabled until separately approved
-and demonstrated.
+The tests use no cloud identity or live scheduler. A deployment still needs
+restricted identities and independently verified receipts. Keep live
+execution disabled until separately approved and demonstrated.
+
+## Broker
+
+[JournalStore](../src/prima_cell_kg/broker.py) runs the same state machine as
+the in-memory rehearsal on this journal. It alone may write the object.
+
+- A lease has one holder, a random fencing token and an expiry of at most
+  five minutes. A holder can renew or release it. Others wait for the expiry.
+- A generation check alone cannot fence a submission. The broker therefore
+  also holds an exclusive lock on its own ledger session, from the
+  last lease check until the scheduler has answered. Acquiring a lease needs
+  the same lock. The database also supplies the time.
+- It saves the attempt, reserves its maximum and saves again before it submits
+  once. A missing answer leaves the attempt unknown. Later sessions look for
+  that exact attempt and never submit it again.
+- A crash during an inspection leaves a marker that blocks submission. A new
+  complete inspection by the current holder replaces it and never submits.
+  Only failed or cancelled work can be submitted again, so the marker stays if
+  an attempt shows either state. The lost look might have contradicted it.
+- A crash or refusal during a reservation leaves the prepared attempt. The next
+  inspection drops it only if the ledger holds no reservation and the backend
+  has no such job. Otherwise it becomes an attempt with an unknown outcome.
+
+Open the bucket with [open_bucket](../src/prima_cell_kg/cloud_storage.py). It
+requires the project ID and number from the owner pin and checks who owns the
+bucket and that it is private before returning a handle. It acts as the
+planned `broker` account, not as the active login, and ignores the active
+gcloud project and any endpoint override. Test with `uv run --locked pytest tests/test_broker.py
+tests/test_cloud_storage.py`.

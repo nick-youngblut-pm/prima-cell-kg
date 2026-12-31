@@ -182,6 +182,63 @@ def test_closed_until_exact_grants(
                     db.execute("DELETE FROM kg.admission_batch")
 
 
+def test_broker_cannot_release_its_reservation(settings: Path, pin: Path) -> None:
+    logins = dev.expected_logins(settings)
+    with _closed(settings, pin) as (target, owner), ExitStack() as stack:
+        target.enroll(owner)
+        target.grant_authority(owner)
+        name = owner.info.dbname
+        approver, broker, accountant = (
+            stack.enter_context(ledger.connect(name, logins[duty]))
+            for duty in ("approver", "broker", "accountant")
+        )
+        approver.execute(ledger.APPROVE, ("scope",))
+        approver.execute(ledger.ALLOW, ("scope", "slurm", 10, 0))
+        attempt = uuid4()
+        request = ("scope", "v1", attempt, "slurm", ledger.HASH, 10, 0)
+        for other in (accountant, approver):
+            with pytest.raises(errors.InsufficientPrivilege):
+                other.execute(ledger.RESERVE, request)
+        assert broker.execute(ledger.RESERVE, request).fetchone() == (True,)
+        (observed,) = broker.execute("SELECT clock_timestamp()").fetchall()
+
+        def settle(db: Database, units: int, cancelled: bool) -> object:
+            receipt = (attempt, "meter", "receipt", *observed, units, 0, cancelled)
+            return db.execute(ledger.SETTLE, receipt).fetchone()
+
+        for units, cancelled in ((5, False), (0, True)):
+            with pytest.raises(errors.InsufficientPrivilege):
+                settle(broker, units, cancelled)
+        # No login can write the tables that decide what is still charged.
+        for db in (broker, accountant, approver):
+            for table in ("reservation", "receipt", "receipt_claim", "route", "scope"):
+                for privilege in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
+                    assert db.execute(
+                        "SELECT has_table_privilege(%s, %s)",
+                        ("authority." + table, privilege),
+                    ).fetchone() == (False,)
+        # Of all installed functions only these two write either table.
+        with psycopg.connect(os.environ["TEST_DATABASE_URL"], dbname=name) as root:
+            assert root.execute(
+                r"""SELECT pronamespace::regnamespace::text || '.' || proname FROM pg_proc
+                    WHERE pronamespace NOT IN ('pg_catalog'::regnamespace,
+                                               'information_schema'::regnamespace)
+                      AND prosrc ~* '(insert\s+into|update|delete\s+from|truncate)\s+(only\s+|table\s+)*(authority\.)?(reservation|receipt)\M'
+                    ORDER BY 1"""
+            ).fetchall() == [("authority.reserve",), ("authority.settle",)]
+        assert broker.execute(ledger.BALANCE, ("scope", "slurm")).fetchone() == (
+            10,
+            0,
+            1,
+        )
+        assert settle(accountant, 0, True) == ("settled",)
+        assert broker.execute(ledger.BALANCE, ("scope", "slurm")).fetchone() == (
+            0,
+            0,
+            0,
+        )
+
+
 def _race(
     service: Database,
     revoker: Database,
@@ -252,6 +309,7 @@ def test_commit_order(
             for key in (
                 "approver",
                 "accountant",
+                "broker",
                 "reviewer",
                 "admission",
                 "publication",
@@ -262,8 +320,12 @@ def test_commit_order(
 
         def reserve(sessions: Sessions, adapter: Adapter) -> None:
             approve_rules(sessions, adapter)
+            # Under these grants only the broker can reserve.
             promotion.reserve(
-                sessions, adapter.run.scope_id, adapter.run.policy_version, 10
+                sessions | {"accountant": sessions["broker"]},
+                adapter.run.scope_id,
+                adapter.run.policy_version,
+                10,
             )
 
         monkeypatch.setattr(admission, "approve_rules", reserve)

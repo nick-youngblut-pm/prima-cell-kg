@@ -110,6 +110,12 @@ On serialization failure or deadlock retry the whole transaction with
 the same identifiers. A scope row update serializes balance checks even
 under a fixed transaction snapshot.
 
+Enrollment gives an accountant login both `reserve` and `settle`. The
+[development script](../development/README.md) then splits them. The `broker`
+login keeps only `reserve` and the `accountant` login only `settle`. A receipt
+from `settle` is the only way to release a reservation, so the submitting
+process cannot free its own budget.
+
 In a READ COMMITTED transaction the accountant calls
 `authority.settle(attempt_uuid, source_id, receipt_id,
 observed_at, used_units, used_gpu_seconds, cancelled)` only with independent

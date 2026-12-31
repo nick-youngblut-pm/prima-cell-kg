@@ -1,4 +1,4 @@
-"""Offline checks for one synthetic Batch probe. No client or dispatch path.
+"""Checks for one synthetic Batch probe. No client or dispatch path here.
 
 Inputs are normalized, independently sourced records. These pure comparisons
 cannot authenticate a record, enforce a lease or change an account balance.
@@ -38,6 +38,8 @@ class Probe:
     project: str
     region: str
     network: str
+    subnetwork: str
+    machine_type: str
     worker: str
     image: str
     recipe: str
@@ -55,7 +57,7 @@ class Probe:
         # command against the verified second-phase input on a private volume.
         request = {
             **asdict(self),
-            "schema": "batch-probe-v1",
+            "schema": "batch-probe-v2",
             "platform": "linux/amd64",
             "command": "image-default",
             "mounts": [{"path": "/work", "private": True}],
@@ -89,6 +91,7 @@ def plan_probe(
     registry = development["registry"]
     gar = development.get("gar")
     network = development["network"]
+    batch = development["batch"]
     accounts = development["service_accounts"]
     route = development["proposed_routes"]["batch"]
     _require(
@@ -97,14 +100,18 @@ def plan_probe(
         and project == owner_project
         and _matches(_NAME, region)
         and _matches(rf"{region}-docker\.pkg\.dev/{project}/{_NAME}", registry)
-        and _matches(rf"projects/{project}/global/networks/{_NAME}", network),
+        and _matches(rf"projects/{project}/global/networks/{_NAME}", network)
+        and _matches(
+            rf"projects/{project}/regions/{region}/subnetworks/{_NAME}",
+            batch["subnetwork"],
+        )
+        and _matches(_NAME, batch["machine_type"]),
         "development target mismatch",
     )
     _require(
         _matches(rf"{_PROJECT}@{project}\.iam\.gserviceaccount\.com", worker)
-        and bool(accounts)
-        and worker not in accounts.values(),
-        "dedicated worker required",
+        and worker == accounts.get("batch_pull"),
+        "registry reader required as worker",
     )
     _require(
         _matches("[1-9][0-9]*", slurm_job_id)
@@ -127,6 +134,8 @@ def plan_probe(
         project,
         region,
         network,
+        batch["subnetwork"],
+        batch["machine_type"],
         worker,
         conversion.reference,
         conversion.recipe,
