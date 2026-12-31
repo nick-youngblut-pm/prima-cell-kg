@@ -239,8 +239,9 @@ def verify_backend(
         "backend",
     )
 
-    def read(*args: str) -> dict[str, Any]:
-        cmd = ["gcloud", "--quiet", "--project=" + pins["project"], *args]
+    def read(*args: str, scoped: bool = True) -> dict[str, Any]:
+        project = ["--project=" + pins["project"]] if scoped else []
+        cmd = ["gcloud", "--quiet", *project, *args]
         try:
             result = json.loads(
                 subprocess.check_output(
@@ -259,6 +260,7 @@ def verify_backend(
         "--format=json(core.project,core.account,api_endpoint_overrides,"
         "auth.impersonate_service_account,auth.access_token_file,"
         "auth.credential_file_override,core.universe_domain,auth.disable_credentials)",
+        scoped=False,  # --project would hide a different active project.
     )
     core = config.get("core")
     require(

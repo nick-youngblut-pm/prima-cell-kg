@@ -264,8 +264,12 @@ def mock_reads(monkeypatch: pytest.MonkeyPatch, data: dict[str, Any]) -> None:
         if cmd[0] == "terraform":
             assert cmd[1] == "show"
             return json.dumps(sample()).encode()
-        assert cmd[:3] == ["gcloud", "--quiet", "--project=example-demo"]
-        part = cmd[3] if cmd[3] in ("projects", "config") else cmd[4]
+        assert cmd[:2] == ["gcloud", "--quiet"]
+        args = cmd[2:]
+        if args[:2] != ["config", "list"]:
+            assert args.pop(0) == "--project=example-demo"
+        assert not any(a.startswith("--project") for a in args)
+        part = args[0] if args[0] in ("projects", "config") else args[1]
         if part == "cat":
             assert cmd[-1].endswith("/development/v1/default.tfstate#234")
         return json.dumps(data[part]).encode()
@@ -350,6 +354,34 @@ def test_storage_drift(
     mock_reads(monkeypatch, data)
     with pytest.raises(gate.Refusal, match=reason):
         gate.verify_backend(BACKEND, CUSTODY, PINS, clean=False, env={})
+
+
+@pytest.mark.parametrize("active", ["other-demo", None, "example-demo"])
+def test_active_project(monkeypatch: pytest.MonkeyPatch, active: str | None) -> None:
+    data = cloud_data()
+    mock_reads(monkeypatch, data)
+    reads = subprocess.check_output
+    calls: list[list[str]] = []
+
+    def read(cmd: list[str], **kwargs: Any) -> bytes:
+        calls.append(cmd)
+        if "config" not in cmd:
+            return bytes(reads(cmd, **kwargs))
+        # As gcloud does, report an explicit --project over the active one.
+        flags = [a.split("=", 1)[1] for a in cmd if a.startswith("--project=")]
+        core = dict(data["config"]["core"], project=flags[0] if flags else active)
+        if core["project"] is None:
+            del core["project"]
+        return json.dumps({"core": core}).encode()
+
+    monkeypatch.setattr(subprocess, "check_output", read)
+    if active == PINS["project"]:
+        gate.verify_backend(BACKEND, CUSTODY, PINS, clean=False, env={})
+        assert len(calls) > 1
+    else:
+        with pytest.raises(gate.Refusal, match="client configuration"):
+            gate.verify_backend(BACKEND, CUSTODY, PINS, clean=False, env={})
+        assert len(calls) == 1
 
 
 def test_missing_controls(monkeypatch: pytest.MonkeyPatch) -> None:

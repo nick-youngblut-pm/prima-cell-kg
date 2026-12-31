@@ -145,7 +145,8 @@ establish provenance, authority, absence of other managers or current
 cloud state outside the checks below. Use only locally generated, trusted plans.
 
 The guard uses the authenticated gcloud CLI for read-only project, bucket
-and exact state generation checks. Verify that gcloud and Terraform use
+and exact state generation checks. It refuses an unset or different active
+gcloud project before any cloud read. Verify that gcloud and Terraform use
 the same intended principal, project and default service endpoints. The
 guard compares the initialized backend, storage controls, state contents
 and the archived state lineage and serial.
