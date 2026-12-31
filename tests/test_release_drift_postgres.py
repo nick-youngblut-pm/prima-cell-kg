@@ -6,7 +6,6 @@ from uuid import uuid4
 
 import pytest
 
-from prima_cell_kg.adapter_validation import Adapter
 from prima_cell_kg.admission import admit, withdrawal_strength
 from prima_cell_kg.evidence_review import Claim
 from prima_cell_kg.operations import Removal
@@ -21,7 +20,6 @@ from prima_cell_kg.schema import Database
 from tests import test_admission_postgres as admission
 from tests import test_authority as ledger
 from tests import test_promotion_postgres as promotion
-from tests.test_adapter_validation_postgres import approve_rules
 from tests.test_admission import SECOND, staged
 from tests.test_evidence_review_postgres import Sessions
 
@@ -39,14 +37,7 @@ def test_unexplained_loss_blocks_publication(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owner, approver = graph["owner"], graph["approver"]
-
-    def reserve(sessions: Sessions, adapter: Adapter) -> None:
-        approve_rules(sessions, adapter)
-        promotion.reserve(
-            sessions, adapter.run.scope_id, adapter.run.policy_version, 10
-        )
-
-    monkeypatch.setattr(admission, "approve_rules", reserve)
+    promotion.reserve_before_review(monkeypatch)
     pair = promotion.reviewed_pair(graph, monkeypatch)
     early = promotion.release(owner, tmp_path, "early")
     row = dict(SECOND, record="c")

@@ -97,6 +97,8 @@ accountant connection verifies the reservation and records a single
 charge of 315 after reconciliation, while all 10 model tokens remain
 reserved. Other cases exercise competing requests, retries, expired and
 revoked authority, denied writes, changed scope and overrun holds.
+[A separate test](../tests/test_handoff_postgres.py) passes the returned request
+to the restricted publisher, which refuses it until the scope approver signs.
 
 The fixture operator supplies trusted synthetic observations. The in-memory
 broker models one serialized writer. Neither authenticates real backend

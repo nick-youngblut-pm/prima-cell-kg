@@ -216,6 +216,16 @@ def reserve(graph: Sessions, scope: str, policy: str, units: int) -> UUID:
     return attempt
 
 
+def reserve_before_review(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reserve once each synthetic scope is ready, before projection or review."""
+
+    def approve_and_reserve(sessions: Sessions, adapter: Adapter) -> None:
+        approve_rules(sessions, adapter)
+        reserve(sessions, adapter.run.scope_id, adapter.run.policy_version, 10)
+
+    monkeypatch.setattr(admission, "approve_rules", approve_and_reserve)
+
+
 def test_independent_bounds(graph: Sessions, publisher: Database) -> None:
     owner, approver = graph["owner"], graph["approver"]
     scope = uuid4().hex
@@ -715,14 +725,7 @@ def test_publication_and_recovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owner, approver = graph["owner"], graph["approver"]
-    # Reserve as soon as the synthetic scope is ready, before projection
-    # or either review. Keep the original rule approval in place.
-
-    def before_review(sessions: Sessions, adapter: Adapter) -> None:
-        approve_rules(sessions, adapter)
-        reserve(sessions, adapter.run.scope_id, adapter.run.policy_version, 10)
-
-    monkeypatch.setattr(admission, "approve_rules", before_review)
+    reserve_before_review(monkeypatch)
     pair = reviewed_pair(graph, monkeypatch)
     reviews = (pair,)
     code, evidence = pair.code, pair.evidence
