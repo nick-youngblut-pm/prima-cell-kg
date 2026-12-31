@@ -29,7 +29,10 @@ PREFIX = "drill-"
 SYNTHETIC_RELEASE = "two-context-release"
 _POLICY, _DIGEST = "drill-v1", "0" * 64
 _ALLOWED = {
-    "private": {"approver", "accountant", "reviewer", "admission", "publication"},
+    "private": {
+        *("approver", "broker", "accountant"),
+        *("reviewer", "admission", "publication"),
+    },
     "snapshot": {"reader"},
     "sibling": {"sibling_reader"},
 }
@@ -303,7 +306,10 @@ def _hold(connect: Connect, database: str, scope: str) -> str:
                     suppress(errors.UniqueViolation),
                 ):
                     _allow(approver, scope)
-                duties.reserve(db, scope, _POLICY, attempt, "slurm", _DIGEST, 1, 0)
+                with connect("broker", database) as broker:
+                    duties.reserve(
+                        broker, scope, _POLICY, attempt, "slurm", _DIGEST, 1, 0
+                    )
             now = db.execute("SELECT clock_timestamp()").fetchone()
             assert now is not None and isinstance(now[0], datetime)
             # More than the ceiling, so more than any reservation
@@ -343,13 +349,13 @@ def _race(connect: Connect, database: str, scope: str, checks: list[Check]) -> N
         return "reserved" if new else "replay"
 
     def contend(index: int, barrier: Barrier) -> str:
-        with connect("accountant", database) as db:
+        with connect("broker", database) as db:
             barrier.wait()
             return reserve(db, attempts[index])
 
     outcomes = _together(len(attempts), contend)
     race = Check(
-        "accountant",
+        "broker",
         "race four reservations for one budget",
         str(["ceiling exceeded"] * 3 + ["reserved"]),
         str(sorted(outcomes)),
@@ -360,12 +366,9 @@ def _race(connect: Connect, database: str, scope: str, checks: list[Check]) -> N
     attempt = attempts[outcomes.index("reserved")]
     balance = """SELECT charged::bigint, outstanding, clock_timestamp()
                  FROM authority.exposure WHERE scope_id=%s"""
-    with connect("accountant", database) as db:
-        checks.append(
-            Check(
-                "accountant", "repeat the reservation", "replay", reserve(db, attempt)
-            )
-        )
+    with connect("broker", database) as broker, connect("accountant", database) as db:
+        replay = reserve(broker, attempt)
+        checks.append(Check("broker", "repeat the reservation", "replay", replay))
         row = db.execute(balance, (scope,)).fetchone()
         assert row is not None and isinstance(row[2], datetime)
         checks.append(Check("accountant", "hold the bound", "(60, 1)", str(row[:2])))
@@ -400,10 +403,10 @@ def _race(connect: Connect, database: str, scope: str, checks: list[Check]) -> N
         )
         checks.append(
             Check(
-                "accountant",
+                "broker",
                 "reserve in a held scope",
                 "inactive scope",
-                reserve(db, uuid4()),
+                reserve(broker, uuid4()),
             )
         )
 

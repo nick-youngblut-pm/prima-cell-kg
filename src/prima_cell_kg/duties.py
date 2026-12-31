@@ -1,4 +1,4 @@
-"""Single calls for the designated approver and the independent accountant.
+"""Single calls for the designated approver, the broker and the accountant.
 
 Open the connection under the matching IAM login. PostgreSQL grants and the
 enrollment check in each function reject every other identity.
@@ -72,7 +72,10 @@ def reserve(
     units: int,
     gpu_seconds: int,
 ) -> bool:
-    """Only True is a new reservation. False is a replay and permits no dispatch."""
+    """Reserve as the broker, which cannot settle.
+
+    Only True is a new reservation. False is a replay and permits no dispatch.
+    """
     return (
         _call(
             db,
@@ -104,7 +107,10 @@ def read_receipt(data: bytes, expected_sha256: str) -> Receipt:
 
 
 def settle(db: Database, receipt: Receipt) -> str:
-    """Return settled, replay, conflict or overrun. The last two hold the scope."""
+    """Settle as the accountant, which cannot reserve.
+
+    Return settled, replay, conflict or overrun. The last two hold the scope.
+    """
     return str(
         _call(
             db,

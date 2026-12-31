@@ -198,6 +198,9 @@ def test_private_deployment(
             ("reviewer", "EXECUTE authority.reserve"),
             ("approver", "EXECUTE authority.record_verdict"),
             ("accountant", "UPDATE authority.receipt"),
+            # Nobody can release a reservation it made.
+            ("accountant", "EXECUTE authority.reserve"),
+            ("broker", "EXECUTE authority.settle"),
             ("publication", "INSERT kg.evidence"),
             # Automatic promotion stays withheld.
             ("publication", "SELECT rehearsal.calibration"),
@@ -230,7 +233,7 @@ def _duties(run: Cluster, private: Path) -> None:
         *("--request-digest", "b" * 64, "--units", "10", "--gpu-seconds", "0"),
     )
     assert run("reserve", *reserve) == 0
-    assert run.last()["duty"] == "accountant"
+    assert run.last()["duty"] == "broker"
     assert run("reserve", *reserve) == 1
     assert run.last()["result"] == "replay"
     receipt = private / "receipt.json"
@@ -319,6 +322,15 @@ def _drift(run: Cluster, database: str, dsn: str) -> None:
                 "EXECUTE authority.reserve",
             ),
             ("SELECT (enabled)", "authority.principal", "approver", None),
+            *(
+                (
+                    "EXECUTE",
+                    f"FUNCTION authority.{name}",
+                    duty,
+                    f"EXECUTE authority.{name}",
+                )
+                for duty, name in (("accountant", "reserve"), ("broker", "settle"))
+            ),
             ("REFERENCES", "kg.study", "reviewer", "REFERENCES kg.study"),
             ("TRIGGER", "kg.study", "reviewer", "TRIGGER kg.study"),
             (

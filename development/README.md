@@ -145,8 +145,8 @@ compares the provider's instance record with the plan.
 Each command impersonates only the service account for its duty. Grant an
 operator permission to impersonate just the accounts for that person's own
 duties, for one approved window. Anyone who can impersonate both the
-approver and the accountant defeats the separation. A shared host identity
-must have none of these permissions.
+approver and the accountant, or the broker and the accountant, defeats the
+separation. A shared host identity must have none of these permissions.
 Never expose these commands to the SDK, main agent or a job manifest.
 
 **Log in as yourself.** On the host, each operator runs
@@ -486,8 +486,8 @@ isolate the target, revoke bindings and drain sessions before investigating.
    separately.
 
    The designated approver then runs `approve-scope`, `allow-route` and
-   `approve-candidate`. Limits cannot exceed the approved plan. The accountant
-   runs `reserve` and `settle`. Run each with `--help` for its arguments.
+   `approve-candidate`. Limits cannot exceed the approved plan. The broker
+   runs `reserve` and the accountant runs `settle`. Neither can do the other. Run each with `--help` for its arguments.
    Dispatch only after `reserve` exits 0. Status 1 marks a replay.
    `settle` takes a JSON receipt and the SHA-256 that the metering source
    confirmed through a separate channel. Status 1 marks a committed `conflict`

@@ -185,7 +185,7 @@ def _approve_candidate(live: Deployment, args: argparse.Namespace, out: Record) 
 
 
 def _reserve(live: Deployment, args: argparse.Namespace, out: Record) -> bool:
-    with _private(live, "accountant", out) as db:
+    with _private(live, "broker", out) as db:
         new = duties.reserve(
             db,
             args.scope,
