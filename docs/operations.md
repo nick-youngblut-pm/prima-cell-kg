@@ -34,19 +34,38 @@ spending limits and workload measurements remain external.
 
 ## Release comparison
 
-Build a `ReleaseProfile` for each frozen release using the same counting
-unit, stable keys and versioned buckets. Each accepted record belongs to
-one bucket per distribution. Include explicit unknown buckets where needed.
-Count rejected records separately. Supply a rights revision per source that
-changes whenever the applicable license or obligations change.
+Build each `ReleaseProfile` with `promotion.derive_profile(db, snapshot_id,
+release)`. It counts frozen rows only. Each accepted record belongs to one
+bucket per distribution.
 
-`compare_releases(previous, candidate, checks)` reports signed candidate
+| Distribution | Bucket |
+| --- | --- |
+| `source`, `predicate`, `context` | Reporting release, predicate and scope ID |
+| `support` | Reported stance |
+| `missingness` | `complete` when the scope matches itself exactly, otherwise `missing` |
+| `disagreement` | `unanimous`, `mixed` or `no_votes` in the assertion's consensus |
+| `coverage` | Review coverage recorded at admission |
+
+`rejected` counts records admitted by the cutoff but withheld from the
+snapshot. `rights_by_source` lists every pinned terms and decision version
+behind a reporting source, including upstream inputs.
+
+`compare_releases(previous, candidate, checks, removed=reasons)` reports signed candidate
 minus previous counts, treating absent buckets as zero. Rights changes
 retain both revisions, with null for absence. For the first release only,
 pass `previous=None` to report changes from zero with no prior ID. The
 same integrity checks apply. Reports contain restricted labels.
 Distribution changes require review and do not by themselves prove
 an integrity failure.
+
+There is no percentage threshold for losses. A record in the previous
+release can disappear only for a recorded reason. `promotion.removals`
+looks one up for each missing record: a correction or withdrawal admitted
+before the candidate's cutoff, an exclusion or supersession of any source,
+or rights that no longer permit the release. Any other loss sets the
+`unexplained_loss` blocker, as does a net fall in accepted records beyond
+the supplied reasons. Freeze a fresh candidate or record the missing
+decision. An approved rollback reports later additions as `rollback`.
 
 An independent validator must verify each `IntegrityChecks` result
 against the exact candidate digest and current policy before the

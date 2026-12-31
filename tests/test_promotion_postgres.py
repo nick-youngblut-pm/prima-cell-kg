@@ -19,7 +19,14 @@ from prima_cell_kg.consensus import SCORING_VERSION, build_consensus
 from prima_cell_kg.evidence_review import Claim, Problem
 from prima_cell_kg.export import VerifiedRelease, export_release
 from prima_cell_kg.operations import IntegrityChecks, ReleaseProfile
-from prima_cell_kg.promotion import Request, Reviews, Validation, promote, requirements
+from prima_cell_kg.promotion import (
+    Request,
+    Reviews,
+    Validation,
+    derive_profile,
+    promote,
+    requirements,
+)
 from prima_cell_kg.rights import Artifact
 from prima_cell_kg.schema import Database, upgrade, verify_revision
 from prima_cell_kg.snapshot import freeze_default
@@ -331,19 +338,11 @@ def release(owner: Database, root: Path, label: str) -> VerifiedRelease:
     return verified
 
 
-def profile(count: int = 2) -> ReleaseProfile:
-    return ReleaseProfile(
-        release=uuid4(),
-        accepted=count,
-        rejected=0,
-        source={"atlas": count},
-        predicate={"regulates": count},
-        context={"rest": count},
-        support={"support": count - 1, "inconclusive": 1},
-        missingness={"none": count},
-        disagreement={"none": count},
-        coverage={"sample": count},
-        rights_by_source={"atlas": "1.2"},
+def register(owner: Database, proof: Validation) -> None:
+    """Even an administrator who records a bad report cannot make it pass."""
+    owner.execute(
+        "UPDATE rehearsal.validation SET report=%s, candidate_profile=%s WHERE request=%s",
+        (proof.digest, proof.candidate_profile, proof.request.digest),
     )
 
 
@@ -568,7 +567,20 @@ def test_publication_and_recovery(
         admission.decision(owner, 3, True, admission.ORIGIN)
         with pytest.raises(PermissionError, match="observation rights"):
             requirements(owner, first.snapshot_id, reviews)
-    first_profile, second_profile = profile(), profile(3)
+    first_profile = derive_profile(owner, "one", uuid4())
+    assert first_profile == ReleaseProfile(
+        release=first_profile.release,
+        accepted=2,
+        rejected=0,
+        source={"atlas": 2},
+        predicate={"regulates": 2},
+        context={"rest": 2},
+        support={"support": 1, "inconclusive": 1},
+        missingness={"complete": 2},
+        disagreement=first_profile.disagreement,
+        coverage=first_profile.coverage,
+        rights_by_source={"atlas": "atlas@1.2 panel@1.2"},
+    )
     manual = validate(
         owner, first, reviews, Request(first.manifest_sha256, 0), first_profile
     )
@@ -579,13 +591,22 @@ def test_publication_and_recovery(
     assert owner.execute(active).fetchall() == []
     approver.execute(ledger.PROMOTE, (scope, manual.request.digest))
     confirm(graph, scope, manual.request.digest)
-    with pytest.raises(ValueError, match="integrity"):
-        publish(
-            publisher,
-            first,
+    for unverified, reason in (
+        (
             replace(manual, checks=replace(manual.checks, sdk_results_match=None)),
-            reviews,
-        )
+            "integrity",
+        ),
+        (
+            replace(
+                manual, candidate=replace(first_profile, predicate={"invented": 2})
+            ),
+            "Candidate profile",
+        ),
+    ):
+        register(owner, unverified)
+        with pytest.raises(ValueError, match=reason):
+            publish(publisher, first, unverified, reviews)
+    register(owner, manual)
     with pytest.raises(ValueError, match="run record"):
         publish(
             publisher,
@@ -657,6 +678,7 @@ def test_publication_and_recovery(
     )
     both = (*reviews, Reviews(state, accepted, corrected, other_denials=denials))
     second = release(owner, tmp_path, "two")
+    second_profile = derive_profile(owner, "two", uuid4())
     scopes = {scope: approver, corrected.batch.access.scope_id: other["approver"]}
     assert len(requirements(owner, second.snapshot_id, both)) == 3
     with pytest.raises(ValueError, match="reviews"):
@@ -670,7 +692,7 @@ def test_publication_and_recovery(
         both,
         Request(second.manifest_sha256, 1),
         second_profile,
-        profile(),
+        replace(first_profile, release=uuid4()),
     )
     for key, signer in scopes.items():
         signer.execute(ledger.PROMOTE, (key, wrong.request.digest))
@@ -770,7 +792,12 @@ def test_publication_and_recovery(
         confirm(graph, selected, denied.request.digest)
     third = release(owner, tmp_path, "three")
     forward = validate(
-        owner, third, both, Request(third.manifest_sha256, 3), profile(3), first_profile
+        owner,
+        third,
+        both,
+        Request(third.manifest_sha256, 3),
+        derive_profile(owner, "three", uuid4()),
+        first_profile,
     )
     for selected, signer in scopes.items():
         signer.execute(ledger.PROMOTE, (selected, forward.request.digest))

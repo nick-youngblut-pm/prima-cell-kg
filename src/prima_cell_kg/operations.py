@@ -1,6 +1,7 @@
 """Offline reporting. Only telemetry_json produces a routine log payload."""
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from enum import Enum
 from hashlib import sha256
@@ -165,6 +166,17 @@ class IntegrityChecks:
     sdk_results_match: bool | None = None
 
 
+class Removal(Enum):
+    """Why records in the previous release are absent from the candidate."""
+
+    CORRECTION = "correction"
+    EXCLUSION = "exclusion"
+    SUPERSESSION = "supersession"
+    RIGHTS = "rights"
+    ROLLBACK = "rollback"
+    UNEXPLAINED = "unexplained"
+
+
 @dataclass(frozen=True, slots=True)
 class ReleaseDrift:
     previous: UUID | None
@@ -173,18 +185,27 @@ class ReleaseDrift:
     rejected_delta: int
     count_deltas: dict[str, dict[str, int]]
     rights_changes: dict[str, tuple[str | None, str | None]]
+    removed: dict[str, int]
     blockers: tuple[str, ...]
 
     def require_integrity(self) -> None:
-        """Raise on failed or missing checks. Success conveys no authority."""
+        """Raise on failed checks or unexplained loss. Success conveys no authority."""
         if self.blockers:
             raise ValueError("Candidate integrity is unverified")
 
 
 def compare_releases(
-    previous: ReleaseProfile | None, candidate: ReleaseProfile, checks: IntegrityChecks
+    previous: ReleaseProfile | None,
+    candidate: ReleaseProfile,
+    checks: IntegrityChecks,
+    *,
+    removed: Mapping[Removal, int] | None = None,
 ) -> ReleaseDrift:
-    """Compare two releases, keeping ordinary changes separate from failures."""
+    """Compare two releases, keeping ordinary changes separate from failures.
+
+    Omitted reasons explain nothing. A net fall beyond the recorded removals
+    blocks even without a list of the individual records.
+    """
     candidate.validate()
     if previous is not None:
         previous.validate()
@@ -195,6 +216,12 @@ def compare_releases(
         or _identifier(checks.release) != candidate.release
     ):
         raise ValueError("Integrity results belong to a different release")
+    reasons = dict(removed or {})
+    if any(type(reason) is not Removal for reason in reasons):
+        raise ValueError("Unknown removal reason")
+    unexplained = _count(reasons.get(Removal.UNEXPLAINED, 0))
+    explained = sum(_count(n) for n in reasons.values()) - unexplained
+    lost = (previous.accepted if previous else 0) - candidate.accepted
 
     counts = {}
     baseline = previous.distributions if previous else {}
@@ -218,9 +245,11 @@ def compare_releases(
             for key in sorted(old.keys() | new.keys())
             if old.get(key) != new.get(key)
         },
+        {reason.value: n for reason, n in reasons.items()},
         tuple(
             field.name
             for field in fields(IntegrityChecks)
             if field.name != "release" and getattr(checks, field.name) is not True
-        ),
+        )
+        + (("unexplained_loss",) if unexplained or lost > explained else ()),
     )

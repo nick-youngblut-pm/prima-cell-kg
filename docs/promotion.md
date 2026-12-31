@@ -65,8 +65,10 @@ request = Request(manifest_sha256, expected_generation, automatic=False)
 An independent validator registers the immutable manifest reference,
 manifest digest and logical digest against the private snapshot in
 `snapshot_catalog.manifest`. Create a `Validation` for this request using
-the [operational profiles and checks](operations.md). Use one accepted
-record per frozen member and the protected release UUID registry. Require
+the [operational profiles and checks](operations.md). Derive both profiles
+from their frozen snapshots and label them from the protected release UUID
+registry. The publisher rebuilds them and refuses any difference. It also
+refuses an unexplained loss of released evidence. Require
 the previous profile except on first publication. Bind both profiles,
 all checks and the request to `Validation.digest`. Require independent
 verification of the exact inputs, including the representative SDK

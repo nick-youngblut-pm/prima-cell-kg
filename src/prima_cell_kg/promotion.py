@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter, defaultdict
 from dataclasses import KW_ONLY, asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from psycopg.pq import TransactionStatus
 from psycopg.rows import class_row
@@ -22,7 +24,12 @@ from prima_cell_kg.authority import AUTHORITY_REVISION
 from prima_cell_kg.calibration import Scope
 from prima_cell_kg.checkpoint import Manifest
 from prima_cell_kg.evidence_review import Access, Readers, Review, _require_correction
-from prima_cell_kg.operations import IntegrityChecks, ReleaseProfile, compare_releases
+from prima_cell_kg.operations import (
+    IntegrityChecks,
+    ReleaseProfile,
+    Removal,
+    compare_releases,
+)
 from prima_cell_kg.rights import Artifact, Operation, Use, assess_rights
 from prima_cell_kg.schema import Database, verify_revision
 
@@ -303,6 +310,181 @@ def requirements(
     return frozenset(needed)
 
 
+def derive_profile(db: Database, snapshot_id: str, release: UUID) -> ReleaseProfile:
+    """Count frozen rows only. The caller supplies nothing but the release label."""
+    from prima_cell_kg.snapshot import load_snapshot
+
+    frozen = load_snapshot(db, snapshot_id)
+    members = db.execute(
+        """
+        SELECT e.reporting_id, a.predicate, a.scope_id, e.stance,
+               CASE WHEN kg.match_context(a.scope_id, a.scope_id) = 'exact'
+                    THEN 'complete' ELSE 'missing' END,
+               CASE WHEN c.voting = 0 THEN 'no_votes'
+                    WHEN c.voting IN (c.support, c.opposition, c.qualified_null)
+                    THEN 'unanimous' ELSE 'mixed' END,
+               h.coverage
+        FROM kg.snapshot_membership m
+        JOIN kg.evidence e ON e.stable_id = m.evidence_id
+        JOIN kg.assertion a ON a.id = e.assertion_id
+        JOIN kg.admission_change h ON h.evidence_id = m.evidence_id
+        JOIN kg.consensus c ON c.snapshot_id = m.snapshot_id AND c.assertion_id = a.stable_id
+        WHERE m.snapshot_id = %s
+        """,
+        (snapshot_id,),
+    ).fetchall()
+    # Admitted at this cutoff but withheld from the frozen population.
+    withheld = db.execute(
+        """
+        SELECT count(*) FROM kg.admitted_at(%s) e
+        JOIN kg.admission_change h ON h.evidence_id = e.stable_id
+        JOIN kg.admission_batch b ON b.id = h.batch_id
+        WHERE b.audience = %s AND e.stable_id <> ALL(%s)
+        """,
+        (frozen.source_cutoff, frozen.audience, sorted(frozen.evidence_ids)),
+    ).fetchone()
+    pins: dict[str, list[str]] = defaultdict(list)
+    for source, artifact, terms, decision in db.execute(
+        """
+        SELECT DISTINCT e.reporting_id, p.artifact_id, p.terms_version, p.decision_version
+        FROM (SELECT * FROM kg.snapshot_origin UNION ALL
+              SELECT * FROM kg.snapshot_reporting) p
+        JOIN kg.evidence e ON e.stable_id = p.evidence_id
+        WHERE p.snapshot_id = %s
+        """,
+        (snapshot_id,),
+    ):
+        pins[str(source)].append(f"{artifact}@{terms}.{decision}")
+    if withheld is None or type(withheld[0]) is not int:
+        raise ValueError("Invalid withheld count")
+
+    def count(column: int) -> dict[str, int]:
+        return dict(Counter(str(row[column]) for row in members))
+
+    profile = ReleaseProfile(
+        release=release,
+        accepted=len(frozen.evidence_ids),
+        rejected=withheld[0],
+        source=count(0),
+        predicate=count(1),
+        context=count(2),
+        support=count(3),
+        missingness=count(4),
+        disagreement=count(5),
+        coverage=count(6),
+        rights_by_source={k: " ".join(sorted(v)) for k, v in pins.items()},
+    )
+    profile.validate()
+    return profile
+
+
+def removals(
+    db: Database, previous_id: str, candidate_id: str, *, rollback: bool = False
+) -> dict[Removal, int]:
+    """Look up a recorded reason for every released record the candidate lacks."""
+    from prima_cell_kg.snapshot import load_snapshot
+
+    previous = load_snapshot(db, previous_id)
+    candidate = load_snapshot(db, candidate_id)
+    rows = db.execute(
+        """
+        SELECT ARRAY(
+                   SELECT artifact_id::text FROM kg.snapshot_origin
+                   WHERE snapshot_id = %(previous)s AND evidence_id = h.evidence_id
+                   UNION
+                   SELECT artifact_id::text FROM kg.snapshot_reporting
+                   WHERE snapshot_id = %(previous)s AND evidence_id = h.evidence_id
+               ) AS sources,
+               -- A candidate frozen before the correction cannot contain it.
+               EXISTS (SELECT FROM kg.admission_change n
+                       WHERE n.previous_sha256 = h.version_sha256 AND n.batch_id <= %(cutoff)s),
+               ARRAY(SELECT a.stable_id::text FROM kg.artifact a
+                     JOIN kg.artifact_exclusion x ON x.artifact_id = a.id
+                     WHERE x.policy_sha256 IN (%(policy)s, b.policy_sha256, b.rules_sha256))
+        FROM kg.admission_change h JOIN kg.admission_batch b ON b.id = h.batch_id
+        WHERE h.evidence_id = ANY(%(lost)s)
+        """,
+        {
+            "previous": previous_id,
+            "cutoff": candidate.source_cutoff,
+            "policy": previous.policy_sha256,
+            "lost": sorted(previous.evidence_ids - candidate.evidence_ids),
+        },
+    ).fetchall()
+    names = {str(name) for row in rows for name in _names(row[0])}
+    superseded = {
+        str(row[0])
+        for row in db.execute(
+            """SELECT a.stable_id FROM kg.artifact a
+               JOIN kg.artifact_supersession s ON s.previous_id = a.id
+               WHERE a.stable_id = ANY(%s)""",
+            (sorted(names),),
+        )
+    }
+    # A newer decision explains nothing if it still permits the release.
+    use = Use(
+        previous.audience,
+        frozenset({Operation.RETENTION, Operation.ADAPTATION, Operation.EXPORT}),
+    )
+    with db.cursor(row_factory=class_row(Artifact)) as cursor:
+        cursor.execute(
+            """SELECT artifact_id, release_version, file_sha256
+               FROM public.source_release WHERE artifact_id = ANY(%s)""",
+            (sorted(names),),
+        )
+        denied = {
+            pin.artifact_id
+            for pin in cursor.fetchall()
+            if not assess_rights(db, pin, use).allowed
+        }
+    found: Counter[Removal] = Counter()
+    for sources, corrected, excluded in rows:
+        pins = _names(sources)
+        if corrected is True:
+            reason = Removal.CORRECTION
+        elif pins & _names(excluded):
+            reason = Removal.EXCLUSION
+        elif pins & superseded:
+            reason = Removal.SUPERSESSION
+        elif pins & denied:
+            reason = Removal.RIGHTS
+        else:
+            # Returning to a published release drops later additions by design.
+            reason = Removal.ROLLBACK if rollback else Removal.UNEXPLAINED
+        found[reason] += 1
+    return dict(found)
+
+
+def _names(value: object) -> set[str]:
+    if not isinstance(value, list):
+        raise TypeError("Expected artifact names")
+    return {str(item) for item in value}
+
+
+def _check_drift(db: Database, validation: Validation, snapshot_id: str) -> None:
+    """Rebuild both profiles and explain every loss from the working history."""
+    previous, removed = validation.previous, None
+    if previous is not None:
+        active = db.execute(
+            "SELECT snapshot_id FROM rehearsal.history WHERE generation = %s",
+            (validation.request.expected_generation,),
+        ).fetchone()
+        if active is None:
+            raise PermissionError("Unknown previous generation")
+        baseline = str(active[0])
+        if derive_profile(db, baseline, previous.release) != previous:
+            raise ValueError("Previous profile differs from its frozen snapshot")
+        removed = removals(
+            db, baseline, snapshot_id, rollback=validation.request.rollback
+        )
+    candidate = validation.candidate
+    if derive_profile(db, snapshot_id, candidate.release) != candidate:
+        raise ValueError("Candidate profile differs from the frozen snapshot")
+    compare_releases(
+        previous, candidate, validation.checks, removed=removed
+    ).require_integrity()
+
+
 def _check_proof(
     db: Database,
     validation: Validation,
@@ -313,9 +495,6 @@ def _check_proof(
     from prima_cell_kg.snapshot import load_snapshot, verify_lineage
 
     request = validation.request
-    compare_releases(
-        validation.previous, validation.candidate, validation.checks
-    ).require_integrity()
     registration = db.execute(
         """
         SELECT v.snapshot_id, v.release_id, m.logical_sha256
@@ -342,10 +521,8 @@ def _check_proof(
     snapshot_id = registration[0]
     release_id, logical = registration[1:]
     frozen = load_snapshot(db, snapshot_id)
-    if (
-        frozen.release_id != release_id
-        or validation.candidate.accepted != len(frozen.evidence_ids)
-        or (validation.previous is None) != (request.expected_generation == 0)
+    if frozen.release_id != release_id or (validation.previous is None) != (
+        request.expected_generation == 0
     ):
         raise ValueError("Release or validation mismatch")
     if restored is None:
@@ -361,6 +538,7 @@ def _check_proof(
         or restored.policy_sha256 != frozen.policy_sha256
     ):
         raise ValueError("Restored release mismatch")
+    _check_drift(db, validation, snapshot_id)
     needed = requirements(db, snapshot_id, records)
     rules = {r.code.access.scope_id: r.code.adapter.rules_scope for r in records}
     approved = db.execute(

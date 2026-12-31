@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic, sleep
+from uuid import uuid4
 
 import psycopg
 import pytest
@@ -14,7 +15,7 @@ from psycopg import errors, sql
 
 from prima_cell_kg.adapter_validation import Adapter
 from prima_cell_kg.admission import admit
-from prima_cell_kg.promotion import Request, Reviews
+from prima_cell_kg.promotion import Request, Reviews, derive_profile
 from prima_cell_kg.provision import PROTECTED, WORKING, Target
 from prima_cell_kg.schema import Database
 from tests import test_admission_postgres as admission
@@ -291,7 +292,7 @@ def test_commit_order(
         release = promotion.release(seed, tmp_path, "one")
         request = Request(release.manifest_sha256, 0)
         validation = promotion.validate(
-            seed, release, reviews, request, promotion.profile()
+            seed, release, reviews, request, derive_profile(seed, "one", uuid4())
         )
         graph["approver"].execute(ledger.PROMOTE, (scope, request.digest))
         promotion.confirm(graph, scope, request.digest)

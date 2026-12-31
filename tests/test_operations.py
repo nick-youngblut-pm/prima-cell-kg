@@ -11,6 +11,7 @@ from prima_cell_kg.operations import (
     IntegrityChecks,
     ReleaseCosts,
     ReleaseProfile,
+    Removal,
     compare_releases,
     telemetry_json,
 )
@@ -166,6 +167,26 @@ def test_integrity_blocks_even_without_drift() -> None:
     assert len(missing.blockers) == 9
     with pytest.raises(ValueError, match="integrity"):
         missing.require_integrity()
+
+
+def test_unexplained_loss_blocks_without_a_threshold() -> None:
+    counts: dict[str, Any] = {name: {"only": 1000} for name in OLD.distributions}
+    before = replace(OLD, accepted=1000, **counts, rights_by_source={"only": "v1"})
+    single: dict[str, Any] = {name: {"only": 1} for name in counts}
+    after = replace(before, release=CANDIDATE, accepted=1, **single)
+
+    def compare(**removed: int) -> tuple[str, ...]:
+        reasons = {Removal[key]: n for key, n in removed.items()}
+        return compare_releases(before, after, PASSED, removed=reasons).blockers
+
+    assert compare() == compare(CORRECTION=998) == ("unexplained_loss",)
+    assert compare(CORRECTION=900, RIGHTS=99) == ()
+    # Additions cannot hide a loss that the publisher could not explain.
+    assert compare(CORRECTION=999, UNEXPLAINED=1) == ("unexplained_loss",)
+    grown = compare_releases(OLD, NEW, PASSED, removed={Removal.UNEXPLAINED: 1})
+    assert grown.accepted_delta > 0 and grown.removed == {"unexplained": 1}
+    with pytest.raises(ValueError, match="integrity"):
+        grown.require_integrity()
 
 
 def test_reject_inconsistent_inputs() -> None:
