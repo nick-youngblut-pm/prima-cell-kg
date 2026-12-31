@@ -80,12 +80,25 @@ capability. Stop at a proposal for any live action.
   `inspect_batch` adapter. Supply new evidence on every refresh. The adapter
   cannot authenticate the records or settle billing. A cancellation requires
   a separate independent nonexecution record and accountant reconciliation.
-  Set `verified_empty` only for an independently confirmed empty search
-  bound to the exact job. It permits cleanup of unreserved preparation
-  only. Missing evidence is never an empty search.
+  Use `verified_empty` only in the in-memory rehearsal to clean up an
+  unreserved preparation after an independently confirmed empty search
+  for that exact job. Missing evidence is never an empty search. An empty
+  search cannot prove execution or cancellation or release a reservation.
+- A duplicate refusal can leave a new UUID in `preparing`. Keep the original
+  job and charge separate. Have the accountant check the new UUID for a
+  reservation and the broker verify its complete job and staging search.
+  If reserved, hold for independent resolution and retain the outstanding
+  charge. The original observation cannot establish absence for the new UUID.
+  Even after clearing an unreserved preparation, the in-memory pass can hold
+  on the original job. Re-read the saved state and require fresh evidence.
+- [Journal recovery](../../../docs/unattended.md#inspect-a-persisted-checkpoint)
+  stops on `preparing` before job lookup or a journal write, even with an
+  exact empty search. Preserve the checkpoint, both identities, observations
+  and receipts for independent resolution. Never clear a hold or resubmit.
 - On incomplete evidence, the in-memory rehearsal retains the matched
-  scheduler transition and blocks acceptance. Persistent journal recovery
-  leaves the prior attempt and an inspection marker when inspection fails.
+  scheduler transition and blocks acceptance. After any journal recovery
+  hold or uncertain write, re-read the object. The error alone cannot tell
+  which write committed. Preserve any inspection marker and prior attempt.
   Retain the observation snapshot independently and stop for resolution.
   Never remove the marker to force a refresh.
 - Reconnect to active work, reuse verified success and record failures.
