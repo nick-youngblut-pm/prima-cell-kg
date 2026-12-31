@@ -89,18 +89,11 @@ def test_closed_until_exact_grants(
         dev.opt_in(pin)
     logins = dev.expected_logins(settings)
     admins = dev.plan(settings, pin)["sql"]["roles"]
-    identities = (
-        logins
-        | admins
-        | {
-            "administrator": dev.plan(settings, pin)["sql"]["administrator"],
-            "postgres": "postgres",
-        }
-    )
     with _closed(settings, pin) as (target, owner):
         with pytest.raises(PermissionError, match="enrollment"):
             target.grant_authority(owner)
         target.enroll(owner)
+        dev.assert_closed(owner, logins)
         _as_protected(
             target,
             owner,
@@ -160,48 +153,25 @@ def test_closed_until_exact_grants(
         with pytest.raises(errors.InsufficientPrivilege):
             owner.execute("SELECT * FROM authority.principal")
         dev.check_access(
-            owner,
-            {k: v for k, v in logins.items() if k not in {"admission", "publication"}},
-            "protected",
-            PROTECTED,
-            {"approver", "reviewer", "accountant"},
+            owner, logins, "protected", PROTECTED, set(dev.PROTECTED_FUNCTIONS)
         )
-        for duty in (
-            "admission",
-            "publication",
-            "approver",
-            "reviewer",
-            "accountant",
-        ):
-            with ledger.connect(owner.info.dbname, (logins | admins)[duty]) as db:
+        for duty in dev.PROTECTED_FUNCTIONS:
+            with ledger.connect(owner.info.dbname, logins[duty]) as db:
                 for query in (
                     "UPDATE authority.principal SET enabled=false",
                     "DELETE FROM authority.verdict",
                     "DELETE FROM authority.reservation",
                     "DELETE FROM authority.promotion",
                     "INSERT INTO rehearsal.history DEFAULT VALUES",
-                    "CREATE TABLE public.extra (id int)",
-                    "CREATE TEMP TABLE extra (id int)",
-                    "CREATE SCHEMA extra",
                 ):
                     with pytest.raises(errors.InsufficientPrivilege):
                         db.execute(query)
-                for other in (
-                    "protected",
-                    "working",
-                    "provisioner",
-                    "serving",
-                    "administrator",
-                    *(["postgres"] if creator else []),
-                    "approver",
-                    "admission",
-                    "publication",
-                ):
+                for other in ("approver", "admission", "publication"):
                     if other != duty:
                         with pytest.raises(errors.InsufficientPrivilege):
                             db.execute(
                                 sql.SQL("SET ROLE {}").format(
-                                    sql.Identifier(identities[other])
+                                    sql.Identifier(logins[other])
                                 )
                             )
                 assert db.execute(
@@ -209,19 +179,6 @@ def test_closed_until_exact_grants(
                 ).fetchone() == (duty == "admission",)
                 with pytest.raises(errors.InsufficientPrivilege):
                     db.execute("DELETE FROM kg.admission_batch")
-                if duty in ("admission", "publication"):
-                    for function in (
-                        "approve_scope",
-                        "reserve",
-                        "settle",
-                        "record_verdict",
-                        "approve_candidate",
-                        "enroll",
-                    ):
-                        assert db.execute(
-                            "SELECT has_function_privilege(%s::regproc::oid,'EXECUTE')",
-                            ("authority." + function,),
-                        ).fetchone() == (False,)
 
 
 def _race(

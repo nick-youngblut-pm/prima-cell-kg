@@ -992,6 +992,19 @@ def test_migration_grants(settings: Path, pin: Path, tier: str, revision: str) -
         check_access(db, logins, history, revision, set())
 
 
+PROTECTED_FUNCTIONS = {
+    "approver": [
+        "authority.allow_route",
+        "authority.approve_candidate",
+        "authority.approve_scope",
+    ],
+    "reviewer": ["authority.record_verdict"],
+    "accountant": ["authority.reserve", "authority.settle", "rehearsal.confirm"],
+    "admission": [],
+    "publication": ["rehearsal.begin_change", "rehearsal.record"],
+}
+
+
 def check_access(
     db: Database,
     logins: dict[str, str],
@@ -1019,26 +1032,29 @@ def check_access(
                 f"DELETE FROM public.alembic_{history}",
             ]
             if history == "protected":
-                if revision == "p003_control_lock":
-                    assert reader.execute("""
-                        SELECT bool_or(has_function_privilege(p.oid, 'EXECUTE'))
-                        FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-                        WHERE n.nspname='rehearsal'""").fetchone() == (
-                        duty == "accountant",
-                    )
-                    denied.append("SELECT * FROM rehearsal.active")
-                for function, actor in (
-                    ("approve_scope", "approver"),
-                    ("record_verdict", "reviewer"),
-                    ("reserve", "accountant"),
-                ):
-                    assert reader.execute(
-                        "SELECT has_function_privilege(%s::regproc::oid, 'EXECUTE')",
-                        ("authority." + function,),
-                    ).fetchone() == (duty == actor,)
+                assert reader.execute("""
+                    SELECT n.nspname || '.' || p.proname, has_schema_privilege(n.oid, 'USAGE')
+                    FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                    WHERE n.nspname IN ('authority', 'rehearsal')
+                      AND has_function_privilege(p.oid, 'EXECUTE')
+                    ORDER BY 1""").fetchall() == [
+                    (name, True) for name in PROTECTED_FUNCTIONS[duty]
+                ]
                 denied.extend(
-                    ["DELETE FROM authority.scope", "SELECT * FROM authority.principal"]
+                    ["SELECT * FROM rehearsal.active", "DELETE FROM authority.scope"]
                 )
+                if duty in ("admission", "publication"):
+                    assert reader.execute(
+                        "SELECT duty, login FROM authority.principal WHERE enabled ORDER BY duty"
+                    ).fetchall() == [
+                        (role, logins[role])
+                        for role in ("accountant", "approver", "producer", "reviewer")
+                    ]
+                else:
+                    assert reader.execute(
+                        "SELECT has_any_column_privilege('authority.principal', 'SELECT')"
+                    ).fetchone() == (False,)
+                    denied.append("SELECT * FROM authority.principal")
             else:
                 for view in (
                     "snapshot",
