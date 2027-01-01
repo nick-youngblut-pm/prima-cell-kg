@@ -510,6 +510,14 @@ def test_inventory_before_creation(settings: Path, pin: Path, creator_dsn: str) 
         for query, undo in (
             ("ALTER ROLE cloudsqlsuperuser NOLOGIN REPLICATION", None),
             ("GRANT pg_read_all_data TO cloudsqlsuperuser", None),
+            (
+                "GRANT pg_read_all_data TO pg_signal_backend",
+                "REVOKE pg_read_all_data FROM pg_signal_backend",
+            ),
+            (
+                "GRANT cloudsqlsuperuser TO cloudsqlagent WITH SET FALSE, INHERIT FALSE",
+                None,
+            ),
             ("ALTER ROLE postgres SET createrole_self_grant='set'", None),
             ("CREATE ROLE app_working", "DROP ROLE app_working"),
             ("GRANT TEMP ON DATABASE postgres TO PUBLIC", None),
@@ -528,6 +536,9 @@ def test_inventory_before_creation(settings: Path, pin: Path, creator_dsn: str) 
             "Role cloudsqlsuperuser: LOGIN",
             "Role cloudsqlsuperuser: REPLICATION",
             "Unexpected membership: pg_read_all_data to cloudsqlsuperuser",
+            "Unexpected membership: pg_read_all_data to pg_signal_backend",
+            "Unexpected membership: cloudsqlsuperuser to cloudsqlagent",
+            "Missing membership: cloudsqlsuperuser to cloudsqlagent",
             "createrole_self_grant override: postgres",
             "Role app_working: owner role already exists",
             "Database postgres: TEMPORARY granted to PUBLIC",
@@ -536,4 +547,4 @@ def test_inventory_before_creation(settings: Path, pin: Path, creator_dsn: str) 
             "Database private: already exists",
         ):
             assert sum(line.startswith(expected) for line in lines) == 1
-        assert len(lines) == 9
+        assert len(lines) == 12

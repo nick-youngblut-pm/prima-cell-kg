@@ -55,7 +55,12 @@ PROVIDER_MEMBERSHIPS = (
     ("pg_checkpoint", PROVIDER_GROUP, _BOOTSTRAP, True, True, True),
     ("pg_monitor", PROVIDER_GROUP, _BOOTSTRAP, False, True, True),
     ("pg_signal_backend", PROVIDER_GROUP, _BOOTSTRAP, False, True, True),
+    ("pg_read_all_settings", "pg_monitor", _BOOTSTRAP, False, True, True),
+    ("pg_read_all_stats", "pg_monitor", _BOOTSTRAP, False, True, True),
+    ("pg_stat_scan_tables", "pg_monitor", _BOOTSTRAP, False, True, True),
 )
+# The group's own roles. What they belong to in turn is pinned above as well.
+PROVIDER_GRANTED = ("pg_checkpoint", "pg_monitor", "pg_signal_backend")
 
 
 @dataclass(frozen=True)
@@ -484,8 +489,8 @@ def _verify_creator(
         """SELECT g.rolname, r.rolname, m.grantor, m.admin_option, m.set_option, m.inherit_option
            FROM pg_auth_members m JOIN pg_roles g ON m.roleid=g.oid
            JOIN pg_roles r ON m.member=r.oid JOIN pg_roles provider ON provider.rolname=%s
-           WHERE provider.oid IN (m.roleid, m.member, m.grantor)""",
-        (PROVIDER_GROUP,),
+           WHERE provider.oid IN (m.roleid, m.member, m.grantor) OR r.rolname=ANY(%s)""",
+        (PROVIDER_GROUP, list(PROVIDER_GRANTED)),
     ).fetchall()
     if sorted(memberships) != sorted(PROVIDER_MEMBERSHIPS):
         raise PermissionError("Unexpected provider group membership")

@@ -859,6 +859,22 @@ def test_creator_exception_before_creation(
                 "GRANT cloudsqlsuperuser TO pg_write_all_data",
                 "REVOKE cloudsqlsuperuser FROM pg_write_all_data",
             ),
+            # What the group's own roles belong to, one step further.
+            *(
+                (
+                    f"GRANT pg_read_all_data TO {role}",
+                    f"REVOKE pg_read_all_data FROM {role}",
+                )
+                for role in ("pg_checkpoint", "pg_monitor", "pg_signal_backend")
+            ),
+            (
+                "REVOKE pg_stat_scan_tables FROM pg_monitor",
+                "GRANT pg_stat_scan_tables TO pg_monitor",
+            ),
+            (
+                "GRANT pg_read_all_stats TO pg_monitor WITH ADMIN TRUE",
+                "GRANT pg_read_all_stats TO pg_monitor WITH ADMIN FALSE",
+            ),
             # The group may regrant pg_checkpoint. Its own grants are drift too.
             (
                 "SET ROLE cloudsqlsuperuser; GRANT pg_checkpoint TO pg_write_all_data; RESET ROLE",
