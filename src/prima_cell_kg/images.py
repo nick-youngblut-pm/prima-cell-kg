@@ -1,4 +1,4 @@
-"""Private provenance for one development image and its Slurm conversion."""
+"""Private provenance for one development image and any Slurm conversion."""
 
 import re
 from dataclasses import dataclass
@@ -11,22 +11,26 @@ _REFERENCE = re.compile(rf"{_NAME}-docker\.pkg\.dev/{_PROJECT}/{_NAME}/{_NAME}@{
 
 @dataclass(frozen=True)
 class ContainerImage:
-    """Full GAR platform reference plus digests of the private conversion artifacts."""
+    """Full GAR platform reference. Slurm also needs both conversion digests."""
 
     reference: str
-    recipe: str
-    squashfs: str
+    recipe: str | None = None
+    squashfs: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.reference, str) or not _REFERENCE.fullmatch(
             self.reference
         ):
             raise ValueError("Expected an immutable Google Artifact Registry reference")
-        if not all(
-            isinstance(d, str) and re.fullmatch(_SHA, d)
-            for d in (self.recipe, self.squashfs)
+        digests = (self.recipe, self.squashfs)
+        if digests != (None, None) and not all(
+            isinstance(d, str) and re.fullmatch(_SHA, d) for d in digests
         ):
             raise ValueError("Missing or invalid conversion digest")
+
+    @property
+    def converted(self) -> bool:
+        return self.squashfs is not None
 
     @property
     def oci_manifest(self) -> str:

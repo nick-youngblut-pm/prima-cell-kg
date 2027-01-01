@@ -1,9 +1,13 @@
 """Batch request, effective configuration and log checks on a fake service."""
 
 import json
+import os
+import subprocess
+import sys
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
@@ -19,7 +23,7 @@ from prima_cell_kg.checkpoint import (
     Work,
     reconcile,
 )
-from tests.test_batch_handoff import PROBE, PROJECT, REGION, SLURM
+from tests.test_batch_handoff import PROBE, PROJECT, REGION
 from tests.test_checkpoint import NOTES, RUN
 from tools.batch_probe import (
     BatchProbe,
@@ -30,6 +34,7 @@ from tools.batch_probe import (
 )
 
 LINE = "prima_cell_kg 3.2.1 sum=55"
+FIRST = "prima_cell_kg 3.2.1 checkpoint written"
 
 
 @dataclass
@@ -37,7 +42,7 @@ class Service:
     """Synthetic Batch and log services with server-assigned fields."""
 
     jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
-    output: list[str] = field(default_factory=lambda: [LINE])
+    output: list[str] = field(default_factory=lambda: [FIRST, LINE])
     created: int = 0
     lose_ack: bool = False
     refuse: bool = False
@@ -88,7 +93,7 @@ class Env:
 
     def __post_init__(self) -> None:
         self.backend = BatchProbe(
-            PROBE, 42, PROBE.container, 330, SLURM, self.service, self.service
+            PROBE, 42, PROBE.container, 330, self.service, self.service
         )
         work = Work(
             "probe", "batch", PROBE.request_digest, BatchTarget(PROJECT, REGION)
@@ -126,10 +131,13 @@ def test_submit_and_verify(env: Env) -> None:
 def test_request_uses_only_the_pinned_image(env: Env) -> None:
     env.submit()
     group = env.job["task_groups"][0]["task_spec"]
-    seed, main = (item["container"] for item in group["runnables"])
-    assert seed["image_uri"] == main["image_uri"] == PROBE.image
-    assert main.keys() == {"image_uri", "volumes", "options"}
-    assert "--network=none" in main["options"]
+    prepare, write, resume = (item["container"] for item in group["runnables"])
+    assert prepare["image_uri"] == write["image_uri"] == PROBE.image
+    # Both phases run the unchanged image command as the image user.
+    assert write == resume
+    assert write.keys() == {"image_uri", "volumes", "options"}
+    assert write["options"] == "--network=none"
+    assert prepare["volumes"] == write["volumes"]
     assert group["max_retry_count"] == 0 and group["max_run_duration"] == "300s"
     policy = env.job["allocation_policy"]
     assert policy["service_account"] == {"email": PROBE.worker}
@@ -212,6 +220,9 @@ _POLICY = ("allocation_policy",)
         _set(*_TASK, "runnables", 1, "container", "image_uri", value="other"),
         _set(*_TASK, "runnables", 1, "container", "commands", value=["other"]),
         _set(*_TASK, "runnables", 1, "container", "options", value=""),
+        _set(*_TASK, "runnables", 2, "container", "image_uri", value="other"),
+        _set(*_TASK, "runnables", 0, "container", "commands", value=["other"]),
+        lambda job: job["task_groups"][0]["task_spec"]["runnables"].pop(),
         _set(*_TASK, "runnables", 0, "ignore_exit_status", value=True),
         _set(*_TASK, "environment", value={"variables": {"A": "b"}}),
         _set(*_TASK, "compute_resource", "cpu_milli", value="2000"),
@@ -241,7 +252,17 @@ def test_effective_configuration_must_match(env: Env, change: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    "output", [[], ["other"], [LINE, LINE], [LINE.replace("55", "54")]]
+    "output",
+    [
+        [],
+        ["other"],
+        [LINE],
+        [FIRST],
+        [LINE, LINE],
+        [FIRST, LINE, LINE],
+        [FIRST, FIRST, LINE],
+        [FIRST, LINE.replace("55", "54")],
+    ],
 )
 def test_success_needs_the_logged_result(env: Env, output: list[str]) -> None:
     env.submit()
@@ -249,6 +270,46 @@ def test_success_needs_the_logged_result(env: Env, output: list[str]) -> None:
     env.service.output = output
     with pytest.raises(Hold):
         reconcile(env.attempt, env.backend)
+
+
+def test_log_entries_may_arrive_out_of_order(env: Env) -> None:
+    env.submit()
+    env.service.finish()
+    env.service.output = [LINE, "other", FIRST]
+    assert reconcile(env.attempt, env.backend).state == "succeeded"
+
+
+def test_both_phases_on_one_volume(tmp_path: Path, env: Env) -> None:
+    """Run the three commands in the order and form that the job uses."""
+    volume = tmp_path / "work"
+    volume.mkdir()
+    spec = specification(PROBE, env.backend._job(env.intent))
+    prepare = spec["task_groups"][0]["task_spec"]["runnables"][0]["container"]
+    *flags, command = prepare["commands"]
+    assert flags == ["-I", "-B", "-c"] and "65532" in command
+    user = f"{os.getuid()}, {os.getgid()}"
+    command = command.replace("/work", str(volume)).replace("65532, 65532", user)
+
+    def run(code: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-B", "-c", code],
+            check=False,
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+        )
+
+    phase = (
+        "from pathlib import Path; from containers.probe import probe; "
+        f"print('prima_cell_kg', '3.2.1', probe(Path({str(volume)!r})))"
+    )
+    volume.chmod(0o755)
+    assert run(command).returncode == 0
+    assert volume.stat().st_mode & 0o777 == 0o700
+    lines = [run(phase).stdout.strip(), run(phase).stdout.strip()]
+    assert lines == [FIRST, LINE]
+    # A volume that is not fresh stops the job before either phase.
+    assert run(command).returncode != 0
 
 
 @pytest.mark.parametrize("state", ["DELETION_IN_PROGRESS", "OTHER"])

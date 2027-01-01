@@ -58,7 +58,6 @@ from tools.batch_handoff import (
     Probe,
     ProbeEvidence,
     Receipt,
-    SlurmResult,
     inspect,
     recorded,
 )
@@ -84,7 +83,6 @@ class BatchEvidence:
     probe: Probe
     saved_container: ContainerImage
     matches: tuple[Observation, ...] = ()
-    slurm: SlurmResult | None = None
     nonexecution: Job | None = None
 
     def snapshot(self) -> ProbeEvidence:
@@ -93,7 +91,6 @@ class BatchEvidence:
             self.saved_container,
             330,
             self.matches,
-            self.slurm,
             self.nonexecution,
         )
 
@@ -230,11 +227,8 @@ def test_lost_ack_and_delayed_billing(
         broker.dispatch(current, EXPORT)
     finish(backend, b"sum=55")
     evidence.matches = (Observation(bound, "succeeded", "example-log", b"sum=55"),)
-    evidence.slurm = SlurmResult(
-        probe.slurm_job_id, evidence.saved_container, b"v1 10\n", b"sum=55"
-    )
     current = broker.recover(broker.read(current.lease))
-    delayed = inspect(probe, saved_probe, evidence.matches, slurm=evidence.slurm)
+    delayed = inspect(probe, saved_probe, evidence.matches)
     assert (
         delayed.outstanding
         and delayed.output_digest == current.manifest.attempts[0].output_digest
@@ -247,7 +241,6 @@ def test_lost_ack_and_delayed_billing(
         probe,
         saved_probe,
         evidence.matches,
-        slurm=evidence.slurm,
         receipt=Receipt(bound, 315, 315),
     )
     settle(resumed, bound.attempt_id, final.charged_usd_micros)
@@ -262,7 +255,7 @@ def test_lost_ack_and_delayed_billing(
 
 
 @pytest.mark.parametrize(
-    "problem", ["parity", "bytes", "identity", "log", "nonexecution"]
+    "problem", ["phases", "bytes", "identity", "log", "nonexecution"]
 )
 def test_probe_blocks_recovery_and_new_work(
     ledger: ScheduledAccounting, evidence: BatchEvidence, problem: str
@@ -278,17 +271,12 @@ def test_probe_blocks_recovery_and_new_work(
         evidence.nonexecution = bound
     if problem == "identity":
         bound = replace(bound, attempt_id=uuid4())
-    if problem != "parity":
-        evidence.slurm = SlurmResult(
-            probe.slurm_job_id, evidence.saved_container, b"v1 10\n", b"sum=55"
-        )
     output = b"wrong" if problem == "bytes" else b"sum=55"
     finish(backend, output)
-    evidence.matches = (
-        Observation(
-            bound, "succeeded", "" if problem == "log" else "example-log", output
-        ),
-    )
+    # Without both phases in its log, the adapter reports no result at all.
+    staged = None if problem == "phases" else output
+    log = "" if problem == "log" else "example-log"
+    evidence.matches = (Observation(bound, "succeeded", log, staged),)
     with pytest.raises(Hold, match="Batch evidence"):
         store.recover(current)
     with pytest.raises(Hold, match="Batch evidence"):
@@ -963,9 +951,6 @@ def test_incomplete_scheduler_history(
         Observation(
             observed_job, state, "" if problem == "log" else "example-log", staged
         ),
-    )
-    evidence.slurm = SlurmResult(
-        evidence.probe.slurm_job_id, evidence.saved_container, b"v1 10\n", b"sum=55"
     )
 
     class Backend(MemoryBackend):

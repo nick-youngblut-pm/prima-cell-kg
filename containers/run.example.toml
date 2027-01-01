@@ -11,7 +11,7 @@ delegate_caps = []
 session_seconds = 0 # must cover every job, its queue time and later recovery
 acceptance_seconds = 0 # longest delay from reservation to submission
 data_class = "synthetic"
-recipe = "sha256:" # from the conversion record
+recipe = "sha256:" # Slurm only, from the conversion record. Delete both for Batch.
 squashfs = "sha256:"
 
 # For this run only. Subtract what earlier runs spent or still hold from the
@@ -22,14 +22,12 @@ slurm_gpu_seconds = 0
 batch_usd_micros = 0
 model_tokens = 0
 
-# Keep exactly one of the two sections.
+# Keep exactly one of the two sections. Slurm needs an approved cluster.
 [slurm]
 max_seconds = 0 # per phase, from acceptance: queue + 300 + kill grace
 max_attempts = 1
 
 [batch]
-slurm_run = "" # run ID with both verified Slurm phases
-slurm_job_id = "" # its finished second-phase job
 max_seconds = 0 # through the last billable second, including startup
 micros_per_second = 0 # all-in upper rate for the pinned machine type
 fixed_micros = 0

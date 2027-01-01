@@ -43,9 +43,8 @@ class Probe:
     machine_type: str
     worker: str
     image: str
-    recipe: str
-    squashfs: str
-    slurm_job_id: str
+    recipe: str | None
+    squashfs: str | None
     maximum_usd_micros: int
     billing_tolerance_usd_micros: int
 
@@ -55,14 +54,17 @@ class Probe:
 
     @property
     def request_digest(self) -> str:
-        # Internal contract, not a provider payload. Run the image default
-        # command against the verified second-phase input on a private volume.
+        # Internal contract, not a provider payload. Two fresh containers run
+        # the image default command on one private volume that starts empty. The
+        # first writes the checkpoint and the second completes it.
         request = {
             **asdict(self),
-            "schema": "batch-probe-v3",
+            "schema": "batch-probe-v4",
             "platform": "linux/amd64",
-            "command": "image-default",
-            "mounts": [{"path": "/work", "private": True}],
+            "commands": ["image-default", "image-default"],
+            "mounts": [
+                {"path": "/work", "private": True, "empty": True, "owner": 65532}
+            ],
             "checkpoint_path": "/work/checkpoint",
             "checkpoint_sha256": sha256(_CHECKPOINT).hexdigest(),
             "result_sha256": sha256(_RESULT).hexdigest(),
@@ -83,11 +85,10 @@ def plan_probe(
     owner_project: str,
     worker: str,
     approved_reference: str,
-    conversion: ContainerImage,
-    slurm_job_id: str,
+    container: ContainerImage,
     maximum_usd_micros: int,
 ) -> Probe:
-    """Project a verified development plan and Conversion into a probe."""
+    """Project a verified development plan and its pinned image into a probe."""
     project = development["project"]
     region = development["region"]
     registry = development["registry"]
@@ -116,14 +117,13 @@ def plan_probe(
         "registry reader required as worker",
     )
     _require(
-        _matches("[1-9][0-9]*", slurm_job_id)
-        and isinstance(conversion, ContainerImage)
+        isinstance(container, ContainerImage)
         and isinstance(gar, Mapping)
         and gar.get("format") == "DOCKER"
         and gar.get("private") is True
-        and conversion.reference == approved_reference == gar.get("image")
+        and container.reference == approved_reference == gar.get("image")
         and approved_reference.startswith(f"{registry}/"),
-        "conversion mismatch",
+        "image mismatch",
     )
     _require(
         route["unit"] == "usd_micros"
@@ -145,10 +145,9 @@ def plan_probe(
         batch["subnetwork"],
         batch["machine_type"],
         worker,
-        conversion.reference,
-        conversion.recipe,
-        conversion.squashfs,
-        slurm_job_id,
+        container.reference,
+        container.recipe,
+        container.squashfs,
         maximum_usd_micros,
         tolerance,
     )
@@ -204,16 +203,8 @@ class Observation:
     job: Job
     state: str
     log_ref: str
-    # Result of a successful task, independently read from restricted staging.
+    # Result of a successful task, independently read from its log.
     staged: bytes | None = None
-
-
-@dataclass(frozen=True)
-class SlurmResult:
-    job_id: str
-    container: ContainerImage
-    checkpoint: bytes
-    result: bytes
 
 
 @dataclass(frozen=True)
@@ -238,7 +229,6 @@ def inspect(
     recorded: Recorded,
     matches: tuple[Observation, ...],
     *,
-    slurm: SlurmResult | None = None,
     receipt: Receipt | None = None,
 ) -> Inspection:
     """Inspect the complete union of attempt and ID matches. Never retry."""
@@ -252,19 +242,8 @@ def inspect(
     state = observed.state
     _require(state in ("pending", "running", "succeeded", "failed"), "unknown outcome")
     digest = None
-    if slurm is not None:
-        _require(
-            slurm.job_id == probe.slurm_job_id
-            and slurm.container == probe.container
-            and slurm.checkpoint == _CHECKPOINT
-            and slurm.result == _RESULT,
-            "conflicting Slurm evidence",
-        )
     if state == "succeeded":
-        _require(
-            slurm is not None and observed.staged == _RESULT,
-            "missing or conflicting probe evidence",
-        )
+        _require(observed.staged == _RESULT, "missing or conflicting probe evidence")
         digest = sha256(_RESULT).hexdigest()
     else:
         _require(observed.staged is None, "unexpected output")
@@ -321,7 +300,6 @@ class ProbeEvidence:
     saved_container: ContainerImage
     max_seconds: int
     matches: tuple[Observation, ...] = ()
-    slurm: SlurmResult | None = None
     nonexecution: Job | None = None
     verified_empty: Job | None = None
 
@@ -354,7 +332,7 @@ class ProbeEvidence:
         _require(
             self.nonexecution is None, "execution conflicts with nonexecution evidence"
         )
-        result = inspect(self.probe, saved, self.matches, slurm=self.slurm)
+        result = inspect(self.probe, saved, self.matches)
         return result.state, result.output_digest
 
     def lookup(self, intent: Intent, job_id: str | None) -> tuple[JobRecord, ...]:

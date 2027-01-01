@@ -48,7 +48,7 @@ from prima_cell_kg.unattended import (
     Task,
 )
 from tools import batch_handoff, slurm_probe
-from tools.batch_handoff import Probe, SlurmResult, plan_probe
+from tools.batch_handoff import Probe, plan_probe
 from tools.batch_probe import BatchProbe, GoogleJobs, GoogleLogs, Jobs, Logs
 from tools.slurm_probe import SlurmProbe
 
@@ -60,7 +60,8 @@ class Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     database_socket: str
     writers: tuple[str, ...]
     lease_seconds: int
-    slurm: slurm_probe.Site
+    # Absent while no cluster is approved. Every Slurm run is then refused.
+    slurm: slurm_probe.Site | None = None
 
 
 class Limits(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -85,8 +86,6 @@ class SlurmRun(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class BatchRun(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    slurm_run: str
-    slurm_job_id: str
     max_seconds: int
     micros_per_second: int
     fixed_micros: int
@@ -105,9 +104,10 @@ class RunFile(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     session_seconds: int
     acceptance_seconds: int
     data_class: str
-    recipe: str
-    squashfs: str
     limits: Limits
+    # From the conversion record. Slurm needs both and Batch uses neither.
+    recipe: str | None = None
+    squashfs: str | None = None
     slurm: SlurmRun | None = None
     batch: BatchRun | None = None
 
@@ -221,6 +221,11 @@ def approved(config: Config, project: str, run_id: str) -> Approved:
     file = _load(Path(config.runs) / f"{run_id}.toml", RunFile)
     if file.run_id != run_id or (file.slurm is None) == (file.batch is None):
         raise Hold("invalid run configuration")
+    site = config.slurm
+    if file.slurm is not None and (site is None or plan["worker_region"] is None):
+        raise Hold("no approved Slurm site")
+    if (file.recipe is None, file.squashfs is None) != (file.slurm is None,) * 2:
+        raise Hold("a conversion record belongs to Slurm runs only")
     container = ContainerImage(plan["gar"]["image"], file.recipe, file.squashfs)
     controls = _controls(plan, file.limits)
     caps = (file.main_cap, *file.delegate_caps)
@@ -235,10 +240,10 @@ def approved(config: Config, project: str, run_id: str) -> Approved:
         )
     ]
     probe = None
-    if file.slurm is not None:
+    if file.slurm is not None and site is not None:
         for phase in ("write", "resume"):
-            work = slurm_probe.work(config.slurm, container, phase)
-            grant = Grant(work, config.slurm.bound, file.slurm.max_attempts)
+            work = slurm_probe.work(site, container, phase)
+            grant = Grant(work, site.bound, file.slurm.max_attempts)
             tasks.append(
                 Task(grant, file.data_class, "attempts", file.slurm.max_seconds)
             )
@@ -255,8 +260,7 @@ def approved(config: Config, project: str, run_id: str) -> Approved:
             owner_project=project,
             worker=plan["service_accounts"][plan["batch"]["worker"]],
             approved_reference=container.reference,
-            conversion=container,
-            slurm_job_id=batch.slurm_job_id,
+            container=container,
             maximum_usd_micros=cost[0],
         )
         work = Work("probe", "batch", probe.request_digest, controls.target)
@@ -281,7 +285,7 @@ def approved(config: Config, project: str, run_id: str) -> Approved:
 
 def scope(item: Approved, clients: Clients) -> dict[str, Any]:
     """Describe what the owner is asked to approve. Opens no session."""
-    if item.file.slurm is not None:
+    if item.config.slurm is not None and item.file.slurm is not None:
         slurm_probe.check_grace(item.config.slurm, clients.run)
     return {
         "scope_id": item.schedule.scope_id,
@@ -301,7 +305,7 @@ def scope(item: Approved, clients: Clients) -> dict[str, Any]:
 
 
 def _slurm(item: Approved, clients: Clients, fence: Fence) -> SlurmProbe:
-    if item.file.slurm is None:
+    if item.config.slurm is None or item.file.slurm is None:
         raise Hold("not a Slurm run")
     return SlurmProbe(
         item.config.slurm,
@@ -310,48 +314,6 @@ def _slurm(item: Approved, clients: Clients, fence: Fence) -> SlurmProbe:
         fence.now,
         clients.run,
     )
-
-
-def _unspent(item: Approved, earlier: Manifest) -> None:
-    """Refuse limits that would approve the first run's budget a second time."""
-    shared = {b.route: b for b in Controls.from_plan(item.plan).limits}
-    own = {limit.route: limit for limit in item.schedule.controls.limits}
-    if {b.route for b in earlier.last_budget} != shared.keys():
-        raise Hold("inspect the Slurm run first")
-    for balance in earlier.last_budget:
-        limit, ceiling = own[balance.route], shared[balance.route]
-        total = balance.charged + Amount(limit.ceiling, limit.gpu_seconds_ceiling)
-        if not total.fits(Amount(ceiling.ceiling, ceiling.gpu_seconds_ceiling)):
-            raise Hold(f"{balance.route} limit includes what the Slurm run spent")
-
-
-def _slurm_result(
-    item: Approved, clients: Clients, bucket: Bucket, fence: Fence
-) -> SlurmResult:
-    """Load the verified second phase from the finished Slurm run."""
-    if item.file.batch is None:
-        raise Hold("not a Batch run")
-    source = approved(item.config, item.plan["project"], item.file.batch.slurm_run)
-    run = source.schedule.run(source.file.policy)
-    manifest = Journal(bucket, run).read().manifest
-    attempt = _latest(manifest, "resume")
-    job_id = attempt.job_id
-    if attempt.state != "succeeded" or job_id != item.file.batch.slurm_job_id:
-        raise Hold("no verified Slurm result")
-    _unspent(item, manifest)
-    backend = _slurm(source, clients, fence)
-    result = backend.output(attempt.intent, job_id)
-    checkpoint = slurm_probe._read(
-        backend.directory(attempt.intent.attempt_id) / "probe/checkpoint"
-    )
-    if (
-        result is None
-        or checkpoint is None
-        or sha256(result).hexdigest() != attempt.output_digest
-        or source.container != item.container
-    ):
-        raise Hold("Slurm result changed")
-    return SlurmResult(job_id, source.container, checkpoint, result)
 
 
 @dataclass(frozen=True)
@@ -409,7 +371,6 @@ def session(item: Approved, clients: Clients) -> Iterator[Session]:
                 plan["project_number"],
                 item.container,
                 item.file.batch.max_seconds,
-                _slurm_result(item, clients, bucket, fence),
                 clients.jobs(credentials),
                 clients.logs(plan["project"], credentials),
             )
@@ -551,7 +512,6 @@ def settle(live: Session, name: str, billing: Billing | None) -> dict[str, Any]:
             backend.probe,
             saved,
             backend.evidence.matches,
-            slurm=backend.slurm,
             receipt=batch_handoff.Receipt(
                 saved.bind(backend.probe),
                 billing.usage_usd_micros,

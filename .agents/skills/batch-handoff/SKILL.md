@@ -8,7 +8,7 @@ description: Rehearse a synthetic Google Cloud Batch submission offline, or subm
 **Offline unless the owner approved the exact scope.** Follow the
 [shared instructions](../../../AGENTS.md) and
 [compute and recovery rules](../graph-research/SKILL.md#compute-and-recovery).
-Keep normal development compute on Slurm. Start with the locked
+No Slurm cluster is approved, so Batch is the only container route. Start with the locked
 environment or the required cache already available. From the repository
 root, run `uv run --offline --locked pytest tests/test_batch_handoff.py`.
 The [tool](../../../tools/batch_handoff.py) compares normalized records in
@@ -48,15 +48,15 @@ outside the checkout and a passing offline rehearsal. Then follow the
    accepted worker. Limit it to that read, Batch agent reporting and log
    writing. Verify effective permissions, including denial of submission,
    account administration, graph and release access.
-3. Require a verified Linux amd64 conversion. Pass the independently
+3. Require a verified Linux amd64 image. Pass the independently
    approved full Google Artifact Registry (GAR) platform reference as
-   `approved_reference` and the [verified conversion](../../../containers/README.md)
-   as `conversion`. The development plan must identify that same image by
+   `approved_reference` and its [image record](../../../containers/README.md)
+   without conversion digests as `container`. The development plan must identify that same image by
    digest in a private Docker repository. Check the actual Batch job image against the exact GAR
-   reference on submission and recovery. Pin the successful
-   second-phase Slurm job ID. Use its verified input `v1 10\n` (one LF)
-   as `/work/checkpoint` on a fresh isolated volume. Run the same image
-   default command once. Keep the volume private and preserve the output.
+   reference on submission and recovery. Mount one private volume
+   at `/work` and stop unless it is empty. Run the image default command in two
+   successive containers. The first writes `v1 10\n` (one LF) as the checkpoint.
+   The second verifies and completes it. Preserve the output of both.
 4. Model one task, one CPU, 512 MiB, 300 seconds, no external IP, no retries.
    Have the broker, on its own login, verify and reserve the maximum in USD
    micros against current limits, including machine allocation, startup,
@@ -88,14 +88,12 @@ outside the checkout and a passing offline rehearsal. Then follow the
   by hand. Pass all matches to `inspect`. Each observation binds one job to its
   restricted log reference and staged result. Require verified origin and
   completeness before extracting the exact probe return bytes from a clean
-  exit on each backend. Preserve full stdout including package and version
-  separately. Supply the verified Slurm job, its independently saved
-  `ContainerImage`, checkpoint and return bytes as `SlurmResult`. Require
-  the full image and conversion record to match even when two conversions
-  yield identical SquashFS bytes. Require both results to equal `sum=55`.
+  exit. Preserve full stdout including package and version
+  separately. Require exactly one line from each phase, `checkpoint written`
+  and `sum=55`. Report no result if either is missing or repeated.
 - For a Batch-only checkpoint, build one immutable `ProbeEvidence` from the
   trusted probe, saved container, independently bounded billable seconds
-  (including startup and grace), complete matches and verified Slurm result.
+  (including startup and grace) and complete matches.
   Use that same snapshot for checkpoint lookup and as the accountant's
   `inspect_batch` adapter. Supply new evidence on every refresh. The adapter
   cannot authenticate the records or settle billing. A cancellation requires
@@ -141,6 +139,6 @@ The provider adapter and durable broker are tested with fakes only. Under
 separate approval, demonstrate one submission,
 end the initiating session, then recover by run ID in a fresh invocation
 without chat history or access to other repositories. Retain private audit
-evidence of identity, one submission, output parity and final charges.
+evidence of identity, one submission, both probe phases and final charges.
 Share only sanitized conclusions. The offline rehearsal cannot pass this
 gate or authorize production.

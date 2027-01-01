@@ -2,7 +2,7 @@
 environment = "development"
 project = ""
 region = "" # common Cloud SQL, storage, registry and Batch region
-worker_region = "" # external cluster
+worker_region = "" # Slurm only. Delete it, worker and converter together
 network = ""
 batch_subnetwork = "" # in the common region, with private Google access
 batch_machine_type = "" # fixes the price of the one-job recovery test
@@ -29,9 +29,9 @@ sibling = "" # second isolated generation for denial testing
 # Distinct service account IDs, without domains
 [accounts]
 producer = ""
-worker = ""
+worker = "" # Slurm only
 image_publisher = ""
-converter = ""
+converter = "" # Slurm only
 batch_pull = ""
 ingestion = ""
 admission = ""
@@ -47,7 +47,7 @@ sibling_reader = ""
 
 # Proposed bounds only. Approval belongs in the independent store.
 [slurm]
-cpu_seconds = 0
+cpu_seconds = 0 # 1 while no cluster is approved, too little for any job
 gpu_seconds = 0 # zero forbids GPU use
 source_id = ""
 max_age_seconds = 0

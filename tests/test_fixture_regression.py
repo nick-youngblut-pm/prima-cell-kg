@@ -38,7 +38,7 @@ from tests import test_authority
 from tests.fixture_ingest import Receipt, ingest, prepare, stage_report
 from tests.fixture_reader import RELEASE, SNAPSHOT, Origin, Result, lineage, lookup
 from tests.fixture_storage import Store
-from tests.test_batch_handoff import verified_probe
+from tests.test_batch_handoff import PROBE
 from tests.test_evidence_fixture import DATA, EXPECTED
 from tests.test_evidence_review_postgres import Sessions
 
@@ -414,16 +414,15 @@ def _check_sources(db: Database, receipts: dict[str, Receipt]) -> None:
         assert assess_rights(db, receipts[name][2].batch.source, export).allowed
 
 
-def admitted_fixture(logins: Sessions, tmp_path: Path) -> dict[str, Receipt]:
+def admitted_fixture(logins: Sessions) -> dict[str, Receipt]:
     """Attempt every source. Consult the answer key only after interpretation."""
     working = logins["owner"]
     prepare(working)
-    probe, _, _, _ = verified_probe(tmp_path)
     receipts = {}
     rejected = {}
     for name in DATA["reports"]:
         try:
-            receipts[name] = ingest(logins, name, probe.container)
+            receipts[name] = ingest(logins, name, PROBE.container)
         except ValueError as error:
             if "Missing canonical assertion" not in str(error):
                 raise
@@ -517,8 +516,7 @@ def seal(logins: Sessions, scratch: Path, root: Path) -> Sealed:
     """Run the whole pipeline once and keep the sealed release under root."""
     working = logins["owner"]
     receipts = {
-        name: Reviews(*receipt)
-        for name, receipt in admitted_fixture(logins, scratch).items()
+        name: Reviews(*receipt) for name, receipt in admitted_fixture(logins).items()
     }
     assert len({record.manifest.run.run_id for record in receipts.values()}) == 14
     assert (

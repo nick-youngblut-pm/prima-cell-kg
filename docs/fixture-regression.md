@@ -25,8 +25,8 @@ unit pass leaves this integration check pending.
    Apply the working and protected Alembic histories. The
    disposable test database holds both schemas so the admission transaction
    can check both. A deployment needs separately administered controls.
-2. Verify a synthetic registry manifest, conversion recipe and SquashFS
-   digest against the Slurm and Batch probe records. Pin that same image
+2. Compare the full synthetic registry reference with the Batch probe
+   record. Pin that same image
    on every reviewed run and reject a changed manifest digest.
    Stage the signed claims. Reject an ambiguous endpoint and a missing
    sign. Use the accountant login to reserve separate synthetic units
@@ -112,8 +112,8 @@ relative stance or voting group on that query.
 
 Keep synthetic logins, fixture verdicts and recovery records confined to
 tests. The [image check](../tests/test_batch_handoff.py) compares independent
-records for the full registry reference, recipe and SquashFS file. It
+records for the full registry reference. It
 cannot demonstrate real worker recovery. Require separate evidence of the
-actual conversion and jobs, independent billing, storage denials and a
+actual job, independent billing, storage denials and a
 restricted managed-database reader before reporting deployed success.
 No test grants publication or production access.

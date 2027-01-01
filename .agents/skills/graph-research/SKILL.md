@@ -29,8 +29,8 @@ to check each proposed use.
 Specify input IDs, method, expected evidence, validation checks and maximum
 cost. Pin dependencies and retain the [verified image record](../../../containers/README.md)
 for container jobs. Keep the full private Google Artifact Registry reference,
-platform digest, conversion recipe digest and SquashFS digest together. Verify
-Batch uses the same pinned reference on submission and recovery.
+and platform digest together, with the recipe and SquashFS digests of any Slurm
+conversion. No Slurm cluster is approved. Verify Batch uses the same pinned reference on submission and recovery.
 Rehearse the [Batch handoff](../batch-handoff/SKILL.md) offline with
 synthetic records. Submit or resume the probe only through the
 [authorized live path](../../../containers/README.md#run-the-authorized-probe)

@@ -173,8 +173,7 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
                 owner_project=PROJECT,
                 worker=worker,
                 approved_reference=image.reference,
-                conversion=image,
-                slurm_job_id="123",
+                container=image,
                 maximum_usd_micros=1,
             ).worker
 
@@ -237,6 +236,27 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
             "source_id": "test-source-id",
             "max_age_seconds": 10,
         }
+
+
+def test_external_cluster_is_optional(settings: Path, pin: Path) -> None:
+    text = settings.read_text()
+    lines = text.splitlines()
+    names = ("worker_region = ", "worker = ", "converter = ")
+    kept = [line for line in lines if not line.startswith(names)]
+    assert len(lines) - len(kept) == len(names)
+    settings.write_text("\n".join(kept))
+    result = plan(settings, pin)
+    assert not {"worker", "converter"} & result["service_accounts"].keys()
+    assert result["worker_region"] is None
+    assert result["gar"]["readers"] == ["batch_pull"]
+    assert result["storage"]["staging"]["create"] is None
+    # Leaving out only some of them is a mistake, not a smaller plan.
+    for name in names:
+        settings.write_text(
+            "\n".join(line for line in lines if not line.startswith(name))
+        )
+        with pytest.raises(ValueError):
+            plan(settings, pin)
 
 
 @pytest.mark.parametrize("tier", ["staging", "release"])

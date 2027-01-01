@@ -53,6 +53,14 @@ def fill(template: Path, values: dict[str, object]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def without(text: str, *fields: str) -> str:
+    """Delete lines that an example file marks as Slurm only."""
+    lines = text.splitlines(keepends=True)
+    kept = [line for line in lines if not line.startswith(fields)]
+    assert len(lines) - len(kept) == len(fields)
+    return "".join(kept)
+
+
 @dataclass
 class World:
     """Everything outside the processes that run single actions."""
@@ -89,13 +97,16 @@ class World:
             "delegate_caps": [2, 3],
             "session_seconds": 3600,
             "acceptance_seconds": 60,
-            "recipe": "sha256:" + "c" * 64,
-            "squashfs": "sha256:" + sha256(SQUASHFS).hexdigest(),
             "slurm_cpu_seconds": caps[0],
             "batch_usd_micros": caps[1],
             "model_tokens": caps[2],
         }
         text = (CONTAINERS / "run.example.toml").read_text()
+        if section == "slurm":
+            common["recipe"] = "sha256:" + "c" * 64
+            common["squashfs"] = "sha256:" + sha256(SQUASHFS).hexdigest()
+        else:
+            text = without(text, "recipe = ", "squashfs = ")
         text = text.replace('inputs = [""]', f'inputs = ["{"d" * 64}"]')
         head, slurm, batch = text.replace("[slurm]", "[batch]").split("[batch]")
         body = f"[{section}]" + {"slurm": slurm, "batch": batch}[section]
@@ -183,8 +194,6 @@ def build(
 # and 30. A run keeps one unit on the route it does not use.
 LIMITS = {"slurm": (1800, 1, 10), "batch": (1, 690, 10)}
 BATCH: dict[str, object] = {
-    "slurm_run": "compute",
-    "slurm_job_id": "101",
     "max_seconds": 330,
     "micros_per_second": 2,
     "fixed_micros": 30,
@@ -229,19 +238,8 @@ def rehearse_slurm(world: World, approve: Approve, apply: Apply) -> None:
 
 
 def rehearse_batch(world: World, approve: Approve, apply: Apply) -> None:
-    """Continue under a second scope, which names the finished Slurm job."""
-    first = world.execute("compute", "scope")
-    # The Slurm run spent 80 CPU-seconds and still holds 10 tokens.
-    world.configure("greedy", "batch", dict(BATCH), (4921, 690, 20))
-    with pytest.raises(Hold, match="what the Slurm run spent"):
-        world.execute("greedy", "start")
-    later = world.configure("cloud", "batch", dict(BATCH), (4920, 690, 20))
-    caps = {r["route"]: r["ceiling"] for r in later["routes"]}
-    assert caps == {"slurm": 4920, "batch": 690, "model": 20}
-    # Lower limits belong to the new scope only. The first one stays valid.
-    assert later["scope_id"] != first["scope_id"]
-    assert world.execute("compute", "scope") == first
-    assert len(world.execute("compute", "inspect")["attempts"]) == 2
+    """Follow the documented order. One job runs both phases."""
+    world.configure("cloud", "batch", dict(BATCH))
     with pytest.raises(Hold):
         world.execute("cloud", "submit", "probe")
     approve("cloud")
@@ -252,7 +250,14 @@ def rehearse_batch(world: World, approve: Approve, apply: Apply) -> None:
     world.service.lose_ack = False
     assert world.execute("cloud", "inspect")["attempts"][0]["state"] == "pending"
     world.service.finish()
-    world.execute("cloud", "inspect")
+    # The second log line arrives late. A repeated inspection completes the job.
+    output = world.service.output
+    world.service.output = output[:1]
+    with pytest.raises(Hold, match="incomplete job evidence"):
+        world.execute("cloud", "inspect")
+    world.service.output = output
+    (attempt,) = world.execute("cloud", "inspect")["attempts"]
+    assert attempt["state"] == "succeeded"
     with pytest.raises(Hold, match="billing"):
         world.execute("cloud", "settle", "probe")
     bill = ["--usage-usd-micros", "315", "--receipt-id", "bill-1"]
@@ -275,11 +280,11 @@ def rehearse_batch(world: World, approve: Approve, apply: Apply) -> None:
     assert balances["batch"]["outstanding"] == 0
     with pytest.raises(Hold):
         world.execute("cloud", "submit", "probe")
-    assert world.service.created == 1 and len(world.cluster.rows) == 2
+    assert world.service.created == 1
 
 
 def rehearse_problems(world: World, approve: Approve, apply: Apply) -> None:
-    """Resolve refused and cancelled jobs after the finished Slurm run."""
+    """Resolve refused and cancelled jobs on both backends."""
     created = world.service.created
     # The scheduler cancels a job before it starts.
     world.configure("early", "slurm", {"max_seconds": 1000, "max_attempts": 1})
@@ -410,9 +415,64 @@ def local(
     return Local(world, fence, ledgers)
 
 
-def test_documented_order(local: Local) -> None:
-    rehearse_slurm(local.world, local.approve, local.apply)
+def remove_cluster(world: World, settings: Path) -> None:
+    """Delete everything that the example files mark as Slurm only."""
+    path = world.root / "live.toml"
+    path.write_text(path.read_text().partition("[slurm]")[0])
+    fields = ("worker_region = ", "worker = ", "converter = ")
+    text = without(settings.read_text(), *fields)
+    assert "cpu_seconds = 5000" in text
+    settings.write_text(text.replace("cpu_seconds = 5000", "cpu_seconds = 1"))
+
+
+def test_documented_order(local: Local, settings: Path) -> None:
+    """Batch needs no cluster, conversion or Slurm result."""
+    remove_cluster(local.world, settings)
     rehearse_batch(local.world, local.approve, local.apply)
+    assert not local.world.cluster.calls
+
+
+def test_slurm_needs_an_approved_site(local: Local, settings: Path) -> None:
+    world = started(local)
+    remove_cluster(world, settings)
+    for action in (("scope",), ("start",), ("submit", "write"), ("inspect",)):
+        with pytest.raises(Hold, match="shared ceiling|no approved Slurm site"):
+            world.execute("run", *action)
+    settings.write_text(
+        settings.read_text().replace("cpu_seconds = 1\n", "cpu_seconds = 5000\n")
+    )
+    with pytest.raises(Hold, match="no approved Slurm site"):
+        world.execute("run", "submit", "write")
+    assert not world.cluster.rows
+
+
+def test_slurm_needs_planned_cluster_accounts(local: Local, settings: Path) -> None:
+    """A leftover site section cannot enable Slurm without an approved plan."""
+    world = started(local)
+    fields = ("worker_region = ", "worker = ", "converter = ")
+    settings.write_text(without(settings.read_text(), *fields))
+    with pytest.raises(Hold, match="no approved Slurm site"):
+        world.execute("run", "scope")
+    assert not world.cluster.rows
+
+
+def test_conversion_record_belongs_to_slurm(local: Local) -> None:
+    world = started(local)
+    path = world.root / "run.toml"
+    text = path.read_text()
+    for fields in (("recipe = ",), ("squashfs = ",), ("recipe = ", "squashfs = ")):
+        path.write_text(without(text, *fields))
+        with pytest.raises(Hold, match="conversion record"):
+            world.execute("run", "scope")
+    world.configure("cloud", "batch", dict(BATCH))
+    path = world.root / "cloud.toml"
+    path.write_text(f'recipe = "sha256:{"c" * 64}"\n' + path.read_text())
+    with pytest.raises(Hold, match="conversion record"):
+        world.execute("cloud", "scope")
+
+
+def test_slurm_order(local: Local) -> None:
+    rehearse_slurm(local.world, local.approve, local.apply)
 
 
 def test_refused_and_cancelled_jobs(local: Local) -> None:
@@ -422,7 +482,6 @@ def test_refused_and_cancelled_jobs(local: Local) -> None:
 
 def test_refused_batch_reservation_recovers(local: Local) -> None:
     world = local.world
-    rehearse_slurm(world, local.approve, local.apply)
     scope = world.configure("cloud", "batch", dict(BATCH))
     local.approve("cloud")
     world.execute("cloud", "start")
@@ -506,19 +565,8 @@ def test_run_file_cannot_set_the_billing_tolerance(local: Local) -> None:
                 world.execute("cloud", "scope")
 
 
-def test_batch_needs_the_named_slurm_result(local: Local) -> None:
-    world = started(local)
-    batch = BATCH | {"slurm_run": "run"}
-    world.configure("cloud", "batch", batch)
-    local.approve("cloud")
-    with pytest.raises(Hold, match="no saved attempt"):
-        world.execute("cloud", "start")
-    assert not world.service.created
-
-
 def test_disabled_batch_service_stops_before_reservation(local: Local) -> None:
     world = local.world
-    rehearse_slurm(world, local.approve, local.apply)
     world.configure("cloud", "batch", dict(BATCH))
     local.approve("cloud")
     world.execute("cloud", "start")

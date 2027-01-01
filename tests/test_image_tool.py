@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from containers.provenance import digest
+from prima_cell_kg.images import ContainerImage
 from tools import image
 
 REVISION = "a" * 40
@@ -203,3 +204,49 @@ def test_convert(
     recipe = (tmp_path / "recipe.json").read_text()
     assert reference in recipe and "short-lived" not in recipe
     assert not scratch[0].exists()
+
+
+@pytest.mark.parametrize("external", [True, False])
+def test_each_action_uses_its_planned_identity(
+    external: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Resolve reads as the Batch identity. Convert needs a planned converter."""
+    accounts = {"batch_pull": "pull@example"}
+    if external:
+        accounts["converter"] = "converter@example"
+    used: list[str] = []
+
+    def token(account: str) -> str:
+        used.append(account)
+        return "token"
+
+    def converted(reference: str, *_: object) -> ContainerImage:
+        return ContainerImage(reference)
+
+    plan = PLAN | {"service_accounts": accounts}
+    monkeypatch.setattr(image, "development_plan", lambda *_, **__: plan)
+    monkeypatch.setattr(image, "access_token", token)
+    monkeypatch.setattr(image, "registry", lambda *_: None)
+    monkeypatch.setattr(image, "pushed", lambda *_: "sha256:example")
+    monkeypatch.setattr(image, "resolve", lambda *_: ("resolved", b"manifest"))
+    monkeypatch.setattr(image, "convert", converted)
+
+    def act(action: str) -> None:
+        options = ["--project", "example-test", "--records", str(tmp_path)]
+        options += ["--settings", "settings", "--owner-pin", "pin"]
+        monkeypatch.setattr("sys.argv", ["image", action, *options])
+        image.main()
+
+    act("resolve")
+    assert used == ["pull@example"]
+    assert capsys.readouterr().out == "resolved\n"
+    if external:
+        act("convert")
+        assert used == ["pull@example", "converter@example"]
+    else:
+        with pytest.raises(ValueError, match="no planned converter"):
+            act("convert")
+        assert used == ["pull@example"]
