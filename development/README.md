@@ -239,8 +239,12 @@ hold, and so is a missing one.
 | `pg_checkpoint` | `cloudsqlsuperuser` | Yes | Yes | Yes |
 | `pg_monitor`, `pg_signal_backend` | `cloudsqlsuperuser` | No | Yes | Yes |
 
-`postgres` inherits these rights. It can read monitoring data, end sessions of
-roles that are not superusers and force checkpoints. No login, owner or
+`postgres` inherits these rights. It can read monitoring data, including the
+SQL text of other sessions, end sessions of roles that are not superusers and
+force checkpoints. Never put a secret in a SQL statement. **The checks do not
+follow the three predefined roles further.** Confirm separately that
+`pg_checkpoint` and `pg_signal_backend` belong to no role, and `pg_monitor` only
+to `pg_read_all_settings`, `pg_read_all_stats` and `pg_stat_scan_tables`. No login, owner or
 workload in this plan may belong to the group.
 
 Google can change its roles, so check every instance. The memberships of the

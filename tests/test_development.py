@@ -831,6 +831,27 @@ def test_creator_exception_before_creation(
                 "GRANT cloudsqlsuperuser TO cloudsqlagent WITH ADMIN FALSE",
             ),
             (
+                "GRANT pg_signal_backend TO cloudsqlsuperuser WITH SET FALSE",
+                "GRANT pg_signal_backend TO cloudsqlsuperuser WITH SET TRUE",
+            ),
+            (
+                "GRANT cloudsqlsuperuser TO cloudsqlimportexport WITH INHERIT FALSE",
+                "GRANT cloudsqlsuperuser TO cloudsqlimportexport WITH INHERIT TRUE",
+            ),
+            # The expected row, but from another grantor.
+            (
+                (
+                    "GRANT pg_monitor TO pg_write_all_data WITH ADMIN OPTION;"
+                    "REVOKE pg_monitor FROM cloudsqlsuperuser;"
+                    "GRANT pg_monitor TO cloudsqlsuperuser GRANTED BY pg_write_all_data"
+                ),
+                (
+                    "REVOKE pg_monitor FROM cloudsqlsuperuser GRANTED BY pg_write_all_data;"
+                    "REVOKE pg_monitor FROM pg_write_all_data;"
+                    "GRANT pg_monitor TO cloudsqlsuperuser"
+                ),
+            ),
+            (
                 "REVOKE cloudsqlsuperuser FROM cloudsqllogical",
                 "GRANT cloudsqlsuperuser TO cloudsqllogical",
             ),
@@ -886,6 +907,8 @@ def test_creator_exception_before_creation(
             root.execute(sql.SQL(drift).format(account))
             refused()
             root.execute(sql.SQL(restore).format(account))
+            # A later case must fail for its own reason, not a leftover change.
+            target.verify_bootstrap(db, maintenance=True)
 
         # ADMIN lets the creator regrant, including to itself. These are extra
         # memberships under a different grantor, not edits to the bootstrap row.
