@@ -220,6 +220,9 @@ def _inventory() -> Inventory:
             ("pg_checkpoint", "cloudsqlsuperuser", 10, True, True, True),
             ("pg_monitor", "cloudsqlsuperuser", 10, False, True, True),
             ("pg_signal_backend", "cloudsqlsuperuser", 10, False, True, True),
+            ("pg_read_all_settings", "pg_monitor", 10, False, True, True),
+            ("pg_read_all_stats", "pg_monitor", 10, False, True, True),
+            ("pg_stat_scan_tables", "pg_monitor", 10, False, True, True),
             (MARKER, ADMIN, 10, False, True, True),
             (MARKER, READER, 10, False, True, True),
         ],
@@ -258,8 +261,11 @@ def test_inventory_reports_everything(settings: Path, pin: Path) -> None:
             *(
                 row
                 for row in good.memberships
-                if "cloudsqlsuperuser" in row[:2] and row[1] != "postgres"
+                if {"cloudsqlsuperuser", "pg_monitor"} & set(row[:2])
+                and row[1] != "postgres"
+                and row[0] != "pg_stat_scan_tables"
             ),
+            ("pg_read_all_data", "pg_checkpoint", 10, False, True, True),
             ("cloudsqlsuperuser", "postgres", 11, False, True, True),
             ("pg_read_all_data", "cloudsqlsuperuser", 10, False, True, True),
         ],
@@ -281,6 +287,8 @@ def test_inventory_reports_everything(settings: Path, pin: Path) -> None:
         f"Role {ADMIN}: CREATEROLE is True",
         "Role app_working: owner role already exists",
         "Unexpected membership: pg_read_all_data to cloudsqlsuperuser",
+        "Unexpected membership: pg_read_all_data to pg_checkpoint",
+        "Missing membership: pg_stat_scan_tables to pg_monitor",
         "Unexpected membership: cloudsqlsuperuser to postgres by OID 11",
         "Missing membership: cloudsqlsuperuser to postgres by OID 10",
         f"Missing membership: {MARKER} to {ADMIN}",
@@ -290,7 +298,7 @@ def test_inventory_reports_everything(settings: Path, pin: Path) -> None:
         "Database postgres: TEMPORARY granted to PUBLIC",
     ):
         assert sum(line.startswith(expected) for line in found) == 1, expected
-    assert len(found) == 17
+    assert len(found) == 19
 
 
 def test_receipt_authentication() -> None:

@@ -10,6 +10,7 @@ from typing import Any
 from prima_cell_kg.provision import (
     _BOOTSTRAP,
     PROVIDER_ATTRIBUTES,
+    PROVIDER_GRANTED,
     PROVIDER_GROUP,
     PROVIDER_MEMBERSHIPS,
     ROLE_ATTRIBUTES,
@@ -70,9 +71,9 @@ def observe(db: Database, config: dict[str, Any], workloads: list[str]) -> Inven
                FROM pg_auth_members m JOIN pg_roles g ON g.oid=m.roleid
                JOIN pg_roles r ON r.oid=m.member
                WHERE m.roleid IN (SELECT oid FROM actors) OR m.member IN (SELECT oid FROM actors)
-                  OR m.grantor IN (SELECT oid FROM actors)
+                  OR m.grantor IN (SELECT oid FROM actors) OR r.rolname=ANY(%s)
                ORDER BY 1, 2, 3""",
-            ([_CREATOR, PROVIDER_GROUP, marker, *logins],),
+            ([_CREATOR, PROVIDER_GROUP, marker, *logins], list(PROVIDER_GRANTED)),
         ).fetchall()
         dependencies = db.execute(
             """SELECT count(*) FROM pg_shdepend
