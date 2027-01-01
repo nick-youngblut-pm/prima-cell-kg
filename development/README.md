@@ -420,18 +420,18 @@ on revision metadata.
 | Identity | Allowed after verification |
 | --- | --- |
 | Producer (main agent) | Submit bounded requests and edit separate run state only. No database or bucket access here. |
-| Image publisher | Repository writer for approved builds only, and read of build sources under `build-source/` in the staging bucket. No database access. Separate from the release publisher. |
+| Image publisher | Repository writer for approved builds only, and read of build sources under `build-source/` in the dev bucket. No database access. Separate from the release publisher. |
 | Converter | Slurm only, otherwise not created. Repository reader for conversion to private SquashFS only. No database access. |
 | Batch pull identity | Repository reader for direct pulls only. No database access. |
-| External worker | Slurm only, otherwise not created. Use the private converted image and create unique staging objects. No registry or database access. |
-| Ingestion | Read the dedicated managed credential and approved staging objects. No database access. |
+| External worker | Slurm only, otherwise not created. Use the private converted image. No bucket, registry or database access. |
+| Ingestion | Read the dedicated managed credential. No bucket or database access. |
 | Admission service | Read working inputs and review controls. Lock both histories and append batches, evidence, changes and rejections. |
 | Publication service | Verify working inputs, validation and review controls. Serialize and record a synthetic generation through protected functions. |
 | Independent reviewer | Record verdicts through the authority interface using separately scoped review material. |
 | Designated approver | Approve scope, routes and candidate digest through authority functions only. |
 | Accountant | Read authority exposure, scope, route, reservation and receipt. Settle through the authority function. Cannot reserve. Confirm rehearsal accounting separately. |
 | Broker | Read the same ledger tables and reserve. Cannot settle, cancel or confirm. Holds the run checkpoints and submits jobs. |
-| Publisher | Read approved staging objects and create release objects after checks. No database access. |
+| Publisher | Create release objects after checks. No database access. |
 | Builder | Read authorized frozen objects. No database access. |
 | Reader and sibling reader | Each connects only to its own database and reads the `serving` views for snapshot, relationship, evidence, reporting, lineage, dependency, context, term and component. No access to `projection` tables. |
 | Development administrator | Temporary setup only. Can select any of the four owners. Deny workload access to the login and every owner role. |
@@ -462,10 +462,16 @@ gateway and permitted egress to reach the registry and the Batch, logging and
 storage APIs. It needs no address translation. Keep Batch closed until submitter,
 job and account-use grants, denials and accounting are verified.
 
-`checkpoint_bucket` holds only run checkpoints. Only the `broker` identity may
-use it. The [permission list](../containers/README.md#permissions) names what
-each identity needs. Give no other workload access. `development_project_number` in the owner pin proves who owns
-that globally named bucket.
+**Two buckets.** `dev_bucket` holds working files under two fixed prefixes.
+`build-source/` is for image builds and only `image_publisher` reads it.
+`checkpoints/` is for run checkpoints and only `broker` uses it. Condition each
+grant on its prefix. `release_bucket` holds finished releases and must be
+separate, because its retention period covers the whole bucket and would block
+checkpoint updates. The [permission list](../containers/README.md#permissions)
+names what each identity needs. Give no other workload access. Remove the
+default grants to project editors and viewers from both buckets.
+`development_project_number` in the owner pin proves who owns a globally named
+bucket.
 
 `batch_billing_tolerance_usd_micros` in the owner pin is the most a final Batch
 bill may differ from priced usage, per job and in either direction. It is
@@ -477,9 +483,8 @@ scope approval.
 
 Release export and restoration checks also require separate approval.
 Keep publication closed until an isolated exporter has verified access to
-the frozen working view and a distinct export staging prefix. Assign and
-verify a restore checker before accepting a final manifest. The worker
-upload grants below cannot serve as export privileges.
+the frozen working view and a private local export directory. Assign and
+verify a restore checker before accepting a final manifest.
 
 Use separate restricted buckets per audience and rights partition, uniform
 access and public access prevention. Restrict create and get to exact
@@ -496,8 +501,8 @@ and withdrawal policy. Require separate approval for an irreversible
 retention lock. Hold publication until the lock and compatibility are
 verified.
 
-Never reuse a published name. The storage `publisher` reads approved staging
-objects and creates release objects. It has no database access. Only the
+Never reuse a published name. The storage `publisher` creates release
+objects from a sealed local export. It has no database access. Only the
 `publication` service login can record a synthetic generation after checking
 eligibility, scope, approvals, independent verdicts, receipts and commitments.
 Hold on missing or stale evidence. Deployment requires a separately approved
@@ -564,8 +569,7 @@ isolate the target, revoke bindings and drain sessions before investigating.
    pair, data class, purpose, principal, permitted operations, retention and
    byte limit. Without an approved Slurm cluster, only the Batch and in-network
    SQL paths apply, and no external link, federation or converter is set up.
-   Otherwise the proposed paths are external Slurm worker to restricted staging
-   over private HTTPS, private GAR to converter and Batch over private HTTPS and
+   Otherwise the proposed paths are private GAR to converter and Batch over private HTTPS and
    authorized in-network workload to private SQL via connector. External
    workers have no SQL path in this design. Before transfer, the owner must
    approve and verify the external cluster link to the VPC (VPN or private
@@ -577,14 +581,14 @@ isolate the target, revoke bindings and drain sessions before investigating.
    Within the VPC verify private SQL routing and DNS separately. Each SQL
    workload needs private HTTPS routes to the Cloud SQL Admin API and its
    credential source for [connector authentication](https://docs.cloud.google.com/sql/docs/postgres/connect-connectors).
-   Require private API paths for staging reads by ingestion and publisher, release
+   Require private API paths for release
    writes by publisher, release reads by builder and credential retrieval by
    ingestion. All paths remain pending. Deny other routes and
    model transfers by default. Verify rights including commercial use and
    provider transfer before admitting any source. Test a tiny synthetic
-   worker upload and authorized reads by ingestion and publisher. Compare
-   size and digest, verify wrong-prefix,
+   object under each prefix. Compare size and digest, verify wrong-prefix,
    wrong-identity, overwrite and delete denials, then arrange approved cleanup.
+   A cluster that must upload files needs its own approved storage rule.
 4. **Connection.** Test Admin API and credential access for approved SQL
    identities and denials for others. From each approved origin verify
    private routing, encrypted connector negotiation and

@@ -352,7 +352,7 @@ def session(item: Approved, clients: Clients) -> Iterator[Session]:
     plan = item.plan
     credentials = clients.identity(plan["service_accounts"]["broker"], plan["project"])
     bucket = clients.bucket(
-        plan["storage"]["checkpoint"]["bucket"],
+        plan["storage"]["dev"]["bucket"],
         credentials=credentials,
         project=plan["project"],
         project_number=plan["project_number"],
