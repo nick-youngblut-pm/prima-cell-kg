@@ -6,6 +6,8 @@ database_socket = "" # owner-only directory with the broker's .s.PGSQL.5432
 writers = ["manual", "scheduled"] # sessions that may hold the lease
 lease_seconds = 300
 
+# Slurm only. Delete this section while no cluster is approved. The tool then
+# refuses every Slurm run.
 [slurm]
 bin = "/usr/bin" # absolute directory of sbatch, srun, squeue and sacct
 account = ""

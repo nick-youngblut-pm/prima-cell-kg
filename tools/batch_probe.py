@@ -22,21 +22,26 @@ from prima_cell_kg.checkpoint import Observation as JobRecord
 from prima_cell_kg.cloud_storage import provider
 from prima_cell_kg.images import ContainerImage
 from tools.batch_handoff import (
-    _CHECKPOINT,
+    _RESULT,
     Job,
     Observation,
     Probe,
     ProbeEvidence,
-    SlurmResult,
     recorded,
 )
-from tools.slurm_probe import COMMAND_SECONDS, returned
+from tools.slurm_probe import COMMAND_SECONDS, printed
 
 # A fresh worker has no such directory. The container runtime creates it.
 _VOLUME = "/tmp/probe:/work:rw"
-# Seed the verified checkpoint with the pinned image. The probe itself then
-# runs the unchanged image command as the image user, without a network.
-_SEED = f"open('/work/checkpoint', 'xb').write({_CHECKPOINT!r})"
+# The runtime creates it for root. Hand it to the image user only while empty, so
+# a leftover checkpoint stops the job. Both phases then run the unchanged image
+# command as that user, in separate containers without a network.
+_PREPARE = (
+    "import os, sys; "
+    "sys.exit('volume in use') if os.listdir('/work') "
+    "else os.chown('/work', 65532, 65532)"
+)
+_PHASES = sorted(("checkpoint written", _RESULT.decode()))
 _STATES = {
     "QUEUED": "pending",
     "SCHEDULED": "pending",
@@ -75,14 +80,14 @@ class Logs(Protocol):
 
 def specification(probe: Probe, job: Job) -> dict[str, Any]:
     """Build the provider request from the approved probe."""
-    seed = {
+    prepare = {
         "image_uri": probe.image,
         "entrypoint": "/opt/app/.venv/bin/python",
-        "commands": ["-I", "-B", "-c", _SEED],
+        "commands": ["-I", "-B", "-c", _PREPARE],
         "volumes": [_VOLUME],
         "options": "--network=none --user=0:0",
     }
-    main = {
+    phase = {
         "image_uri": probe.image,
         "volumes": [_VOLUME],
         "options": "--network=none",
@@ -92,7 +97,11 @@ def specification(probe: Probe, job: Job) -> dict[str, Any]:
             {
                 "task_count": 1,
                 "task_spec": {
-                    "runnables": [{"container": seed}, {"container": main}],
+                    "runnables": [
+                        {"container": prepare},
+                        {"container": phase},
+                        {"container": phase},
+                    ],
                     "compute_resource": {"cpu_milli": 1000, "memory_mib": 512},
                     "max_run_duration": "300s",
                     "max_retry_count": 0,
@@ -167,6 +176,15 @@ def _effective(job: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _result(lines: Iterable[str]) -> bytes | None:
+    """Return the result only if each phase reported exactly once.
+
+    Log entries can arrive late and in any order. The second phase reports
+    success only after it verified the checkpoint that the first one wrote.
+    """
+    return _RESULT if sorted(printed(lines)) == _PHASES else None
+
+
 def _one(items: Any) -> Mapping[str, Any]:
     # An empty record never equals an approved request.
     return items[0] if items and len(items) == 1 else {}
@@ -180,7 +198,6 @@ class BatchProbe:
     project_number: int
     container: ContainerImage
     max_seconds: int
-    slurm: SlurmResult
     jobs: Jobs
     logs: Logs
     evidence: ProbeEvidence = field(init=False)
@@ -189,9 +206,7 @@ class BatchProbe:
         self.evidence = self._snapshot(())
 
     def _snapshot(self, matches: tuple[Observation, ...]) -> ProbeEvidence:
-        return ProbeEvidence(
-            self.probe, self.container, self.max_seconds, matches, self.slurm
-        )
+        return ProbeEvidence(self.probe, self.container, self.max_seconds, matches)
 
     def ready(self) -> None:
         """Prove read access to the Batch API before anything is reserved."""
@@ -246,7 +261,7 @@ class BatchProbe:
         staged = None
         if state == "succeeded" and uid:
             lines = self.logs.lines(self.probe.project, uid, found["create_time"])
-            staged = returned(lines)
+            staged = _result(lines)
         label = (found.get("labels") or {}).get("attempt")
         actual = Job(
             job.resource if self._named(job, found["name"]) else found["name"],

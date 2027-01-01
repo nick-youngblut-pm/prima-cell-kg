@@ -244,6 +244,12 @@ class Schedule:
                 == self.controls.registry,
                 "invalid image target",
             )
+            _require(
+                self.container is None
+                or self.container.converted
+                or all(t.grant.work.route != "slurm" for t in self.tasks),
+                "Slurm work needs a converted image",
+            )
         names = {t.grant.work.name for t in self.tasks}
         digests = {t.grant.work.request_digest for t in self.tasks}
         _require(len(names) == len(digests) == len(self.tasks), "duplicate work")

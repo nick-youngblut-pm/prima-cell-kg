@@ -13,6 +13,7 @@ from prima_cell_kg.authority import (
     slurm_bound,
 )
 from prima_cell_kg.checkpoint import Amount, Grant, Hold, Work
+from prima_cell_kg.images import ContainerImage
 from prima_cell_kg.unattended import Controls, Publication, Schedule, Task
 from tests import test_development
 from tests.test_batch_handoff import plan as batch_plan
@@ -42,7 +43,13 @@ def example(settings: Path, pin: Path) -> tuple[Schedule, Probe]:
     cost = Amount(
         *batch_bound(seconds=330, micros_per_second=2, fixed_micros=30, tries=1)
     )
-    probe = batch_plan(development=development, maximum_usd_micros=cost.units)
+    # One schedule with every route, so its image also needs the Slurm digests.
+    image = ContainerImage(
+        development["gar"]["image"], "sha256:" + "c" * 64, "sha256:" + "b" * 64
+    )
+    probe = batch_plan(
+        development=development, container=image, maximum_usd_micros=cost.units
+    )
     batch = Work("probe", "batch", probe.request_digest, controls.target)
     overhead = Grant(
         Work("session", "model", "c" * 64), Amount(*model_bound(5, 2, 3)), 1
@@ -98,7 +105,7 @@ def test_scope_commits_to_destinations_and_review(
         schedule.grant(replace(EXPORT, request_digest="0" * 64))
 
 
-def test_only_model_work_may_omit_the_conversion(
+def test_only_model_work_may_omit_the_image(
     example: tuple[Schedule, Probe],
 ) -> None:
     schedule, _ = example
@@ -112,6 +119,17 @@ def test_only_model_work_may_omit_the_conversion(
         "policy"
     )
     assert run.container is None and run.image_digest == schedule.image
+
+
+def test_only_slurm_needs_the_conversion(example: tuple[Schedule, Probe]) -> None:
+    schedule, _ = example
+    assert schedule.container is not None
+    image = ContainerImage(schedule.container.reference)
+    model, slurm, _, batch = schedule.tasks
+    plain = replace(schedule, tasks=(model, batch), publication=None, container=image)
+    assert plain.run("policy").require_container(batch.grant.work.batch) == image
+    with pytest.raises(Hold, match="converted image"):
+        replace(plain, tasks=(model, slurm))
 
 
 def test_unbounded_work(example: tuple[Schedule, Probe]) -> None:

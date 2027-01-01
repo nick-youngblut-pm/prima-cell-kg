@@ -57,7 +57,7 @@ generation. Omitting it disables requests.
    scope. If acceptance is too late, hold the reservation. At expiry,
    reconcile and settle outstanding charges independently outside this helper.
    The Batch inspector checks the project and region, pinned private
-   Artifact Registry image, conversion digests, request digest, price and duration before
+   Artifact Registry image, any conversion digests, request digest, price and duration before
    reservation and again during reconciliation.
 4. After interruption, reload by run ID and reconcile under a new lease.
    Stop on missing history, unknown outcomes or lapsed enforcement. Keep
@@ -66,7 +66,7 @@ generation. Omitting it disables requests.
    [Batch inspection](../.agents/skills/batch-handoff/SKILL.md) as another
    charge. Supply a trusted local inspector with precollected records.
    The fixture calls `tools.batch_handoff.inspect` on the saved identity,
-   matches and Slurm evidence. Recovery and subsequent work hold on
+   matches and job output. Recovery and subsequent work hold on
    conflicting identity or execution evidence, missing logs or failed
    output parity. The probe allows one submission. Even after a
    zero-liability receipt, Batch
@@ -135,7 +135,6 @@ separate resolution. This method supplies no cloud credentials, provider
 collection, lease or dispatch. The [broker](checkpoint-storage.md#broker) adds
 those for the [authorized probe](../containers/README.md#run-the-authorized-probe).
 
-**Order across backends.** The Batch request names the finished Slurm job, so
-one schedule cannot hold both. Finish and settle the Slurm scope, then approve
-a new scope, run ID and model session for Batch. Recovery in a fresh session
+**One backend per run.** The live tool accepts either a Batch or a Slurm task in
+a run, never both, and refuses Slurm while no cluster is approved. Recovery in a fresh session
 works only while that run's original model reservation is open and unexpired.

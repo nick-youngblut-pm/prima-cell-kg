@@ -183,11 +183,16 @@ def work(site: Site, container: ContainerImage, phase: Phase) -> Work:
     return Work(phase, "slurm", sha256(encoded.encode()).hexdigest())
 
 
+def printed(lines: Iterable[str]) -> list[str]:
+    """Extract every return value that the probe printed."""
+    pattern = r"prima_cell_kg [0-9][0-9A-Za-z.]* (.+)"
+    return [m[1] for line in lines if (m := re.fullmatch(pattern, line))]
+
+
 def returned(lines: Iterable[str]) -> bytes | None:
     """Extract the probe's return value from its one line of output."""
-    pattern = r"prima_cell_kg [0-9][0-9A-Za-z.]* (.+)"
-    found = [m[1].encode() for line in lines if (m := re.fullmatch(pattern, line))]
-    return found[0] if len(found) == 1 else None
+    found = printed(lines)
+    return found[0].encode() if len(found) == 1 else None
 
 
 def _read(path: Path) -> bytes | None:
@@ -224,6 +229,7 @@ class SlurmProbe:
     run: Runner = run
 
     def __post_init__(self) -> None:
+        _require(self.container.converted, "Slurm needs a converted image")
         _require(
             self.max_seconds > WALL_SECONDS + self.site.kill_grace_seconds,
             "no time to queue",
@@ -262,6 +268,9 @@ class SlurmProbe:
 
     def submit(self, manifest: Manifest, intent: Intent, now: int, until: int) -> str:
         phase = self._phase(intent)
+        squashfs = self.container.squashfs
+        if squashfs is None:
+            raise Hold("Slurm needs a converted image")
         checkpoint = self._checkpoint(manifest) if phase == "resume" else None
         directory = self.directory(intent.attempt_id)
         # With an absolute deadline the scheduler never starts a request that a
@@ -282,7 +291,7 @@ class SlurmProbe:
         script = (
             "#!/bin/sh\nset -eu\nPATH=/usr/bin:/bin\n"
             "sha256sum --check --quiet <<'EOF'\n"
-            f"{self.container.squashfs.removeprefix('sha256:')}  {self.site.squashfs}\n"
+            f"{squashfs.removeprefix('sha256:')}  {self.site.squashfs}\n"
             f"EOF\nexec {shlex.join(step)}\n"
         )
         try:

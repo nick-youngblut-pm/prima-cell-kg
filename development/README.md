@@ -22,7 +22,9 @@ hold on every difference.
    and project IDs use 6–30 characters. Keep each database login within
    63 bytes. Each object prefix is a single 2–63 character segment. Choose
    one approved cloud region for SQL, buckets, registry and Batch. Record
-   the external worker region separately. Supply the private Docker
+   the external worker region only for an approved Slurm cluster. Without one,
+   delete `worker_region` and the `worker` and `converter` accounts together.
+   Supply the private Docker
    repository ID, a single image name and the approved SHA-256 digest
    of the Linux amd64 platform manifest from the [build record](../containers/README.md).
    Compare `gar.image` to the independently approved full image reference
@@ -68,7 +70,7 @@ before and after in both projects. A fixture only checks rejection in memory.
 
 Require a separate infrastructure allowance and change approval for setup.
 Include backup, storage, transfer, restore, monitoring and idle costs. Pin the
-private image by digest, record the worker conversion digest and bind each
+private image by digest and bind each
 workload to its own short-lived identity. Scope Secret Manager access to
 a dedicated ingestion credential. Request only its pinned version through
 the private API. Test access with a synthetic credential and verify denial
@@ -79,12 +81,10 @@ contents, service keys or static database passwords in configuration or logs.
   Artifact Registry (GAR) as the sole development image source. Restrict
   the writer and readers below to that repository. Reject public, broad
   inherited or cross-project access. Build once with Cloud Build. Verify the pinned image
-  digest on pull by both the converter and the Batch identity. Confirm
+  digest on pull by every planned reader. Confirm
   each reader cannot push a fresh synthetic tag, change policy or delete an
-  image. Verify denied pulls for unrelated accounts. Keep the conversion
-  tool versions and private SquashFS digest with the GAR reference. Batch
-  pulls the identical OCI digest directly. Compare synthetic results on
-  both backends. All bindings, pushes, pulls and tests remain pending.
+  image. Verify denied pulls for unrelated accounts. Batch
+  pulls the pinned OCI digest directly. All bindings, pushes, pulls and tests remain pending.
   Optional Flyte use requires separate approval, a compatible runtime
   and verified read-only pulls from the same repository by the selected
   workers. This plan grants no such access.
@@ -420,10 +420,10 @@ on revision metadata.
 | Identity | Allowed after verification |
 | --- | --- |
 | Producer (main agent) | Submit bounded requests and edit separate run state only. No database or bucket access here. |
-| Image publisher | Repository writer for approved builds only. No database access. Separate from the release publisher. |
-| Converter | Repository reader for conversion to private SquashFS only. No database access. |
+| Image publisher | Repository writer for approved builds only, and read of build sources under `build-source/` in the staging bucket. No database access. Separate from the release publisher. |
+| Converter | Slurm only, otherwise not created. Repository reader for conversion to private SquashFS only. No database access. |
 | Batch pull identity | Repository reader for direct pulls only. No database access. |
-| External worker | Use the private converted image and create unique staging objects. No registry or database access. |
+| External worker | Slurm only, otherwise not created. Use the private converted image and create unique staging objects. No registry or database access. |
 | Ingestion | Read the dedicated managed credential and approved staging objects. No database access. |
 | Admission service | Read working inputs and review controls. Lock both histories and append batches, evidence, changes and rejections. |
 | Publication service | Verify working inputs, validation and review controls. Serialize and record a synthetic generation through protected functions. |
@@ -562,7 +562,9 @@ isolate the target, revoke bindings and drain sessions before investigating.
    the first submission on any route.
 3. **Transfer.** Record owner approval for each direction, endpoint, region
    pair, data class, purpose, principal, permitted operations, retention and
-   byte limit. Proposed paths are external Slurm worker to restricted staging
+   byte limit. Without an approved Slurm cluster, only the Batch and in-network
+   SQL paths apply, and no external link, federation or converter is set up.
+   Otherwise the proposed paths are external Slurm worker to restricted staging
    over private HTTPS, private GAR to converter and Batch over private HTTPS and
    authorized in-network workload to private SQL via connector. External
    workers have no SQL path in this design. Before transfer, the owner must

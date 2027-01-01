@@ -1,7 +1,9 @@
 # Development container and recovery probe
 
-One synthetic CPU probe runs in two phases on Slurm and once on Google Cloud
-Batch. Rehearse it offline first. The [live path](#run-the-authorized-probe)
+One synthetic CPU probe writes a checkpoint and completes it in a fresh
+container. For M1, one Google Cloud Batch job runs both phases. The Slurm path
+is tested offline but has no approved cluster, so leave it
+[disabled](#slurm-is-disabled). Rehearse the probe offline first. The [live path](#run-the-authorized-probe)
 needs the owner's approval of the exact scope in the protected ledger. No site
 configuration or spending authority ships here.
 
@@ -12,17 +14,18 @@ service, including lost acknowledgements. It cannot establish image
 availability, scheduler behavior, mount isolation, hardware access, billing
 or preemption safety.
 
-## Prepare a private image pair
+## Prepare the private image
 
 An owner authorizes each step below as provisioning, outside any scheduled
-run. A schedule refuses compute until the SquashFS digest exists, so it cannot
-reserve the conversion itself. Use a new restricted record directory.
+run. Batch pulls the resolved image directly. Only Slurm needs `convert`, and a
+schedule refuses Slurm work until both conversion digests exist. Use a new
+restricted record directory.
 
 ```sh
 tool="uv run --locked python -m tools.image --project $PROJECT --settings $SETTINGS --owner-pin $PIN --records $RECORDS"
 $tool build --revision "$REVIEWED"   # prints the pushed digest
 $tool resolve --revision "$REVIEWED" # prints the platform digest
-$tool convert                        # prints the image record
+$tool convert                        # Slurm only, prints the image record
 ```
 
 Copy `$REVIEWED` from the approved review, as a full commit ID. Never derive it
@@ -33,7 +36,8 @@ Before the first build, set `image_sha256` in the private settings to 64
 zeros. After `resolve`, set it to the printed platform digest and have the
 owner approve the full reference. `build` submits one Cloud Build of a clean
 commit and refuses to start twice from the same records. `resolve` accepts an
-OCI or Docker index and selects its linux/amd64 child. `convert` needs enroot
+OCI or Docker index and selects its linux/amd64 child. It reads the registry as
+`batch_pull`. `convert` needs a planned `converter` account, enroot
 and no local container daemon. It uses a fresh cache, compares every layer with
 the approved manifest and writes the recipe that `provenance.py` verifies.
 
@@ -50,17 +54,16 @@ the approved manifest and writes the recipe that `provenance.py` verifies.
    amd64 OCI **platform manifest**. If published through an index, resolve
    and verify its child. Record the full immutable reference
    `<region>-docker.pkg.dev/<project>/<repository>/<image>@sha256:<hex>`.
-   Pull that same reference for conversion and any separately approved
-   Batch recovery test. Reject tags,
+   Use that same reference for the Batch job and any conversion. Reject tags,
    index digests, local image IDs and the base digest as substitutes.
-3. On an approved isolated converter, fetch by that digest. Verify the raw
+3. **Slurm only.** On an approved isolated converter, fetch by that digest. Verify the raw
    manifest bytes, config and every layer against their descriptors. Convert
    only that verified input with pinned tooling to a fresh private SquashFS.
    Disable cache reuse unless content identity is verified. Record a private
    recipe with input reference, platform, converter and compression tool
    versions and hashes, exact arguments, settings, mounts and output location.
    Exclude auth material. Hash the recipe bytes and the completed file.
-4. Have the trusted builder retain immutable evidence linking the build,
+4. **Slurm only.** Have the trusted builder retain immutable evidence linking the build,
    recipe, conversion log and result. Load the full reference and SHA-256 digests of the
    recipe and output into [ContainerImage](../src/prima_cell_kg/images.py).
    Call [Conversion(image).verify](provenance.py) with the independently
@@ -71,7 +74,22 @@ the approved manifest and writes the recipe that `provenance.py` verifies.
    from replacement through launch and recheck on the worker before Pyxis
    opens the same immutable path. Never reuse a named container.
 
-## Prepare private development configuration
+## Slurm is disabled
+
+No cluster is approved. Keep the route closed in four places:
+
+- Delete `[slurm]` from the private copy of
+  [live.example.toml](live.example.toml). The tool then refuses every Slurm run.
+- Set the shared and per-run Slurm limits to one CPU-second and no GPU-seconds.
+- Delete `worker_region` and the `worker` and `converter` accounts from the
+  [development settings](../development/environment.example.toml). Create
+  neither account.
+- Delete `recipe` and `squashfs` from each Batch run file.
+
+Before anyone uses a new cluster, the owner must approve it and the next three
+sections must be checked against it. They were written for another site.
+
+## Prepare private Slurm configuration
 
 An infrastructure owner must verify the development target, transfers,
 allocation, account and non-preemptible QoS against current associations
@@ -146,7 +164,7 @@ Disable automatic retries and confirm site policy enforces the bounds.
    CPUs and GPUs and elapsed time with independent Slurm accounting. Retain
    reservations across crashes and delayed receipts until independently
    settled or cancellation is verified. Hold stale or conflicting records.
-3. For the probe, the first successful attempt writes exactly `v1 10`
+3. For the Slurm probe, the first successful attempt writes exactly `v1 10`
    followed by a newline. Verify its digest and origin. Stage a verified copy
    in a fresh attempt's probe directory under the same run. Reserve again
    before that attempt. Require a clean exit and `sum=55` from the same
@@ -178,36 +196,30 @@ a different login. It can settle but not reserve. First
 live="uv run --locked --extra compute python -m tools.live --config $CONFIG --project $PROJECT"
 $live --run-id "$RUN" scope          # opens no session, prints what the owner approves
 $live --run-id "$RUN" start          # creates the checkpoint, reserves the session
-$live --run-id "$RUN" submit write   # reconciles first, submits at most once
+$live --run-id "$RUN" submit probe   # reconciles first, submits at most once
 $live --run-id "$RUN" inspect        # reconnects after any interruption
-$live --run-id "$RUN" settle write   # prints the accountant's receipt arguments
+$live --run-id "$RUN" settle probe ...  # prints the accountant's receipt arguments
 ```
 
 Every action takes the lease, does one thing and returns the lease. A session
 that died keeps it for at most `lease_seconds`. Any `Hold` means stop and
 inspect. Never repeat a submission by hand.
 
-1. **Approve the Slurm scope.** The approver records the printed scope ID,
+1. **Approve the scope.** The approver records the printed scope ID,
    policy, expiry and route limits. The route owners write
    `<run-id>.meters.toml` with `scope_id` and, under `[routes.slurm]`,
    `[routes.batch]` and `[routes.model]`, the times `observed_at` and
-   `enforced_until`. Refresh it within the approved maximum age.
-2. **Run both phases.** `submit write`, `inspect` until it succeeded, then
-   `submit resume` and `inspect` again. Each phase has its own reservation.
-3. **Settle Slurm.** `settle` reads final usage from `sacct` and prints
-   `observed_at` in Unix seconds. The accountant
-   checks it and calls `authority.settle`. Inspect once more, then settle the
-   model session last. A repeated `settle` prints the first output again,
-   because a new time for a settled attempt holds the scope. If that output
-   got too old before use, have the accountant confirm that the ledger has no
-   receipt for the attempt. Then remove its `.receipt.json` file and repeat.
-4. **Approve a second scope for Batch.** Its request names the finished
-   second-phase job, so it cannot exist earlier. Use a new run ID and session.
-   Each run file has its own `[limits]`. Subtract what the first run spent or
-   still holds from the shared ceilings. Leave the shared settings unchanged,
-   since they are part of the first scope. The tool refuses Batch limits that
-   exceed what the Slurm run left.
-5. **Run Batch** with `start`, `submit probe`, `inspect` and `settle probe`.
+   `enforced_until`. Refresh it within the approved maximum age. The ledger
+   always lists all three routes. Give Slurm a limit of one CPU-second, which
+   no job fits.
+2. **Submit once.** Run `start`, then `submit probe`. One job checks that its
+   volume is empty, writes the checkpoint in one container and completes it in
+   the next.
+3. **Recover in a fresh session.** End the session that submitted. Start a new
+   one with only the run ID and the private configuration, and run `inspect`
+   until the job succeeded. Success needs exactly one log line from each phase,
+   with `sum=55` from the second.
+4. **Settle Batch** with `settle probe`.
    Settlement needs the final priced usage and billing, both in USD before
    credits. Wait until all of the job's billing rows have posted, and count
    each row once. The tool cannot check this. The two amounts may differ by at
@@ -218,10 +230,21 @@ inspect. Never repeat a submission by hand.
    any bill within it, even zero, so pin a smaller value for small jobs. The
    owner approved up to 50,000 millionths (0.05 USD) per job for M1
    development.
+5. **Close the run.** The accountant checks the printed receipt and calls
+   `authority.settle`. Inspect once more, then settle the
+   model session last. A repeated `settle` prints the first output again,
+   because a new time for a settled attempt holds the scope. If that output
+   got too old before use, have the accountant confirm that the ledger has no
+   receipt for the attempt. Then remove its `.receipt.json` file and repeat.
+
+Every run file has its own `[limits]`. Subtract what earlier runs spent or still
+hold from the shared ceilings. The tool compares each run with the full
+ceilings only, so the approver must check the sum.
 
 **Recovery needs an open session.** Every inspection checks the original model
 reservation. It must still be unsettled, and `session_seconds` must not have
-passed. Allow for the queue, both phases and a later recovery. After it expires
+passed. Allow for the queue, the job, a later recovery and the posting of all
+billing rows. After it expires
 the accountant reconciles outside this tool.
 
 ### When a run is on hold
@@ -242,22 +265,22 @@ Grant each on the named resource, not on the project, where possible.
 
 | Identity | Permission | Needed by |
 | --- | --- | --- |
-| Operator | Token creator on `converter` and `broker` | `resolve`, `convert`, all live commands |
+| Operator | Token creator on `batch_pull` and `broker` | `resolve`, all live commands |
 | Operator | Cloud Build editor, account user on `image_publisher`, bucket metadata read on the staging bucket, object create under `build-source/` | `build` |
 | Operator | IAP tunnel user and OS Login on the tunnel VM, instance read | Database route |
 | `image_publisher` | Writer on the image repository, object read under `build-source/` in the staging bucket, log writer | `build` |
-| `converter` | Reader on the image repository | `resolve`, `convert` |
 | `broker` | Bucket metadata read and object read, create and delete on the checkpoint bucket. Replacing an object needs delete | All live commands except `scope` |
 | `broker` | Cloud SQL client and instance user, database login enrolled by the [database script](../development/README.md) | All live commands except `scope` |
 | `broker` | Service usage consumer on the project | Every Google API call |
 | `broker` | Batch job editor, account user on `batch_pull`, log viewer | `submit probe`, `inspect`, `settle probe` |
-| `batch_pull` | Reader on the image repository, Batch agent reporter, log writer | The Batch job |
+| `batch_pull` | Reader on the image repository, Batch agent reporter, log writer | `resolve`, the Batch job |
 | `accountant` | Cloud SQL client and instance user, enrolled database login, audit log and billing read | Settlement |
 
 The owner enables the Artifact Registry, Batch, Cloud Build, Cloud SQL Admin,
 Compute Engine, IAM Credentials, IAP, Logging and Storage APIs. The tools never
 enable a service. The run needs two private buckets, for staging and for
-checkpoints. `build` uploads its source to `build-source/` in the staging bucket,
+checkpoints. The staging bucket must exist before `build`. Otherwise `gcloud`
+may create it without the planned access settings. `build` uploads its source to `build-source/` in the staging bucket,
 never to the project's shared Cloud Build bucket. Workers may not use that prefix.
 
 ### Database route

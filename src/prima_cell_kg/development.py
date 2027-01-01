@@ -11,15 +11,15 @@ from prima_cell_kg.schema import _history
 _READERS = {"snapshot": "reader", "sibling": "sibling_reader"}
 _AUTHORITY = ("approver", "accountant", "broker", "reviewer", "producer")
 _SERVICES = ("admission", "publication")
+# Only an external Slurm cluster needs these. Set all of them or none.
+_EXTERNAL = {"worker", "converter"}
 _ACCOUNTS = {
     *_AUTHORITY,
     *_SERVICES,
     *_READERS.values(),
     "ingestion",
     "publisher",
-    "worker",
     "image_publisher",
-    "converter",
     "batch_pull",
     "builder",
 }
@@ -140,7 +140,6 @@ def development_plan(
 
     names = {
         "region",
-        "worker_region",
         "network",
         "batch_subnetwork",
         "batch_machine_type",
@@ -160,6 +159,9 @@ def development_plan(
         "max_parallel_jobs",
         "max_attempts",
     }
+    external = "worker_region" in config
+    if external:
+        names.add("worker_region")
     _fields(
         config,
         names
@@ -183,7 +185,8 @@ def development_plan(
         databases.values()
     ):
         raise ValueError("Application databases required")
-    accounts = _distinct(config["accounts"], _ACCOUNTS, _PROJECT)
+    duties = _ACCOUNTS | _EXTERNAL if external else _ACCOUNTS
+    accounts = _distinct(config["accounts"], duties, _PROJECT)
     histories: set[str] = set(HISTORIES.values())
     administrator = _name(pin["administrator"], _PROJECT)
     roles = _distinct(
@@ -225,7 +228,7 @@ def development_plan(
         "project_number": project_number,
         "project_flag": f"--project={project}",
         "region": region,
-        "worker_region": config["worker_region"],
+        "worker_region": config.get("worker_region"),
         "network": f"projects/{project}/global/networks/{config['network']}",
         "batch": {
             "subnetwork": f"projects/{project}/regions/{region}"
@@ -240,7 +243,7 @@ def development_plan(
             "private": True,
             "image": f"{repository}/{config['image']}@sha256:{config['image_sha256']}",
             "writer": "image_publisher",
-            "readers": ["converter", "batch_pull"],
+            "readers": ["converter", "batch_pull"] if external else ["batch_pull"],
         },
         "managed_credential": {
             "project": project,
@@ -283,7 +286,7 @@ def development_plan(
             "staging": {
                 "bucket": config["staging_bucket"],
                 "object_prefix": config["staging_prefix"] + "/",
-                "create": "worker",
+                "create": "worker" if external else None,
                 "get": ["ingestion", "publisher"],
             },
             "release": {

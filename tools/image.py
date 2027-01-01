@@ -1,4 +1,6 @@
-"""Build one development image, resolve its platform manifest and convert it.
+"""Build one development image and resolve its platform manifest.
+
+Only Slurm also needs `convert`, which writes a SquashFS file with enroot.
 
 An owner authorizes each step as provisioning, outside any scheduled run. Keep
 the record directory in restricted storage outside the checkout.
@@ -288,14 +290,18 @@ def main() -> None:
         print(build(plan, records, options.revision or ""))
         return
     reference = plan["gar"]["image"]
-    token = access_token(plan["service_accounts"]["converter"])
+    accounts = plan["service_accounts"]
     if options.action == "resolve":
+        # The Batch identity can only read the repository.
+        token = access_token(accounts["batch_pull"])
         fetch = registry(reference.split("@")[0], token)
         built = pushed(records, options.revision or "")
         resolved, raw = resolve(fetch, built)
         _write(records / "manifest.json", raw)
         print(resolved)
     else:
+        _require("converter" in accounts, "no planned converter")
+        token = access_token(accounts["converter"])
         image = convert(reference, records / "manifest.json", records, token)
         print(json.dumps(asdict(image)))
 

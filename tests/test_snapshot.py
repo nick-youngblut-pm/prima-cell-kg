@@ -779,7 +779,7 @@ def test_publisher_lock_wait_honors_short_timeout(graph: Database) -> None:
 
 @pytest.mark.skipif(os.getenv("GITHUB_ACTIONS") != "true", reason="CI cluster only")
 def test_freeze_reviewed_admissions(logins: Sessions, tmp_path: Path) -> None:
-    admitted_fixture(logins, tmp_path)
+    admitted_fixture(logins)
     db = logins["owner"]
     first = freeze(db, "reviewed")
     assert first.membership_sha256 == freeze(db, "replayed").membership_sha256
