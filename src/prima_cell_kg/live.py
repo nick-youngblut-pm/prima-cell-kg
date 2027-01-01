@@ -24,7 +24,12 @@ import msgspec
 from prima_cell_kg import drill, duties, export, inventory, reader, release_storage
 from prima_cell_kg.cloudsql import Deployment, impersonate
 from prima_cell_kg.development import _READERS, HISTORIES, development_plan
-from prima_cell_kg.provision import Target, VerifiedPostgres, plan_digest
+from prima_cell_kg.provision import (
+    PROVIDER_DATABASE,
+    Target,
+    VerifiedPostgres,
+    plan_digest,
+)
 from prima_cell_kg.schema import Database
 
 STEPS = (
@@ -126,6 +131,11 @@ def _evidence(
         write("finished", outcome)
 
 
+def _provider_refusal(live: Deployment) -> str:
+    """Try the provider's own database as the administrator, who must be refused."""
+    return drill._refusal(live.session, "administrator", PROVIDER_DATABASE)
+
+
 def _provision(live: Deployment, args: argparse.Namespace, out: Record) -> bool:
     config = live.plan()["sql"]
     step = args.step
@@ -168,6 +178,10 @@ def _provision(live: Deployment, args: argparse.Namespace, out: Record) -> bool:
         "restore": lambda db: target.restore_and_grant(db, args.directory),
     }
     with live.session("administrator", database, autocommit=step == "create") as db:
+        if maintenance:
+            out["provider_database"] = refusal = _provider_refusal(live)
+            if refusal != "denied":
+                raise PermissionError("The provider database must refuse us")
         out["result"] = actions[step](db) or "completed"
     return True
 
@@ -184,6 +198,11 @@ def _inventory(live: Deployment, args: argparse.Namespace, out: Record) -> bool:
         seen = inventory.observe(db, config, workloads)
     out["observed"] = asdict(seen)
     out["discrepancies"] = inventory.discrepancies(seen, config, workloads)
+    out["provider_database"] = refusal = _provider_refusal(live)
+    if refusal != "denied":
+        out["discrepancies"].append(
+            f"Database {PROVIDER_DATABASE}: expected administrator denied, found {refusal}"
+        )
     return not out["discrepancies"]
 
 

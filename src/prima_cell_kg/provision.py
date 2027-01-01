@@ -61,6 +61,12 @@ PROVIDER_MEMBERSHIPS = (
 )
 # The group's own roles. What they belong to in turn is pinned above as well.
 PROVIDER_GRANTED = ("pg_checkpoint", "pg_monitor", "pg_signal_backend")
+# The one object the IAM marker may own, unnamed because Cloud SQL refuses logins
+# to this database: database, its owner's OID, catalog, ownership. The owner
+# approved it only while every planned login is refused there. The live commands
+# test that as the administrator before creation, and the drill as the others.
+PROVIDER_DATABASE = "cloudsqladmin"
+PROVIDER_OBJECT = (PROVIDER_DATABASE, _BOOTSTRAP, "pg_class", "o")
 
 
 @dataclass(frozen=True)
@@ -602,17 +608,13 @@ def _closed(
 def _membership(
     db: Database, login: str, marker: str, owners: list[str] | None = None
 ) -> None:
-    """Only the pinned service-account marker may appear, with no object rights."""
+    """Only the pinned service-account marker may appear, without unapproved objects."""
     memberships = db.execute(
         """SELECT CASE WHEN m.member=r.oid AND NOT m.admin_option AND NOT
                  (g.rolcanlogin OR g.rolsuper OR g.rolcreatedb OR g.rolcreaterole
                   OR g.rolreplication OR g.rolbypassrls)
                AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member=g.oid)
-               AND NOT EXISTS (
-                   SELECT FROM pg_catalog.pg_shdepend
-                   WHERE refclassid='pg_catalog.pg_authid'::regclass AND refobjid=g.oid
-                     AND classid<>'pg_catalog.pg_auth_members'::regclass
-               ) THEN g.rolname END
+               THEN g.rolname END
            FROM pg_catalog.pg_roles r JOIN pg_catalog.pg_auth_members m
              ON r.oid IN (m.member, m.roleid)
            JOIN pg_catalog.pg_roles g ON g.oid=m.roleid WHERE r.rolname=%s AND NOT (g.rolname=ANY(%s))""",
@@ -620,6 +622,28 @@ def _membership(
     ).fetchall()
     if memberships != ([(marker,)] if marker else []):
         raise PermissionError("Unexpected database role membership")
+    if marker and not marker_allowed(marker_objects(db, marker)):
+        raise PermissionError("Unexpected marker role object")
+
+
+def marker_objects(db: Database, marker: str) -> list[tuple[Any, ...]]:
+    """List everything the marker owns or has rights on, in any database."""
+    return db.execute(
+        """SELECT d.datname::text, d.datdba::bigint, c.relname::text, s.deptype::text
+           FROM pg_catalog.pg_shdepend s
+           LEFT JOIN pg_catalog.pg_database d ON d.oid=s.dbid
+           LEFT JOIN pg_catalog.pg_class c ON c.oid=s.classid
+           WHERE s.refclassid='pg_catalog.pg_authid'::regclass
+             AND s.refobjid=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=%s)
+             AND s.classid<>'pg_catalog.pg_auth_members'::regclass
+           ORDER BY 1, 3, 4, s.objid""",
+        (marker,),
+    ).fetchall()
+
+
+def marker_allowed(objects: list[tuple[Any, ...]]) -> bool:
+    """Accept no object, or exactly one that matches the approved exception."""
+    return objects in ([], [PROVIDER_OBJECT])
 
 
 def _isolated(db: Database, login: str, config: dict[str, Any]) -> None:

@@ -19,7 +19,13 @@ from psycopg import errors, sql
 from prima_cell_kg import duties
 from prima_cell_kg.cloudsql import AccessDenied
 from prima_cell_kg.development import VIEWS
-from prima_cell_kg.provision import _enrolled, _protected, _rights, _working
+from prima_cell_kg.provision import (
+    PROVIDER_DATABASE,
+    _enrolled,
+    _protected,
+    _rights,
+    _working,
+)
 from prima_cell_kg.schema import Database
 
 # Open a fresh autocommit session for a duty on a physical database.
@@ -36,8 +42,8 @@ _ALLOWED = {
     "snapshot": {"reader"},
     "sibling": {"sibling_reader"},
 }
-TARGETS = (*_ALLOWED, "postgres", "template1")
-_DATABASE_DUTIES = set().union(*_ALLOWED.values())
+TARGETS = (*_ALLOWED, "postgres", "template1", PROVIDER_DATABASE)
+_DATABASE_DUTIES = {"administrator"}.union(*_ALLOWED.values())
 # Tables filled by migrations and enrollment, or tied to a scope checked below
 _EXPECTED_ROWS = {
     "public.alembic_working",
@@ -132,6 +138,13 @@ def _refusal(connect: Connect, duty: str, database: str) -> str:
             duty not in _DATABASE_DUTIES
             and "Cloud SQL IAM" in text
             and "authentication failed" in text
+        ):
+            return "denied"
+        # The provider closes its own database before authentication.
+        if (
+            database == PROVIDER_DATABASE
+            and "pg_hba.conf rejects connection" in text
+            and f'database "{database}"' in text
         ):
             return "denied"
         return "inconclusive"
