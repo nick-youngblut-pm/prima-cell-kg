@@ -266,9 +266,10 @@ so the owner approved a narrow exception that rests on two conditions:
 - **The marker has this object or none.** It must be a single relation, owned
   rather than granted, in a `cloudsqladmin` that belongs to Bootstrap. Any second
   object, other kind of object, grant or other database is a hold.
-- **Every login is refused by `cloudsqladmin`.** The inventory and both
+- **`cloudsqladmin` refuses every planned account.** The inventory and both
   maintenance steps try it as the administrator. The drill tries it as every
-  other planned account. Hold if any login connects or a refusal is unclear.
+  other planned account, so run that target before any job. Later setup steps do
+  not repeat the attempt. Hold if an account connects or a refusal is unclear.
 
 The checks cannot notice if Google replaces the object with another single
 relation there. The exception covers synthetic data only. Obtain a new owner

@@ -63,7 +63,8 @@ PROVIDER_MEMBERSHIPS = (
 PROVIDER_GRANTED = ("pg_checkpoint", "pg_monitor", "pg_signal_backend")
 # The one object the IAM marker may own, unnamed because Cloud SQL refuses logins
 # to this database: database, its owner's OID, catalog, ownership. The owner
-# approved it only while every login is refused there.
+# approved it only while every planned login is refused there. The live commands
+# test that as the administrator before creation, and the drill as the others.
 PROVIDER_DATABASE = "cloudsqladmin"
 PROVIDER_OBJECT = (PROVIDER_DATABASE, _BOOTSTRAP, "pg_class", "o")
 

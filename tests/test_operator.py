@@ -317,24 +317,25 @@ def test_inventory_reports_everything(settings: Path, pin: Path) -> None:
         assert len(found) == 1 and found[0].startswith(f"Role {MARKER}: unexpected")
 
 
-@pytest.mark.parametrize("refused", [True, False])
+@pytest.mark.parametrize("outcome", ["denied", "connected", "inconclusive"])
 def test_setup_needs_provider_refusal(
     settings: Path,
     pin: Path,
     evidence: Path,
-    refused: bool,
+    outcome: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The administrator owns the provider's object too, so it must be shut out."""
     dev.opt_in(pin)
+    refused = outcome == "denied"
     created = []
 
     @contextmanager
     def session(
         self: Deployment, duty: str, database: str, *, autocommit: bool = False
     ) -> Iterator[object]:
-        if refused and database == "cloudsqladmin":
-            raise CLOSED
+        if database == "cloudsqladmin" and outcome != "connected":
+            raise CLOSED if refused else psycopg.OperationalError("timeout expired")
         yield object()
 
     monkeypatch.setattr(Deployment, "session", session)
@@ -344,13 +345,13 @@ def test_setup_needs_provider_refusal(
     assert run(settings, pin, evidence, *create) == (0 if refused else 2)
     assert created == ([1] if refused else [])
     last = records(evidence)[-1][-1]
-    assert last["provider_database"] == ("denied" if refused else "connected")
+    assert last["provider_database"] == outcome
     assert run(settings, pin, evidence, "inventory") == (0 if refused else 1)
     last = records(evidence)[-1][-1]
     assert last["discrepancies"] == (
         []
         if refused
-        else ["Database cloudsqladmin: expected administrator denied, found connected"]
+        else [f"Database cloudsqladmin: expected administrator denied, found {outcome}"]
     )
 
 
@@ -562,6 +563,13 @@ def test_refusal_needs_explicit_evidence() -> None:
         ours = psycopg.OperationalError(str(CLOSED).replace("cloudsqladmin", "private"))
         assert outcome(duty, ours) == "inconclusive"
         assert outcome(duty, ours, "cloudsqladmin") == "inconclusive"
+        # Other wording was never observed there, so it proves nothing.
+        other = psycopg.OperationalError(
+            str(CLOSED).replace(
+                "pg_hba.conf rejects connection", "no pg_hba.conf entry"
+            )
+        )
+        assert outcome(duty, other, "cloudsqladmin") == "inconclusive"
 
 
 def test_release_pins_and_denials() -> None:
