@@ -18,6 +18,7 @@ PLAN: dict[str, Any] = {
     "region": "region",
     "gar": {"image": f"{NAME}@sha256:{'0' * 64}", "writer": "image_publisher"},
     "service_accounts": {"image_publisher": "publisher@example"},
+    "storage": {"staging": {"bucket": "example-staging", "object_prefix": "runs/"}},
 }
 DOCKER = "application/vnd.docker.distribution"
 OCI = "application/vnd.oci.image"
@@ -108,6 +109,7 @@ def test_build_once(tmp_path: Path) -> None:
             return ""
         assert argv[:3] == ["gcloud", "builds", "submit"]
         assert "--project=example-test" in argv
+        assert "--gcs-source-staging-dir=gs://example-staging/build-source" in argv
         builds.append(list(argv))
         name = f"{NAME}:build-{REVISION[:12]}"
         images = [{"name": name, "digest": "sha256:" + "b" * 64}]
@@ -119,6 +121,12 @@ def test_build_once(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="clean checkout"):
         image.build(PLAN, tmp_path, REVISION, run)
     dirty = ""
+    shared = {
+        "staging": {"bucket": "example-staging", "object_prefix": "build-source/"}
+    }
+    with pytest.raises(ValueError, match="another prefix"):
+        image.build({**PLAN, "storage": shared}, tmp_path, REVISION, run)
+    assert not builds and not list(tmp_path.iterdir())
     assert image.build(PLAN, tmp_path, REVISION, run) == "sha256:" + "b" * 64
     assert image.pushed(tmp_path, REVISION) == "sha256:" + "b" * 64
     with pytest.raises(ValueError, match="unverified build"):

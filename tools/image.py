@@ -32,6 +32,8 @@ _MANIFEST = (
 )
 _SHA = "sha256:[0-9a-f]{64}"
 _SQUASH_OPTIONS = "-b 262144 -noD -noI"
+# Apart from worker uploads, which share the staging bucket.
+_SOURCE = "build-source/"
 
 # Send one GET request for a registry path and return the exact bytes.
 Fetch = Callable[[str], bytes]
@@ -81,6 +83,9 @@ def build(
         and not run(["git", "status", "--porcelain"]).strip(),
         "clean checkout of the reviewed commit required",
     )
+    # The default bucket would be shared with every other build in the project.
+    staging = plan["storage"]["staging"]
+    _require(staging["object_prefix"] != _SOURCE, "worker uploads need another prefix")
     name = plan["gar"]["image"].split("@")[0]
     tag = f"{name}:build-{revision[:12]}"
     writer = plan["service_accounts"][plan["gar"]["writer"]]
@@ -111,6 +116,7 @@ def build(
             f"--project={plan['project']}",
             f"--region={plan['region']}",
             f"--config={records / 'cloudbuild.json'}",
+            f"--gcs-source-staging-dir=gs://{staging['bucket']}/{_SOURCE.rstrip('/')}",
             "--suppress-logs",
             "--format=json",
         ]

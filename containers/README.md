@@ -243,9 +243,9 @@ Grant each on the named resource, not on the project, where possible.
 | Identity | Permission | Needed by |
 | --- | --- | --- |
 | Operator | Token creator on `converter` and `broker` | `resolve`, `convert`, all live commands |
-| Operator | Cloud Build editor, account user on `image_publisher`, bucket metadata read and object create on the Cloud Build source bucket | `build` |
+| Operator | Cloud Build editor, account user on `image_publisher`, bucket metadata read on the staging bucket, object create under `build-source/` | `build` |
 | Operator | IAP tunnel user and OS Login on the tunnel VM, instance read | Database route |
-| `image_publisher` | Writer on the image repository, object read on the source bucket, log writer | `build` |
+| `image_publisher` | Writer on the image repository, object read under `build-source/` in the staging bucket, log writer | `build` |
 | `converter` | Reader on the image repository | `resolve`, `convert` |
 | `broker` | Bucket metadata read and object read, create and delete on the checkpoint bucket. Replacing an object needs delete | All live commands except `scope` |
 | `broker` | Cloud SQL client and instance user, database login enrolled by the [database script](../development/README.md) | All live commands except `scope` |
@@ -256,8 +256,9 @@ Grant each on the named resource, not on the project, where possible.
 
 The owner enables the Artifact Registry, Batch, Cloud Build, Cloud SQL Admin,
 Compute Engine, IAM Credentials, IAP, Logging and Storage APIs. The tools never
-enable a service. The run needs two buckets, the Cloud Build source bucket and
-the private checkpoint bucket.
+enable a service. The run needs two private buckets, for staging and for
+checkpoints. `build` uploads its source to `build-source/` in the staging bucket,
+never to the project's shared Cloud Build bucket. Workers may not use that prefix.
 
 ### Database route
 
