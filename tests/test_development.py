@@ -18,7 +18,13 @@ from prima_cell_kg.consensus import build_consensus
 from prima_cell_kg.development import development_plan
 from prima_cell_kg.export import export_release
 from prima_cell_kg.images import ContainerImage
-from prima_cell_kg.provision import Target, VerifiedPostgres, plan_digest
+from prima_cell_kg.provision import (
+    Target,
+    VerifiedPostgres,
+    _membership,
+    marker_objects,
+    plan_digest,
+)
 from prima_cell_kg.schema import Database, verify_revision
 from prima_cell_kg.schema import Target as History
 from tests import test_export
@@ -396,6 +402,93 @@ PROVIDER: tuple[tuple[str, str | None], ...] = (
     ("GRANT pg_monitor, pg_signal_backend TO cloudsqlsuperuser", None),
     ("GRANT pg_checkpoint TO cloudsqlsuperuser WITH ADMIN OPTION", None),
 )
+
+
+def provider_database(root: Database, cleanup: ExitStack) -> Database:
+    """Mimic the provider's closed database, which holds one marker-owned table."""
+    root.execute("CREATE DATABASE cloudsqladmin")
+    cleanup.callback(root.execute, "DROP DATABASE cloudsqladmin WITH (FORCE)")
+    root.execute("REVOKE ALL ON DATABASE cloudsqladmin FROM PUBLIC")
+    db = cleanup.enter_context(
+        psycopg.connect(
+            os.environ["TEST_DATABASE_URL"], dbname="cloudsqladmin", autocommit=True
+        )
+    )
+    db.execute("CREATE TABLE provider_object (id int)")
+    db.execute("ALTER TABLE provider_object OWNER TO cloudsqliamserviceaccount")
+    return db
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(os.getenv("GITHUB_ACTIONS") != "true", reason="CI cluster only")
+def test_marker_object_exception() -> None:
+    """Accept only one relation that the marker owns in the provider's database."""
+    marker = "cloudsqliamserviceaccount"
+    url = os.environ["TEST_DATABASE_URL"]
+    with psycopg.connect(url, autocommit=True) as root, ExitStack() as cleanup:
+        root.execute(f"CREATE ROLE {marker} NOLOGIN")
+        cleanup.callback(root.execute, f"DROP ROLE {marker}")
+        root.execute("CREATE ROLE test_login LOGIN")
+        cleanup.callback(root.execute, "DROP ROLE test_login")
+        root.execute(f"GRANT {marker} TO test_login")
+        _membership(root, "test_login", marker)
+        inside = provider_database(root, cleanup)
+        assert marker_objects(root, marker) == [("cloudsqladmin", 10, "pg_class", "o")]
+        _membership(root, "test_login", marker)
+
+        own = f"ALTER TABLE provider_object OWNER TO {marker}"
+        disown = "ALTER TABLE provider_object OWNER TO CURRENT_USER"
+        for db, drift, restore in (
+            # A second object of the accepted kind
+            (
+                inside,
+                f"CREATE TABLE second (id int); ALTER TABLE second OWNER TO {marker}",
+                "DROP TABLE second",
+            ),
+            # One object, but of another kind
+            (
+                inside,
+                f"{disown}; CREATE SCHEMA other AUTHORIZATION {marker}",
+                f"DROP SCHEMA other; {own}",
+            ),
+            # One relation, but a grant instead of ownership
+            (
+                inside,
+                f"{disown}; GRANT SELECT ON provider_object TO {marker}",
+                f"REVOKE SELECT ON provider_object FROM {marker}; {own}",
+            ),
+            # Another database, besides the accepted object and instead of it
+            (
+                root,
+                f"CREATE TABLE stray (id int); ALTER TABLE stray OWNER TO {marker}",
+                "DROP TABLE stray",
+            ),
+            # A right on a shared object
+            (
+                root,
+                f"GRANT CONNECT ON DATABASE cloudsqladmin TO {marker}",
+                f"REVOKE CONNECT ON DATABASE cloudsqladmin FROM {marker}",
+            ),
+            # The database no longer belongs to the bootstrap superuser.
+            (
+                root,
+                "ALTER DATABASE cloudsqladmin OWNER TO test_login",
+                "ALTER DATABASE cloudsqladmin OWNER TO CURRENT_USER",
+            ),
+        ):
+            db.execute(drift)
+            with pytest.raises(PermissionError, match="marker role object"):
+                _membership(root, "test_login", marker)
+            db.execute(restore)
+            _membership(root, "test_login", marker)
+
+        inside.execute("DROP TABLE provider_object")
+        _membership(root, "test_login", marker)
+        root.execute("CREATE TABLE stray (id int)")
+        cleanup.callback(root.execute, "DROP TABLE stray")
+        root.execute(f"ALTER TABLE stray OWNER TO {marker}")
+        with pytest.raises(PermissionError, match="marker role object"):
+            _membership(root, "test_login", marker)
 
 
 def _owners(
@@ -874,6 +967,26 @@ def test_creator_exception_before_creation(
             (
                 "GRANT pg_read_all_stats TO pg_monitor WITH ADMIN TRUE",
                 "GRANT pg_read_all_stats TO pg_monitor WITH ADMIN FALSE",
+            ),
+            (
+                "GRANT pg_read_all_stats TO pg_monitor WITH SET FALSE",
+                "GRANT pg_read_all_stats TO pg_monitor WITH SET TRUE",
+            ),
+            (
+                "GRANT pg_read_all_settings TO pg_monitor WITH INHERIT FALSE",
+                "GRANT pg_read_all_settings TO pg_monitor WITH INHERIT TRUE",
+            ),
+            (
+                (
+                    "GRANT pg_read_all_stats TO pg_write_all_data WITH ADMIN OPTION;"
+                    "REVOKE pg_read_all_stats FROM pg_monitor;"
+                    "GRANT pg_read_all_stats TO pg_monitor GRANTED BY pg_write_all_data"
+                ),
+                (
+                    "REVOKE pg_read_all_stats FROM pg_monitor GRANTED BY pg_write_all_data;"
+                    "REVOKE pg_read_all_stats FROM pg_write_all_data;"
+                    "GRANT pg_read_all_stats TO pg_monitor"
+                ),
             ),
             # The group may regrant pg_checkpoint. Its own grants are drift too.
             (

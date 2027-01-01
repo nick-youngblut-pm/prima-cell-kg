@@ -112,7 +112,8 @@ contents, service keys or static database passwords in configuration or logs.
   be pinned. Each checked login must then belong to that NOLOGIN
   marker without ADMIN option. Only the administrator gets the four
   additional memberships below. Reject inverse grants, onward memberships,
-  administrative attributes and object dependencies of the marker.
+  administrative attributes and object dependencies of the marker, except
+  the [one approved object](#the-one-object-the-marker-may-own).
   The opt-in checks the administrator's marker grantor and all three
   flags before each role switch. For strict administration and for workloads
   under either policy, the script leaves marker grantor, SET and INHERIT
@@ -255,6 +256,24 @@ until setup runs. Hold on any discrepancy, missing record or inability to
 inspect. Never modify provider roles or infer actual grants from the
 configuration.
 
+#### The one object the marker may own
+
+On the observed instance, `cloudsqliamserviceaccount` owns one relation in
+`cloudsqladmin`, Google's own database. **We cannot say what it is**, because
+Cloud SQL refuses logins to that database. Members inherit the owner's rights,
+so the owner approved a narrow exception that rests on two conditions:
+
+- **The marker has this object or none.** It must be a single relation, owned
+  rather than granted, in a `cloudsqladmin` that belongs to Bootstrap. Any second
+  object, other kind of object, grant or other database is a hold.
+- **Every login is refused by `cloudsqladmin`.** The inventory and both
+  maintenance steps try it as the administrator. The drill tries it as every
+  other planned account. Hold if any login connects or a refusal is unclear.
+
+The checks cannot notice if Google replaces the object with another single
+relation there. The exception covers synthetic data only. Obtain a new owner
+decision before loading any other data.
+
 #### Check the roles first
 
 After the infrastructure owner creates the administrator's IAM database user
@@ -271,7 +290,9 @@ APPROVED=(--approved-digest "$DIGEST" --instance "$CONNECTION_NAME" --evidence "
 It connects to `postgres` as the administrator, changes nothing and lists
 every difference from the assumptions above at once. It checks the server
 version, role attributes, every member of `cloudsqlsuperuser` and the IAM
-marker, both directions of membership with each grantor and flag, marker dependencies, `createrole_self_grant` defaults and overrides,
+marker, both directions of membership with each grantor and flag, what the
+group's three predefined roles belong to, objects tied to the marker, that
+`cloudsqladmin` refuses the administrator, `createrole_self_grant` defaults and overrides,
 existing owner roles or planned databases (even closed ones), and PUBLIC or login rights on
 each database. Workload logins appear only once they exist. Any difference
 is a hold for the owner to resolve. Never edit a provider role or relax the
@@ -494,7 +515,7 @@ isolate the target, revoke bindings and drain sessions before investigating.
    `grant` and before any other record exists, once per target:
 
    ```bash
-   for target in private postgres template1; do
+   for target in private postgres template1 cloudsqladmin; do
      "${LIVE[@]}" drill "$target" "${APPROVED[@]}" || break
    done
    ```
@@ -517,8 +538,7 @@ isolate the target, revoke bindings and drain sessions before investigating.
    failure. It refuses a private database with other records and any release
    except the synthetic fixture. Its operator needs temporary impersonation of
    every planned account. Withdraw that before anyone approves an operational
-   scope. Check `cloudsqladmin`, late receipts and interrupted sessions
-   separately.
+   scope. Check late receipts and interrupted sessions separately.
 
    The designated approver then runs `approve-scope`, `allow-route` and
    `approve-candidate`. Limits cannot exceed the approved plan. The broker

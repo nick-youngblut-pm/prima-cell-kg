@@ -97,6 +97,7 @@ def _cluster(
             root.execute(sql.SQL("CREATE ROLE {} LOGIN").format(role))
             cleanup.callback(root.execute, sql.SQL("DROP ROLE {}").format(role))
             root.execute(sql.SQL("GRANT cloudsqliamserviceaccount TO {}").format(role))
+        dev.provider_database(root, cleanup)
         target = dev._owners(
             root,
             cleanup,
@@ -171,6 +172,20 @@ def test_private_deployment(
         assert run("drill", "private") == 2
         assert run.step("grant", "authority") == 0
         assert run.last()["effective_roles"] == ["app_protected"]
+
+        # Ownership through the marker must not open the provider's database.
+        assert run("drill", "cloudsqladmin") == 0, run.last()["failures"]
+        run.root.execute("GRANT CONNECT ON DATABASE cloudsqladmin TO PUBLIC")
+        assert run("drill", "cloudsqladmin") == 1
+        admin = sql.Identifier(unit.ADMIN)
+        grant = sql.SQL("GRANT CONNECT ON DATABASE postgres TO {}").format(admin)
+        run.root.execute(grant)
+        assert run.step("check-maintenance", "working") == 2
+        assert run.last()["provider_database"] == "connected"
+        run.root.execute("REVOKE CONNECT ON DATABASE cloudsqladmin FROM PUBLIC")
+        assert run.step("check-maintenance", "working") == 0
+        revoke = sql.SQL("REVOKE CONNECT ON DATABASE postgres FROM {}").format(admin)
+        run.root.execute(revoke)
 
         _duties(run, evidence.parent)
 
@@ -499,6 +514,7 @@ def test_inventory_before_creation(settings: Path, pin: Path, creator_dsn: str) 
             ),
         ):
             apply(query, undo)
+        dev.provider_database(root, cleanup)
 
         def found() -> list[str]:
             with closing(psycopg.connect(creator_dsn, user=unit.ADMIN)) as db:
@@ -511,8 +527,8 @@ def test_inventory_before_creation(settings: Path, pin: Path, creator_dsn: str) 
             ("ALTER ROLE cloudsqlsuperuser NOLOGIN REPLICATION", None),
             ("GRANT pg_read_all_data TO cloudsqlsuperuser", None),
             (
-                "GRANT pg_read_all_data TO pg_signal_backend",
-                "REVOKE pg_read_all_data FROM pg_signal_backend",
+                "GRANT pg_read_all_data TO pg_checkpoint, pg_signal_backend",
+                "REVOKE pg_read_all_data FROM pg_checkpoint, pg_signal_backend",
             ),
             (
                 "GRANT cloudsqlsuperuser TO cloudsqlagent WITH SET FALSE, INHERIT FALSE",
@@ -536,6 +552,7 @@ def test_inventory_before_creation(settings: Path, pin: Path, creator_dsn: str) 
             "Role cloudsqlsuperuser: LOGIN",
             "Role cloudsqlsuperuser: REPLICATION",
             "Unexpected membership: pg_read_all_data to cloudsqlsuperuser",
+            "Unexpected membership: pg_read_all_data to pg_checkpoint",
             "Unexpected membership: pg_read_all_data to pg_signal_backend",
             "Unexpected membership: cloudsqlsuperuser to cloudsqlagent",
             "Missing membership: cloudsqlsuperuser to cloudsqlagent",
@@ -547,4 +564,4 @@ def test_inventory_before_creation(settings: Path, pin: Path, creator_dsn: str) 
             "Database private: already exists",
         ):
             assert sum(line.startswith(expected) for line in lines) == 1
-        assert len(lines) == 12
+        assert len(lines) == 13

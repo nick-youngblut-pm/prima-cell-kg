@@ -19,7 +19,7 @@ import psycopg
 import pytest
 from psycopg.conninfo import conninfo_to_dict
 
-from prima_cell_kg import cloudsql, drill, duties, live, release_storage
+from prima_cell_kg import cloudsql, drill, duties, inventory, live, release_storage
 from prima_cell_kg.cloudsql import AccessDenied, Deployment
 from prima_cell_kg.inventory import Inventory, discrepancies
 from prima_cell_kg.provision import Target, plan_digest
@@ -39,6 +39,11 @@ pin = dev.pin
 ADMIN = f"test-admin@{dev.PROJECT}.iam"
 READER = f"test-reader@{dev.PROJECT}.iam"
 MARKER = "cloudsqliamserviceaccount"
+OBJECT = ("cloudsqladmin", 10, "pg_class", "o")
+CLOSED = psycopg.OperationalError(
+    'FATAL: pg_hba.conf rejects connection for host "[local]", user "test", '
+    'database "cloudsqladmin", no encryption'
+)
 OPERATOR = "one@example.org"
 
 
@@ -117,6 +122,8 @@ def test_one_step_per_call(
         assert identified["event"] == "identified"
         assert identified["operator"] == OPERATOR
         sessions.append((duty, database, autocommit))
+        if database == "cloudsqladmin":
+            raise CLOSED
         yield object()
 
     monkeypatch.setattr(Deployment, "session", session)
@@ -131,7 +138,11 @@ def test_one_step_per_call(
     assert run(settings, pin, evidence, *args) == 0
     expected, database = STEPS[step]
     assert calls == [expected]
-    assert sessions == [("administrator", database, step == "create")]
+    attempts = [("administrator", "cloudsqladmin", False)]
+    assert sessions == [
+        ("administrator", database, step == "create"),
+        *(attempts if database == "postgres" else []),
+    ]
     started, _, finished = records(evidence)[-1]
     assert (started["step"], started["tier"]) == (step, "working")
     assert finished["event"] == "finished" and finished["login"] == ADMIN
@@ -226,7 +237,7 @@ def _inventory() -> Inventory:
             (MARKER, ADMIN, 10, False, True, True),
             (MARKER, READER, 10, False, True, True),
         ],
-        0,
+        [OBJECT],
         [
             ("cloudsqladmin", "provider", "PUBLIC", "CONNECT"),
             ("postgres", "cloudsqlsuperuser", "cloudsqlsuperuser", "CREATE"),
@@ -269,7 +280,7 @@ def test_inventory_reports_everything(settings: Path, pin: Path) -> None:
             ("cloudsqlsuperuser", "postgres", 11, False, True, True),
             ("pg_read_all_data", "cloudsqlsuperuser", 10, False, True, True),
         ],
-        marker_dependencies=2,
+        marker_objects=[OBJECT, OBJECT],
         databases=[
             ("postgres", "cloudsqlsuperuser", "PUBLIC", "TEMPORARY"),
             ("private", ADMIN, None, None),
@@ -292,13 +303,76 @@ def test_inventory_reports_everything(settings: Path, pin: Path) -> None:
         "Unexpected membership: cloudsqlsuperuser to postgres by OID 11",
         "Missing membership: cloudsqlsuperuser to postgres by OID 10",
         f"Missing membership: {MARKER} to {ADMIN}",
-        f"Role {MARKER}: 2 object dependencies",
+        f"Role {MARKER}: unexpected objects",
         "Database private: already exists",
         "Database private: owned by",
         "Database postgres: TEMPORARY granted to PUBLIC",
     ):
         assert sum(line.startswith(expected) for line in found) == 1, expected
     assert len(found) == 19
+    assert discrepancies(replace(good, marker_objects=[]), config, workloads) == []
+    for index, value in enumerate(("other", 11, "pg_proc", "a")):
+        odd = (*OBJECT[:index], value, *OBJECT[index + 1 :])
+        found = discrepancies(replace(good, marker_objects=[odd]), config, workloads)
+        assert len(found) == 1 and found[0].startswith(f"Role {MARKER}: unexpected")
+
+
+@pytest.mark.parametrize("refused", [True, False])
+def test_setup_needs_provider_refusal(
+    settings: Path,
+    pin: Path,
+    evidence: Path,
+    refused: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The administrator owns the provider's object too, so it must be shut out."""
+    dev.opt_in(pin)
+    created = []
+
+    @contextmanager
+    def session(
+        self: Deployment, duty: str, database: str, *, autocommit: bool = False
+    ) -> Iterator[object]:
+        if refused and database == "cloudsqladmin":
+            raise CLOSED
+        yield object()
+
+    monkeypatch.setattr(Deployment, "session", session)
+    monkeypatch.setattr(Target, "create_empty", lambda *args: created.append(1))
+    monkeypatch.setattr(inventory, "observe", lambda *args: _inventory())
+    create = ("provision", "create", "--tier", "working")
+    assert run(settings, pin, evidence, *create) == (0 if refused else 2)
+    assert created == ([1] if refused else [])
+    last = records(evidence)[-1][-1]
+    assert last["provider_database"] == ("denied" if refused else "connected")
+    assert run(settings, pin, evidence, "inventory") == (0 if refused else 1)
+    last = records(evidence)[-1][-1]
+    assert last["discrepancies"] == (
+        []
+        if refused
+        else ["Database cloudsqladmin: expected administrator denied, found connected"]
+    )
+
+
+def test_drill_covers_the_provider_database(settings: Path, pin: Path) -> None:
+    plan = dev.plan(settings, pin)
+    workloads = plan["service_accounts"].keys() - {"administrator"}
+
+    def drilled(admitted: str | None) -> set[str]:
+        @contextmanager
+        def connect(duty: str, database: str) -> Iterator[Any]:
+            assert database == "cloudsqladmin"
+            if duty != admitted:
+                raise CLOSED
+            yield None
+
+        report = drill.Report(lambda scope: None)
+        drill.run(connect, plan, "cloudsqladmin", report)
+        assert {check.identity for check in report.checks} == workloads
+        return {check.identity for check in report.checks if not check.passed}
+
+    assert drilled(None) == set()
+    assert drilled("reader") == {"reader"}
 
 
 def test_receipt_authentication() -> None:
@@ -454,14 +528,14 @@ def test_signal_still_holds_the_scope(
 
 
 def test_refusal_needs_explicit_evidence() -> None:
-    def outcome(duty: str, error: Exception | None) -> str:
+    def outcome(duty: str, error: Exception | None, database: str = "private") -> str:
         @contextmanager
         def connect(duty: str, database: str) -> Iterator[Any]:
             if error:
                 raise error
             yield None
 
-        return drill._refusal(connect, duty, "private")
+        return drill._refusal(connect, duty, database)
 
     denied = psycopg.OperationalError('FATAL: permission denied for database "x"')
     login = psycopg.OperationalError(
@@ -479,7 +553,15 @@ def test_refusal_needs_explicit_evidence() -> None:
             assert outcome(duty, error).startswith("inconclusive")
     for refusal in (login, AccessDenied()):
         assert outcome("worker", refusal) == "denied"
-        assert outcome("reader", refusal) == "inconclusive"
+        for duty in ("reader", "administrator"):
+            assert outcome(duty, refusal) == "inconclusive"
+    # Only the provider's own database is closed before authentication.
+    for duty in ("reader", "producer", "administrator"):
+        assert outcome(duty, CLOSED, "cloudsqladmin") == "denied"
+        assert outcome(duty, CLOSED) == "inconclusive"
+        ours = psycopg.OperationalError(str(CLOSED).replace("cloudsqladmin", "private"))
+        assert outcome(duty, ours) == "inconclusive"
+        assert outcome(duty, ours, "cloudsqladmin") == "inconclusive"
 
 
 def test_release_pins_and_denials() -> None:

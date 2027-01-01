@@ -14,6 +14,8 @@ from prima_cell_kg.provision import (
     PROVIDER_GROUP,
     PROVIDER_MEMBERSHIPS,
     ROLE_ATTRIBUTES,
+    marker_allowed,
+    marker_objects,
 )
 from prima_cell_kg.schema import Database
 
@@ -29,7 +31,8 @@ class Inventory:
     roles: list[tuple[Any, ...]]
     # Role, member, grantor OID, ADMIN, SET, INHERIT
     memberships: list[tuple[Any, ...]]
-    marker_dependencies: int
+    # Database, its owner's OID, catalog, dependency type
+    marker_objects: list[tuple[Any, ...]]
     # Database, owner, grantee, privilege
     databases: list[tuple[Any, ...]]
 
@@ -75,13 +78,7 @@ def observe(db: Database, config: dict[str, Any], workloads: list[str]) -> Inven
                ORDER BY 1, 2, 3""",
             ([_CREATOR, PROVIDER_GROUP, marker, *logins], list(PROVIDER_GRANTED)),
         ).fetchall()
-        dependencies = db.execute(
-            """SELECT count(*) FROM pg_shdepend
-               WHERE refclassid='pg_authid'::regclass
-                 AND refobjid=(SELECT oid FROM pg_roles WHERE rolname=%s)
-                 AND classid<>'pg_auth_members'::regclass""",
-            (marker,),
-        ).fetchone()
+        objects = marker_objects(db, marker)
         databases = db.execute(
             """SELECT d.datname, pg_get_userbyid(d.datdba),
                       CASE a.grantee WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,
@@ -91,14 +88,14 @@ def observe(db: Database, config: dict[str, Any], workloads: list[str]) -> Inven
                WHERE d.datallowconn OR d.datname=ANY(%s) ORDER BY 1, 3, 4""",
             (list(config["databases"].values()),),
         ).fetchall()
-    assert setting is not None and dependencies is not None
+    assert setting is not None
     return Inventory(
         db.info.server_version,
         None if setting[0] is None else str(setting[0]),
         overrides,
         roles,
         memberships,
-        int(str(dependencies[0])),
+        objects,
         databases,
     )
 
@@ -168,8 +165,8 @@ def discrepancies(
         "Unexpected membership: " + _membership(x) for x in sorted(actual - members)
     ]
     found += ["Missing membership: " + _membership(x) for x in sorted(members - actual)]
-    if seen.marker_dependencies:
-        found.append(f"Role {marker}: {seen.marker_dependencies} object dependencies")
+    if not marker_allowed(seen.marker_objects):
+        found.append(f"Role {marker}: unexpected objects {seen.marker_objects}")
 
     planned, logins = config["databases"].values(), _logins(config, workloads)
     owners = {row[0]: row[1] for row in seen.databases}
