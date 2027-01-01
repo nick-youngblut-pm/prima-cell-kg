@@ -34,6 +34,29 @@ def _require_idle(db: Database) -> None:
 # PostgreSQL 16 BOOTSTRAP_SUPERUSERID, independent of the initdb username.
 _BOOTSTRAP = 10
 
+ROLE_ATTRIBUTES = (
+    "LOGIN",
+    "SUPERUSER",
+    "CREATEDB",
+    "CREATEROLE",
+    "REPLICATION",
+    "BYPASSRLS",
+)
+# Cloud SQL's managed administrator group, observed on PostgreSQL 16. Hold on any
+# other attribute or membership, extra or missing. Never modify the group.
+PROVIDER_GROUP = "cloudsqlsuperuser"
+PROVIDER_ATTRIBUTES = frozenset({"LOGIN", "CREATEDB", "CREATEROLE"})
+# Role, member, grantor OID, ADMIN, SET, INHERIT
+PROVIDER_MEMBERSHIPS = (
+    (PROVIDER_GROUP, "cloudsqlagent", _BOOTSTRAP, False, True, True),
+    (PROVIDER_GROUP, "cloudsqlimportexport", _BOOTSTRAP, False, True, True),
+    (PROVIDER_GROUP, "cloudsqllogical", _BOOTSTRAP, False, True, True),
+    (PROVIDER_GROUP, "postgres", _BOOTSTRAP, False, True, True),
+    ("pg_checkpoint", PROVIDER_GROUP, _BOOTSTRAP, True, True, True),
+    ("pg_monitor", PROVIDER_GROUP, _BOOTSTRAP, False, True, True),
+    ("pg_signal_backend", PROVIDER_GROUP, _BOOTSTRAP, False, True, True),
+)
+
 
 @dataclass(frozen=True)
 class VerifiedPostgres:
@@ -440,19 +463,32 @@ def _verify_creator(
         raise PermissionError("Unexpected administrator or owner identity")
     row = db.execute(
         """SELECT creator.oid, bootstrap.rolname
-           FROM pg_roles creator, pg_roles bootstrap, pg_roles provider
+           FROM pg_roles creator, pg_roles bootstrap
            WHERE creator.rolname='postgres' AND creator.oid<>bootstrap.oid
              AND creator.rolcanlogin AND creator.rolcreatedb AND creator.rolcreaterole
              AND NOT (creator.rolsuper OR creator.rolreplication OR creator.rolbypassrls)
-             AND bootstrap.oid=%s AND bootstrap.rolsuper
-             AND provider.rolname='cloudsqlsuperuser'
-             AND NOT (provider.rolcanlogin OR provider.rolsuper OR provider.rolreplication
-                      OR provider.rolbypassrls OR provider.rolcreatedb OR provider.rolcreaterole)
-             AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=provider.oid)""",
+             AND bootstrap.oid=%s AND bootstrap.rolsuper""",
         (_BOOTSTRAP,),
     ).fetchone()
     if row != (evidence.postgres_oid, evidence.bootstrap_name):
         raise PermissionError("Unexpected postgres creator or bootstrap identity")
+    attributes = db.execute(
+        """SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication,
+                  rolbypassrls
+           FROM pg_roles WHERE rolname=%s""",
+        (PROVIDER_GROUP,),
+    ).fetchone()
+    if attributes != tuple(name in PROVIDER_ATTRIBUTES for name in ROLE_ATTRIBUTES):
+        raise PermissionError("Unexpected provider group attributes")
+    memberships = db.execute(
+        """SELECT g.rolname, r.rolname, m.grantor, m.admin_option, m.set_option, m.inherit_option
+           FROM pg_auth_members m JOIN pg_roles g ON m.roleid=g.oid
+           JOIN pg_roles r ON m.member=r.oid JOIN pg_roles provider ON provider.rolname=%s
+           WHERE provider.oid IN (m.roleid, m.member, m.grantor)""",
+        (PROVIDER_GROUP,),
+    ).fetchall()
+    if sorted(memberships) != sorted(PROVIDER_MEMBERSHIPS):
+        raise PermissionError("Unexpected provider group membership")
 
 
 def _administration(
@@ -502,7 +538,7 @@ def _administration(
         )
         expected.extend(
             [
-                ("cloudsqlsuperuser", "postgres", _BOOTSTRAP, False, True, True),
+                (PROVIDER_GROUP, "postgres", _BOOTSTRAP, False, True, True),
                 (config["iam_marker"], login, _BOOTSTRAP, False, True, True),
             ]
         )

@@ -207,13 +207,19 @@ def _inventory() -> Inventory:
         [
             ("provider", 10, True, True, True, True, True, True),
             ("postgres", 20, True, False, True, True, False, False),
-            ("cloudsqlsuperuser", 21, *group),
+            ("cloudsqlsuperuser", 21, True, False, True, True, False, False),
             (MARKER, 22, *group),
             (ADMIN, 23, *plain),
             (READER, 24, *plain),
         ],
         [
+            ("cloudsqlsuperuser", "cloudsqlagent", 10, False, True, True),
+            ("cloudsqlsuperuser", "cloudsqlimportexport", 10, False, True, True),
+            ("cloudsqlsuperuser", "cloudsqllogical", 10, False, True, True),
             ("cloudsqlsuperuser", "postgres", 10, False, True, True),
+            ("pg_checkpoint", "cloudsqlsuperuser", 10, True, True, True),
+            ("pg_monitor", "cloudsqlsuperuser", 10, False, True, True),
+            ("pg_signal_backend", "cloudsqlsuperuser", 10, False, True, True),
             (MARKER, ADMIN, 10, False, True, True),
             (MARKER, READER, 10, False, True, True),
         ],
@@ -244,13 +250,18 @@ def test_inventory_reports_everything(settings: Path, pin: Path) -> None:
         roles=[
             ("provider", 10, True, False, True, True, True, True),
             ("postgres", 20, True, False, True, True, False, False),
-            ("cloudsqlsuperuser", 21, False, False, True, True, False, False),
+            ("cloudsqlsuperuser", 21, False, False, True, True, True, False),
             (ADMIN, 23, True, False, False, True, False, False),
             ("app_working", 25, False, False, False, False, False, False),
         ],
         memberships=[
+            *(
+                row
+                for row in good.memberships
+                if "cloudsqlsuperuser" in row[:2] and row[1] != "postgres"
+            ),
             ("cloudsqlsuperuser", "postgres", 11, False, True, True),
-            ("pg_monitor", "cloudsqlsuperuser", 10, False, True, True),
+            ("pg_read_all_data", "cloudsqlsuperuser", 10, False, True, True),
         ],
         marker_dependencies=2,
         databases=[
@@ -264,12 +275,12 @@ def test_inventory_reports_everything(settings: Path, pin: Path) -> None:
         "createrole_self_grant: expected empty",
         "createrole_self_grant override: postgres",
         "Bootstrap: expected a superuser",
-        "Role cloudsqlsuperuser: CREATEDB is True",
-        "Role cloudsqlsuperuser: CREATEROLE is True",
+        "Role cloudsqlsuperuser: LOGIN is False",
+        "Role cloudsqlsuperuser: REPLICATION is True",
         f"Role {MARKER}: missing",
         f"Role {ADMIN}: CREATEROLE is True",
         "Role app_working: owner role already exists",
-        "Unexpected membership: pg_monitor to cloudsqlsuperuser",
+        "Unexpected membership: pg_read_all_data to cloudsqlsuperuser",
         "Unexpected membership: cloudsqlsuperuser to postgres by OID 11",
         "Missing membership: cloudsqlsuperuser to postgres by OID 10",
         f"Missing membership: {MARKER} to {ADMIN}",

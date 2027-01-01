@@ -477,15 +477,13 @@ def test_inventory_before_creation(settings: Path, pin: Path, creator_dsn: str) 
                 cleanup.callback(root.execute, sql.SQL(undo).format(**names))
 
         for query, undo in (
-            ("CREATE ROLE cloudsqlsuperuser", "DROP ROLE cloudsqlsuperuser"),
-            ("CREATE ROLE postgres LOGIN CREATEDB CREATEROLE", "DROP ROLE postgres"),
+            *dev.PROVIDER,
             (
                 "CREATE ROLE cloudsqliamserviceaccount",
                 "DROP ROLE cloudsqliamserviceaccount",
             ),
             ("CREATE ROLE {admin} LOGIN", "DROP ROLE {admin}"),
             ("CREATE ROLE {reader} LOGIN", "DROP ROLE {reader}"),
-            ("GRANT cloudsqlsuperuser TO postgres", None),
             ("GRANT cloudsqliamserviceaccount TO {admin}, {reader}", None),
             (
                 "REVOKE ALL ON DATABASE postgres FROM PUBLIC",
@@ -510,8 +508,8 @@ def test_inventory_before_creation(settings: Path, pin: Path, creator_dsn: str) 
 
         assert found() == []
         for query, undo in (
-            ("ALTER ROLE cloudsqlsuperuser CREATEDB CREATEROLE", None),
-            ("GRANT pg_monitor TO cloudsqlsuperuser", None),
+            ("ALTER ROLE cloudsqlsuperuser NOLOGIN REPLICATION", None),
+            ("GRANT pg_read_all_data TO cloudsqlsuperuser", None),
             ("ALTER ROLE postgres SET createrole_self_grant='set'", None),
             ("CREATE ROLE app_working", "DROP ROLE app_working"),
             ("GRANT TEMP ON DATABASE postgres TO PUBLIC", None),
@@ -527,9 +525,9 @@ def test_inventory_before_creation(settings: Path, pin: Path, creator_dsn: str) 
             apply(query, undo)
         lines = found()
         for expected in (
-            "Role cloudsqlsuperuser: CREATEDB",
-            "Role cloudsqlsuperuser: CREATEROLE",
-            "Unexpected membership: pg_monitor to cloudsqlsuperuser",
+            "Role cloudsqlsuperuser: LOGIN",
+            "Role cloudsqlsuperuser: REPLICATION",
+            "Unexpected membership: pg_read_all_data to cloudsqlsuperuser",
             "createrole_self_grant override: postgres",
             "Role app_working: owner role already exists",
             "Database postgres: TEMPORARY granted to PUBLIC",
