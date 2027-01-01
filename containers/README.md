@@ -81,6 +81,10 @@ No cluster is approved. Keep the route closed in four places:
 - Delete `[slurm]` from the private copy of
   [live.example.toml](live.example.toml). The tool then refuses every Slurm run.
 - Set the shared and per-run Slurm limits to one CPU-second and no GPU-seconds.
+  The ledger still needs a source for the route. Use `slurm-disabled` as its
+  `source_id` and the same `max_age_seconds` as Batch, because the shortest age
+  limits every route. In each meters file, the infrastructure owner confirms
+  under `[routes.slurm]` that no cluster can be reached.
 - Delete `worker_region` and the `worker` and `converter` accounts from the
   [development settings](../development/environment.example.toml). Create
   neither account.
@@ -198,8 +202,14 @@ $live --run-id "$RUN" scope          # opens no session, prints what the owner a
 $live --run-id "$RUN" start          # creates the checkpoint, reserves the session
 $live --run-id "$RUN" submit probe   # reconciles first, submits at most once
 $live --run-id "$RUN" inspect        # reconnects after any interruption
-$live --run-id "$RUN" settle probe ...  # prints the accountant's receipt arguments
+$live --run-id "$RUN" settle probe \
+  --usage-usd-micros "$USAGE" --billed-usd-micros "$BILLED" \
+  --receipt-id "$RECEIPT" --observed-at "$OBSERVED"
 ```
+
+The last command prints the accountant's receipt arguments. Give both amounts
+in millionths of a USD. `$OBSERVED` is when the billing
+source was read, in Unix seconds. Batch settlement needs all four values.
 
 Every action takes the lease, does one thing and returns the lease. A session
 that died keeps it for at most `lease_seconds`. Any `Hold` means stop and
@@ -255,6 +265,7 @@ No case below assumes that a job did not run.
 | --- | --- |
 | The ledger refused a reservation | Fix the printed reason. `inspect` clears the unused attempt after the ledger and the backend both show nothing. |
 | Batch refused the request or never answered | Wait at least 15 minutes and `inspect`. If the job is absent, the accountant looks for its creation in the audit log twice, a few minutes apart, because entries can arrive late. Only if both checks find none, the accountant settles it as cancelled with zero use. `inspect` then accepts it. |
+| The job succeeded but `inspect` reports incomplete evidence | Log lines can arrive late. Wait a few minutes and `inspect` again, which never submits. If a line is still missing or any line is repeated, keep the hold. The accountant settles from billing records, outside this tool. |
 | Someone cancelled a job | `inspect`, then `settle`. A job that never started settles as cancelled. One that started counts as failed and settles with its real usage. |
 | Someone deleted a Batch job | Permanent hold. The accountant settles from billing records, outside this tool. Never delete a job before settlement. |
 | The process died during `inspect` | `inspect` again after the lease expires. This never submits. If an attempt then shows as failed or cancelled, the hold stays and that work needs a new scope. `settle` still works. |

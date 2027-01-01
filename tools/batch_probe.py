@@ -38,8 +38,9 @@ _VOLUME = "/tmp/probe:/work:rw"
 # command as that user, in separate containers without a network.
 _PREPARE = (
     "import os, sys; "
-    "sys.exit('volume in use') if os.listdir('/work') "
-    "else os.chown('/work', 65532, 65532)"
+    "os.listdir('/work') and sys.exit('volume in use'); "
+    "os.chmod('/work', 0o700); "
+    "os.chown('/work', 65532, 65532)"
 )
 _PHASES = sorted(("checkpoint written", _RESULT.decode()))
 _STATES = {

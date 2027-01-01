@@ -139,6 +139,6 @@ The provider adapter and durable broker are tested with fakes only. Under
 separate approval, demonstrate one submission,
 end the initiating session, then recover by run ID in a fresh invocation
 without chat history or access to other repositories. Retain private audit
-evidence of identity, one submission, output parity and final charges.
+evidence of identity, one submission, both probe phases and final charges.
 Share only sanitized conclusions. The offline rehearsal cannot pass this
 gate or authorize production.

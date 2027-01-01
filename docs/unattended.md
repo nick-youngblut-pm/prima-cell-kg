@@ -12,15 +12,15 @@ passing [synthetic calibration](calibration.md).
 revision, Batch target, concurrent job cap and attempts per work item
 (including the first) from a verified [development plan](../development/README.md).
 The independent operator pins the objective, inputs, software and
-[image and conversion record](../containers/README.md),
+[image record](../containers/README.md),
 each operation's data class, destination, exact request digest, maximum
 charge, billable duration and attempts. The optional publication scope
 identifies the export task, release, audience, purpose and expected catalog
 generation. Omitting it disables requests.
 
 1. Compute `Schedule.scope_id` from the configuration. The second version
-   of this identifier covers the full image and both conversion digests.
-   Model-only sessions can omit the conversion.
+   of this identifier covers the full image and any conversion digests.
+   Only Slurm work needs the conversion. Model-only sessions can omit the image.
    Require fresh approval for an older schedule. Derive the policy
    version using that scope ID if needed. The independent approver records
    **both** in the [protected ledger](authority.md), with an expiry and
@@ -67,8 +67,8 @@ generation. Omitting it disables requests.
    charge. Supply a trusted local inspector with precollected records.
    The fixture calls `tools.batch_handoff.inspect` on the saved identity,
    matches and job output. Recovery and subsequent work hold on
-   conflicting identity or execution evidence, missing logs or failed
-   output parity. The probe allows one submission. Even after a
+   conflicting identity or execution evidence, or a missing,
+   repeated or failed probe phase. The probe allows one submission. Even after a
    zero-liability receipt, Batch
    cancellation requires independent evidence of nonexecution for the
    exact saved job and no conflicting observations. Only failed or cancelled Slurm

@@ -222,7 +222,7 @@ def approved(config: Config, project: str, run_id: str) -> Approved:
     if file.run_id != run_id or (file.slurm is None) == (file.batch is None):
         raise Hold("invalid run configuration")
     site = config.slurm
-    if file.slurm is not None and site is None:
+    if file.slurm is not None and (site is None or plan["worker_region"] is None):
         raise Hold("no approved Slurm site")
     if (file.recipe is None, file.squashfs is None) != (file.slurm is None,) * 2:
         raise Hold("a conversion record belongs to Slurm runs only")

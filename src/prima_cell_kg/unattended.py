@@ -335,7 +335,7 @@ class BatchInspector(Protocol):
         ...
 
     def __call__(self, attempt: Attempt) -> tuple[str, str | None]:
-        """Check parity or verified nonexecution. Raise ValueError on uncertainty."""
+        """Check both phases or verified nonexecution. Raise ValueError on uncertainty."""
         ...
 
 

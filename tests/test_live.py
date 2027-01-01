@@ -250,7 +250,14 @@ def rehearse_batch(world: World, approve: Approve, apply: Apply) -> None:
     world.service.lose_ack = False
     assert world.execute("cloud", "inspect")["attempts"][0]["state"] == "pending"
     world.service.finish()
-    world.execute("cloud", "inspect")
+    # The second log line arrives late. A repeated inspection completes the job.
+    output = world.service.output
+    world.service.output = output[:1]
+    with pytest.raises(Hold, match="incomplete job evidence"):
+        world.execute("cloud", "inspect")
+    world.service.output = output
+    (attempt,) = world.execute("cloud", "inspect")["attempts"]
+    assert attempt["state"] == "succeeded"
     with pytest.raises(Hold, match="billing"):
         world.execute("cloud", "settle", "probe")
     bill = ["--usage-usd-micros", "315", "--receipt-id", "bill-1"]
@@ -436,6 +443,16 @@ def test_slurm_needs_an_approved_site(local: Local, settings: Path) -> None:
     )
     with pytest.raises(Hold, match="no approved Slurm site"):
         world.execute("run", "submit", "write")
+    assert not world.cluster.rows
+
+
+def test_slurm_needs_planned_cluster_accounts(local: Local, settings: Path) -> None:
+    """A leftover site section cannot enable Slurm without an approved plan."""
+    world = started(local)
+    fields = ("worker_region = ", "worker = ", "converter = ")
+    settings.write_text(without(settings.read_text(), *fields))
+    with pytest.raises(Hold, match="no approved Slurm site"):
+        world.execute("run", "scope")
     assert not world.cluster.rows
 
 

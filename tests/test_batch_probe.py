@@ -303,7 +303,9 @@ def test_both_phases_on_one_volume(tmp_path: Path, env: Env) -> None:
         "from pathlib import Path; from containers.probe import probe; "
         f"print('prima_cell_kg', '3.2.1', probe(Path({str(volume)!r})))"
     )
+    volume.chmod(0o755)
     assert run(command).returncode == 0
+    assert volume.stat().st_mode & 0o777 == 0o700
     lines = [run(phase).stdout.strip(), run(phase).stdout.strip()]
     assert lines == [FIRST, LINE]
     # A volume that is not fresh stops the job before either phase.
