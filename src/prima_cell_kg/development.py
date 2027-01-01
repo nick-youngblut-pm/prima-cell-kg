@@ -144,11 +144,9 @@ def development_plan(
         "batch_subnetwork",
         "batch_machine_type",
         "instance",
-        "staging_bucket",
-        "staging_prefix",
+        "dev_bucket",
         "release_prefix",
         "release_bucket",
-        "checkpoint_bucket",
         "registry",
         "image",
         "managed_credential_name",
@@ -175,8 +173,8 @@ def development_plan(
         _limit(config[key])
     if config["retention_seconds"] > 3_155_760_000:
         raise ValueError("Retention exceeds storage limit")
-    buckets = ("staging_bucket", "release_bucket", "checkpoint_bucket")
-    if len({config[key] for key in buckets}) != len(buckets):
+    # Retention covers a whole bucket and would block checkpoint updates.
+    if config["dev_bucket"] == config["release_bucket"]:
         raise ValueError("Separate buckets required")
     databases = _distinct(
         config["databases"], {"private", *_READERS}, r"[a-z][a-z0-9_]{0,62}"
@@ -283,11 +281,19 @@ def development_plan(
         "storage": {
             "uniform_bucket_level_access": True,
             "public_access_prevention": "enforced",
-            "staging": {
-                "bucket": config["staging_bucket"],
-                "object_prefix": config["staging_prefix"] + "/",
-                "create": "worker" if external else None,
-                "get": ["ingestion", "publisher"],
+            # Working files. Each prefix has its own readers and writers.
+            "dev": {
+                "bucket": config["dev_bucket"],
+                "build_source": {
+                    "object_prefix": "build-source/",
+                    "get": ["image_publisher"],
+                },
+                # The broker is the only client.
+                "checkpoint": {
+                    "object_prefix": "checkpoints/",
+                    "create": "broker",
+                    "get": ["broker"],
+                },
             },
             "release": {
                 "bucket": config["release_bucket"],
@@ -297,13 +303,6 @@ def development_plan(
                 "if_generation_match": 0,
                 "retention_seconds": config["retention_seconds"],
                 "retention_lock": "pending separate approval",
-            },
-            # The broker is the only client.
-            "checkpoint": {
-                "bucket": config["checkpoint_bucket"],
-                "object_prefix": "checkpoints/",
-                "create": "broker",
-                "get": ["broker"],
             },
         },
         "max_parallel_jobs": config["max_parallel_jobs"],

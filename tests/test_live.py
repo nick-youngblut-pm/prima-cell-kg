@@ -172,7 +172,7 @@ def build(
     def open_bucket(
         name: str, *, credentials: object, project: str, project_number: int
     ) -> Bucket:
-        assert (name, project) == ("test-checkpoint-bucket", PROJECT)
+        assert (name, project) == ("test-dev-bucket", PROJECT)
         assert project_number == 42 and credentials == broker
         return bucket
 

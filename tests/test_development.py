@@ -6,7 +6,8 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import psycopg
@@ -14,6 +15,8 @@ import pytest
 from psycopg import sql
 
 from prima_cell_kg import export
+from prima_cell_kg.checkpoint import Run
+from prima_cell_kg.checkpoint_storage import Journal
 from prima_cell_kg.consensus import build_consensus
 from prima_cell_kg.development import development_plan
 from prima_cell_kg.export import export_release
@@ -28,6 +31,7 @@ from prima_cell_kg.provision import (
 from prima_cell_kg.schema import Database, verify_revision
 from prima_cell_kg.schema import Target as History
 from tests import test_export
+from tests.test_checkpoint_storage import Bucket
 from tools.batch_handoff import plan_probe
 
 empty_db = test_export.empty_db
@@ -202,11 +206,17 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert result["storage"] == {
         "uniform_bucket_level_access": True,
         "public_access_prevention": "enforced",
-        "staging": {
-            "bucket": "test-staging-bucket",
-            "object_prefix": "test-staging-prefix/",
-            "create": "worker",
-            "get": ["ingestion", "publisher"],
+        "dev": {
+            "bucket": "test-dev-bucket",
+            "build_source": {
+                "object_prefix": "build-source/",
+                "get": ["image_publisher"],
+            },
+            "checkpoint": {
+                "object_prefix": "checkpoints/",
+                "create": "broker",
+                "get": ["broker"],
+            },
         },
         "release": {
             "bucket": "test-release-bucket",
@@ -216,12 +226,6 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
             "if_generation_match": 0,
             "retention_seconds": 10,
             "retention_lock": "pending separate approval",
-        },
-        "checkpoint": {
-            "bucket": "test-checkpoint-bucket",
-            "object_prefix": "checkpoints/",
-            "create": "broker",
-            "get": ["broker"],
         },
     }
     for channel, unit in (
@@ -249,7 +253,6 @@ def test_external_cluster_is_optional(settings: Path, pin: Path) -> None:
     assert not {"worker", "converter"} & result["service_accounts"].keys()
     assert result["worker_region"] is None
     assert result["gar"]["readers"] == ["batch_pull"]
-    assert result["storage"]["staging"]["create"] is None
     # Leaving out only some of them is a mistake, not a smaller plan.
     for name in names:
         settings.write_text(
@@ -259,13 +262,19 @@ def test_external_cluster_is_optional(settings: Path, pin: Path) -> None:
             plan(settings, pin)
 
 
-@pytest.mark.parametrize("tier", ["staging", "release"])
-def test_object_scope(settings: Path, pin: Path, tier: str) -> None:
-    rule = plan(settings, pin)["storage"][tier]
-    prefix = rule["object_prefix"]
-    assert f"test-{tier}-prefix/file".startswith(prefix)
-    assert not f"test-{tier}-prefix-other/file".startswith(prefix)
+def test_object_scope(settings: Path, pin: Path) -> None:
+    storage = plan(settings, pin)["storage"]
+    prefix = storage["release"]["object_prefix"]
+    assert "test-release-prefix/file".startswith(prefix)
+    assert not "test-release-prefix-other/file".startswith(prefix)
     assert not "other/file".startswith(prefix)
+    # The image publisher must not reach the checkpoints in the same bucket.
+    source, checkpoint = (
+        storage["dev"][key]["object_prefix"] for key in ("build_source", "checkpoint")
+    )
+    assert not source.startswith(checkpoint) and not checkpoint.startswith(source)
+    journal = Journal(Bucket(), cast(Run, SimpleNamespace(run_id="run")))
+    assert journal.name.startswith(checkpoint)
 
 
 def test_billing_tolerance_comes_only_from_the_owner(settings: Path, pin: Path) -> None:
@@ -332,7 +341,7 @@ def test_no_plan_on_mismatch(
         ('"test-converter"', '"test-image-publisher"'),
         ('"test-batch-pull"', '"test-image-publisher"'),
         ('"test-sibling-reader"', '"test-reader"'),
-        ('"test-release-bucket"', '"test-staging-bucket"'),
+        ('"test-release-bucket"', '"test-dev-bucket"'),
         ('"sibling"', '"snapshot"'),
         ('"private"', '"snapshot"'),
         ('private = "private"', 'working = "working"\nauthority = "authority"'),
@@ -345,7 +354,7 @@ def test_no_plan_on_mismatch(
         ('"snapshot"', '"a/b"'),
         ('"test-instance"', '"other-project:region:instance"'),
         ('"test-release-prefix"', '""'),
-        ('"test-staging-prefix"', '"../other"'),
+        ('"test-dev-bucket"', '"../other"'),
         ('"test-release-prefix"', '"*"'),
         ("retention_seconds = 10", "retention_seconds = 3155760001"),
         ("gpu_seconds = 10", "gpu_seconds = -1"),

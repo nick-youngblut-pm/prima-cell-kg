@@ -277,10 +277,10 @@ Grant each on the named resource, not on the project, where possible.
 | Identity | Permission | Needed by |
 | --- | --- | --- |
 | Operator | Token creator on `batch_pull` and `broker` | `resolve`, all live commands |
-| Operator | Cloud Build editor, account user on `image_publisher`, bucket metadata read on the staging bucket, object create under `build-source/` | `build` |
+| Operator | Cloud Build editor, account user on `image_publisher`, bucket metadata read on the dev bucket, object create under `build-source/` | `build` |
 | Operator | IAP tunnel user and OS Login on the tunnel VM, instance read | Database route |
-| `image_publisher` | Writer on the image repository, object read under `build-source/` in the staging bucket, log writer | `build` |
-| `broker` | Bucket metadata read and object read, create and delete on the checkpoint bucket. Replacing an object needs delete | All live commands except `scope` |
+| `image_publisher` | Writer on the image repository, object read under `build-source/` in the dev bucket, log writer | `build` |
+| `broker` | Bucket metadata read on the dev bucket, and object read, create and delete under its `checkpoints/`. Replacing an object needs delete | All live commands except `scope` |
 | `broker` | Cloud SQL client and instance user, database login enrolled by the [database script](../development/README.md) | All live commands except `scope` |
 | `broker` | Service usage consumer on the project | Every Google API call |
 | `broker` | Batch job editor, account user on `batch_pull`, log viewer | `submit probe`, `inspect`, `settle probe` |
@@ -289,10 +289,10 @@ Grant each on the named resource, not on the project, where possible.
 
 The owner enables the Artifact Registry, Batch, Cloud Build, Cloud SQL Admin,
 Compute Engine, IAM Credentials, IAP, Logging and Storage APIs. The tools never
-enable a service. The run needs two private buckets, for staging and for
-checkpoints. The staging bucket must exist before `build`. Otherwise `gcloud`
-may create it without the planned access settings. `build` uploads its source to `build-source/` in the staging bucket,
-never to the project's shared Cloud Build bucket. Workers may not use that prefix.
+enable a service. The run needs only the private dev bucket, which must exist
+before `build`. Otherwise `gcloud` may create it without the planned access
+settings. `build` uploads its source to `build-source/` in that bucket, never
+to the project's shared Cloud Build bucket.
 
 ### Database route
 

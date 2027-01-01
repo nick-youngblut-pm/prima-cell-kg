@@ -35,8 +35,6 @@ _MANIFEST = (
 )
 _SHA = "sha256:[0-9a-f]{64}"
 _SQUASH_OPTIONS = "-b 262144 -noD -noI"
-# Apart from worker uploads, which share the staging bucket.
-_SOURCE = "build-source"
 
 # Send one GET request for a registry path and return the exact bytes.
 Fetch = Callable[[str], bytes]
@@ -87,11 +85,9 @@ def build(
         "clean checkout of the reviewed commit required",
     )
     # The default bucket would be shared with every other build in the project.
-    staging = plan["storage"]["staging"]
-    _require(
-        staging["object_prefix"] != _SOURCE + "/", "worker uploads need another prefix"
-    )
-    folder = urlunsplit(("gs", staging["bucket"], _SOURCE, "", ""))
+    dev = plan["storage"]["dev"]
+    prefix = dev["build_source"]["object_prefix"].rstrip("/")
+    folder = urlunsplit(("gs", dev["bucket"], prefix, "", ""))
     name = plan["gar"]["image"].split("@")[0]
     tag = f"{name}:build-{revision[:12]}"
     writer = plan["service_accounts"][plan["gar"]["writer"]]
