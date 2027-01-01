@@ -404,15 +404,13 @@ PROVIDER: tuple[tuple[str, str | None], ...] = (
 )
 
 
-def provider_database(root: Database, cleanup: ExitStack) -> Database:
+def provider_database(root: Database, cleanup: ExitStack, dsn: str) -> Database:
     """Mimic the provider's closed database, which holds one marker-owned table."""
     root.execute("CREATE DATABASE cloudsqladmin")
     cleanup.callback(root.execute, "DROP DATABASE cloudsqladmin WITH (FORCE)")
     root.execute("REVOKE ALL ON DATABASE cloudsqladmin FROM PUBLIC")
     db = cleanup.enter_context(
-        psycopg.connect(
-            os.environ["TEST_DATABASE_URL"], dbname="cloudsqladmin", autocommit=True
-        )
+        psycopg.connect(dsn, dbname="cloudsqladmin", autocommit=True)
     )
     db.execute("CREATE TABLE provider_object (id int)")
     db.execute("ALTER TABLE provider_object OWNER TO cloudsqliamserviceaccount")
@@ -432,7 +430,7 @@ def test_marker_object_exception() -> None:
         cleanup.callback(root.execute, "DROP ROLE test_login")
         root.execute(f"GRANT {marker} TO test_login")
         _membership(root, "test_login", marker)
-        inside = provider_database(root, cleanup)
+        inside = provider_database(root, cleanup, url)
         assert marker_objects(root, marker) == [("cloudsqladmin", 10, "pg_class", "o")]
         _membership(root, "test_login", marker)
 

@@ -97,7 +97,7 @@ def _cluster(
             root.execute(sql.SQL("CREATE ROLE {} LOGIN").format(role))
             cleanup.callback(root.execute, sql.SQL("DROP ROLE {}").format(role))
             root.execute(sql.SQL("GRANT cloudsqliamserviceaccount TO {}").format(role))
-        dev.provider_database(root, cleanup)
+        dev.provider_database(root, cleanup, dsn)
         target = dev._owners(
             root,
             cleanup,
@@ -514,7 +514,7 @@ def test_inventory_before_creation(settings: Path, pin: Path, creator_dsn: str) 
             ),
         ):
             apply(query, undo)
-        dev.provider_database(root, cleanup)
+        dev.provider_database(root, cleanup, creator_dsn)
 
         def found() -> list[str]:
             with closing(psycopg.connect(creator_dsn, user=unit.ADMIN)) as db:
