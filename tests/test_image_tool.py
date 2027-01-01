@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -109,8 +110,9 @@ def test_build_once(tmp_path: Path) -> None:
             return ""
         assert argv[:3] == ["gcloud", "builds", "submit"]
         assert "--project=example-test" in argv
-        bucket = PLAN["storage"]["staging"]["bucket"]
-        assert f"--gcs-source-staging-dir=gs://{bucket}/build-source" in argv
+        (folder,) = [x for x in argv if x.startswith("--gcs-source-staging-dir=")]
+        url = urlsplit(folder.partition("=")[2])
+        assert url[:3] == ("gs", "example-staging", "/build-source")
         builds.append(list(argv))
         name = f"{NAME}:build-{REVISION[:12]}"
         images = [{"name": name, "digest": "sha256:" + "b" * 64}]
