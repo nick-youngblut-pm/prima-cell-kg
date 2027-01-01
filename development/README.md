@@ -223,16 +223,31 @@ owners as role, member or grantor. The opt-in expects exactly ten rows.
 | `cloudsqliamserviceaccount` | Keyless administrator login | Bootstrap | No | Yes | Yes |
 
 Bootstrap means the distinct superuser at [PostgreSQL 16 OID 10](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/include/catalog/pg_authid.dat)
-with its independently verified name. Assume both provider groups have
-NOLOGIN, no elevated role attributes and no onward memberships. Check
-the IAM marker restrictions above. [Google's documentation](https://docs.cloud.google.com/sql/docs/postgres/users)
-associates LOGIN, CREATEDB and CREATEROLE with `cloudsqlsuperuser`
-membership. Verify where these attributes reside before relying on this
-policy. Elevated attributes on the group itself block setup.
-These grantors, flags, provider roles
-and catalog visibility are **unverified Cloud SQL assumptions**. Hold on
-any discrepancy, missing record or inability to inspect. Never modify
-provider roles or infer actual grants from the configuration.
+with its independently verified name. Assume the IAM marker has NOLOGIN, no
+elevated role attributes and no onward memberships. Check its other
+restrictions above.
+
+**`cloudsqlsuperuser` must match exactly.** The owner approved the state read
+from a managed PostgreSQL 16 instance: LOGIN, CREATEDB and CREATEROLE without
+SUPERUSER, REPLICATION or BYPASSRLS, and only these memberships, all granted by
+Bootstrap. Any other attribute, member, membership or grant by the group is a
+hold, and so is a missing one.
+
+| Role granted | Member | ADMIN | SET | INHERIT |
+| --- | --- | --- | --- | --- |
+| `cloudsqlsuperuser` | `postgres`, `cloudsqlagent`, `cloudsqlimportexport`, `cloudsqllogical` | No | Yes | Yes |
+| `pg_checkpoint` | `cloudsqlsuperuser` | Yes | Yes | Yes |
+| `pg_monitor`, `pg_signal_backend` | `cloudsqlsuperuser` | No | Yes | Yes |
+
+`postgres` inherits these rights. It can read monitoring data, end sessions of
+roles that are not superusers and force checkpoints. No login, owner or
+workload in this plan may belong to the group.
+
+Google can change its roles, so check every instance. The memberships of the
+four owners and the administrator are **unverified Cloud SQL assumptions**
+until setup runs. Hold on any discrepancy, missing record or inability to
+inspect. Never modify provider roles or infer actual grants from the
+configuration.
 
 #### Check the roles first
 

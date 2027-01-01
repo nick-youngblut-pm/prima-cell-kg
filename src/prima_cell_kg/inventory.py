@@ -7,19 +7,16 @@ A difference is a hold. Never repair a provider role or relax provision.py here.
 from dataclasses import dataclass
 from typing import Any
 
-from prima_cell_kg.provision import _BOOTSTRAP
+from prima_cell_kg.provision import (
+    _BOOTSTRAP,
+    PROVIDER_ATTRIBUTES,
+    PROVIDER_GROUP,
+    PROVIDER_MEMBERSHIPS,
+    ROLE_ATTRIBUTES,
+)
 from prima_cell_kg.schema import Database
 
-_ATTRIBUTES = (
-    "LOGIN",
-    "SUPERUSER",
-    "CREATEDB",
-    "CREATEROLE",
-    "REPLICATION",
-    "BYPASSRLS",
-)
 _CREATOR = "postgres"
-_GROUP = "cloudsqlsuperuser"
 
 
 @dataclass(frozen=True)
@@ -63,7 +60,7 @@ def observe(db: Database, config: dict[str, Any], workloads: list[str]) -> Inven
                FROM pg_roles WHERE oid=%s OR rolname=ANY(%s) ORDER BY rolname""",
             (
                 _BOOTSTRAP,
-                [_CREATOR, _GROUP, marker, *config["roles"].values(), *logins],
+                [_CREATOR, PROVIDER_GROUP, marker, *config["roles"].values(), *logins],
             ),
         ).fetchall()
         memberships = db.execute(
@@ -75,7 +72,7 @@ def observe(db: Database, config: dict[str, Any], workloads: list[str]) -> Inven
                WHERE m.roleid IN (SELECT oid FROM actors) OR m.member IN (SELECT oid FROM actors)
                   OR m.grantor IN (SELECT oid FROM actors)
                ORDER BY 1, 2, 3""",
-            ([_CREATOR, _GROUP, marker, *logins],),
+            ([_CREATOR, PROVIDER_GROUP, marker, *logins],),
         ).fetchall()
         dependencies = db.execute(
             """SELECT count(*) FROM pg_shdepend
@@ -139,7 +136,7 @@ def discrepancies(
         )
     expected = {
         _CREATOR: {"LOGIN", "CREATEDB", "CREATEROLE"},
-        _GROUP: set(),
+        PROVIDER_GROUP: PROVIDER_ATTRIBUTES,
         marker: set(),
         administrator: {"LOGIN"},
     }
@@ -148,7 +145,7 @@ def discrepancies(
         if name not in roles:
             found.append(f"Role {name}: missing")
             continue
-        for attribute, value in zip(_ATTRIBUTES, roles[name][1], strict=True):
+        for attribute, value in zip(ROLE_ATTRIBUTES, roles[name][1], strict=True):
             if value != (attribute in wanted):
                 found.append(
                     f"Role {name}: {attribute} is {value}, expected {not value}"
@@ -159,8 +156,8 @@ def discrepancies(
         if name in roles
     ]
 
-    # Compare grantor and every flag. ADMIN is never expected.
-    members = {(_GROUP, _CREATOR, _BOOTSTRAP, False, True, True)} | {
+    # Compare grantor and every flag. Our own logins never get ADMIN.
+    members = set(PROVIDER_MEMBERSHIPS) | {
         (marker, login, _BOOTSTRAP, False, True, True)
         for login in _logins(config, workloads)
         if login == administrator or login in roles

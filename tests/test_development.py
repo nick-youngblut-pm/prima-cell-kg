@@ -379,17 +379,35 @@ def test_independent_inputs(settings: Path, pin: Path) -> None:
         plan(settings, pin)
 
 
+# Statement and undo for the managed group, as observed on Cloud SQL.
+PROVIDER: tuple[tuple[str, str | None], ...] = (
+    (
+        "CREATE ROLE cloudsqlsuperuser LOGIN CREATEDB CREATEROLE",
+        "DROP ROLE cloudsqlsuperuser",
+    ),
+    ("CREATE ROLE cloudsqlagent LOGIN", "DROP ROLE cloudsqlagent"),
+    ("CREATE ROLE cloudsqlimportexport LOGIN", "DROP ROLE cloudsqlimportexport"),
+    ("CREATE ROLE cloudsqllogical", "DROP ROLE cloudsqllogical"),
+    ("CREATE ROLE postgres LOGIN CREATEROLE CREATEDB", "DROP ROLE postgres"),
+    (
+        "GRANT cloudsqlsuperuser TO cloudsqlagent, cloudsqlimportexport, cloudsqllogical, postgres",
+        None,
+    ),
+    ("GRANT pg_monitor, pg_signal_backend TO cloudsqlsuperuser", None),
+    ("GRANT pg_checkpoint TO cloudsqlsuperuser WITH ADMIN OPTION", None),
+)
+
+
 def _owners(
     root: Database, cleanup: ExitStack, target: Target, config: dict[str, Any]
 ) -> Target:
     """The CI initdb identity is separate from the synthetic postgres login."""
     creator = root
     if config["allow_postgres_creator"]:
-        root.execute("CREATE ROLE cloudsqlsuperuser NOLOGIN")
-        cleanup.callback(root.execute, "DROP ROLE cloudsqlsuperuser")
-        root.execute("CREATE ROLE postgres LOGIN CREATEROLE CREATEDB NOSUPERUSER")
-        cleanup.callback(root.execute, "DROP ROLE postgres")
-        root.execute("GRANT cloudsqlsuperuser TO postgres")
+        for query, undo in PROVIDER:
+            root.execute(query)
+            if undo is not None:
+                cleanup.callback(root.execute, undo)
         creator = cleanup.enter_context(
             psycopg.connect(
                 os.environ["TEST_DATABASE_URL"], user="postgres", autocommit=True
@@ -777,16 +795,53 @@ def test_creator_exception_before_creation(
 
         for drift, restore in (
             (
-                "ALTER ROLE cloudsqlsuperuser LOGIN",
                 "ALTER ROLE cloudsqlsuperuser NOLOGIN",
+                "ALTER ROLE cloudsqlsuperuser LOGIN",
             ),
             (
-                "ALTER ROLE cloudsqlsuperuser CREATEDB",
                 "ALTER ROLE cloudsqlsuperuser NOCREATEDB",
+                "ALTER ROLE cloudsqlsuperuser CREATEDB",
             ),
             (
-                "ALTER ROLE cloudsqlsuperuser CREATEROLE",
                 "ALTER ROLE cloudsqlsuperuser NOCREATEROLE",
+                "ALTER ROLE cloudsqlsuperuser CREATEROLE",
+            ),
+            (
+                "ALTER ROLE cloudsqlsuperuser SUPERUSER",
+                "ALTER ROLE cloudsqlsuperuser NOSUPERUSER",
+            ),
+            (
+                "ALTER ROLE cloudsqlsuperuser REPLICATION",
+                "ALTER ROLE cloudsqlsuperuser NOREPLICATION",
+            ),
+            (
+                "ALTER ROLE cloudsqlsuperuser BYPASSRLS",
+                "ALTER ROLE cloudsqlsuperuser NOBYPASSRLS",
+            ),
+            (
+                "REVOKE pg_monitor FROM cloudsqlsuperuser",
+                "GRANT pg_monitor TO cloudsqlsuperuser",
+            ),
+            (
+                "GRANT pg_monitor TO cloudsqlsuperuser WITH ADMIN TRUE",
+                "GRANT pg_monitor TO cloudsqlsuperuser WITH ADMIN FALSE",
+            ),
+            (
+                "GRANT cloudsqlsuperuser TO cloudsqlagent WITH ADMIN TRUE",
+                "GRANT cloudsqlsuperuser TO cloudsqlagent WITH ADMIN FALSE",
+            ),
+            (
+                "REVOKE cloudsqlsuperuser FROM cloudsqllogical",
+                "GRANT cloudsqlsuperuser TO cloudsqllogical",
+            ),
+            (
+                "GRANT cloudsqlsuperuser TO pg_write_all_data",
+                "REVOKE cloudsqlsuperuser FROM pg_write_all_data",
+            ),
+            # The group may regrant pg_checkpoint. Its own grants are drift too.
+            (
+                "SET ROLE cloudsqlsuperuser; GRANT pg_checkpoint TO pg_write_all_data; RESET ROLE",
+                "REVOKE pg_checkpoint FROM pg_write_all_data GRANTED BY cloudsqlsuperuser",
             ),
             ("ALTER ROLE postgres NOCREATEROLE", "ALTER ROLE postgres CREATEROLE"),
             ("ALTER ROLE postgres SUPERUSER", "ALTER ROLE postgres NOSUPERUSER"),
