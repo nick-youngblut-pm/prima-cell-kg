@@ -109,7 +109,8 @@ def test_build_once(tmp_path: Path) -> None:
             return ""
         assert argv[:3] == ["gcloud", "builds", "submit"]
         assert "--project=example-test" in argv
-        assert "--gcs-source-staging-dir=gs://example-staging/build-source" in argv
+        bucket = PLAN["storage"]["staging"]["bucket"]
+        assert f"--gcs-source-staging-dir=gs://{bucket}/build-source" in argv
         builds.append(list(argv))
         name = f"{NAME}:build-{REVISION[:12]}"
         images = [{"name": name, "digest": "sha256:" + "b" * 64}]
