@@ -239,13 +239,16 @@ inspect. Never repeat a submission by hand.
 3. **Recover in a fresh session.** End the session that submitted. Start a new
    one with only the run ID and the private configuration, and run `inspect`
    until the job succeeded. Success needs the stored result `sum=55` and a
-   record that the first container ended before the second began, in one
-   attempt on the approved cluster.
+   record that the first container ended before the second began, in the
+   last attempt and on the approved cluster. Union repeats an attempt by itself
+   if the platform lost it, for example with its node. That is still the same
+   job and the same reservation. Never submit again because of it.
 4. **Settle the job** with `settle probe`. The charge is the time from start to
-   end in the run record, queue included and rounded up to whole seconds, at
-   the run file's `micros_per_second` plus `fixed_micros`. Set `max_seconds` to
-   at least 360, because a job stopped at its limit of 300 needs time to end. Union sends no bill
-   for one job, so nothing independent confirms the amount. Approve a rate
+   end in the run record, queue and repeated attempts included and rounded up
+   to whole seconds, at the run file's `micros_per_second` plus `fixed_micros`.
+   The job's limit of 300 seconds covers all attempts together. Set
+   `max_seconds` to at least 360, because a job stopped there needs time to end.
+   Union sends no bill for one job, so nothing independent confirms the amount. Approve a rate
    above the real cost. A charge above the reservation holds.
 5. **Close the run.** The accountant checks the printed receipt and calls
    `authority.settle`. Inspect once more and repeat `settle probe`, which holds

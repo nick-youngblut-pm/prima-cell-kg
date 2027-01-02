@@ -62,14 +62,15 @@ outside the checkout and a passing offline rehearsal. Then follow the
    successive containers. The first writes `v1 10\n` (one LF) as the checkpoint.
    The second verifies and completes it, then stores its result as the
    run's output.
-4. Model one pod, one CPU, 512 MiB, 300 seconds including the queue, no retries.
+4. Model one pod, one CPU, 512 MiB, 300 seconds including the queue and
+   every attempt. Only the platform may repeat an attempt, after a failure of its own.
    Have the broker, on its own login, verify and reserve the maximum in USD
    micros against current limits, at the owner's approved all-in rate for
    every second from submission to the end.
    Check concurrency, outstanding commitments and separate model limits.
    Hold if any exposure is unbounded. Proposed limits confer no authority.
 5. Bind `Probe.request_digest` to the approved work and its target.
-   Require a single attempt. The broker must persist the run, request,
+   Require a single submission. The broker must persist the run, request,
    reservation reference, UUID, project, region and intended run name before submission.
    Under an expiring lease with generation checks, fence acceptance against
    takeover. Recheck authority, lease and confirmed independent reservation
@@ -93,8 +94,8 @@ outside the checkout and a passing offline rehearsal. Then follow the
   verified attempt for direct receipt inspection. Never fill in the digest
   by hand. Pass all matches to `inspect`. Each observation binds one job to its
   full run name and stored result. Accept the result `sum=55` only from a run
-  that succeeded in one attempt, on the approved cluster, and whose record
-  shows that the first container ended before the second began. Report no
+  whose last attempt alone succeeded, on the approved cluster, and whose record
+  shows that in this attempt the first container ended before the second began. Report no
   result otherwise. Pod logs are not evidence, because they can vanish with
   the pod.
 - For a Union-only checkpoint, build one immutable `ProbeEvidence` from the

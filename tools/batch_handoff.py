@@ -79,7 +79,7 @@ class Probe:
         # first writes the checkpoint and exits before the second completes it.
         request = {
             **asdict(self),
-            "schema": "union-probe-v5",
+            "schema": "union-probe-v6",
             "platform": "linux/amd64",
             "commands": ["image-default", "image-default"],
             "mounts": [
@@ -94,7 +94,7 @@ class Probe:
             "run_seconds": RUN_SECONDS,
             "queue_seconds": QUEUE_SECONDS,
             "wall_seconds": WALL_SECONDS,
-            "retries": 0,
+            "retries": "platform failures only",
         }
         encoded = json.dumps(request, sort_keys=True, separators=(",", ":"))
         return sha256(encoded.encode()).hexdigest()

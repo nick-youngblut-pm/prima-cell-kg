@@ -118,8 +118,10 @@ def specification(probe: Probe) -> dict[str, Any]:
             "queuedTimeout": f"{QUEUE_SECONDS}s",
             "deadline": f"{WALL_SECONDS}s",
         },
-        # Neither the task nor the platform may run it again.
-        "retries": {"onSystemError": {}},
+        # The platform repeats an attempt that it lost, for example with its
+        # node. The deadline above covers all attempts together. A failure of
+        # the program itself is final.
+        "retries": {},
         "interruptible": False,
         "inputs": [],
         "outputs": [{"key": "result", "value": {"type": {"simple": "STRING"}}}],
@@ -208,8 +210,7 @@ def _effective(record: Mapping[str, Any]) -> dict[str, Any]:
         "type": template.get("type"),
         "timeout": metadata.get("timeout"),
         "timeouts": metadata.get("timeouts"),
-        # An absent platform limit means that the platform may run it again.
-        "retries": metadata.get("retries"),
+        "retries": metadata.get("retries") or {},
         "interruptible": bool(
             metadata.get("interruptible") or run.get("interruptible")
         ),
@@ -272,7 +273,10 @@ def _in_order(attempt: Mapping[str, Any]) -> bool:
 
 
 def _seconds(action: Mapping[str, Any]) -> int | None:
-    """Count from submission to the end, or None if the record contradicts itself."""
+    """Count from submission to the end, with every attempt and the time between.
+
+    Return None if the record contradicts itself.
+    """
     status = action.get("status") or {}
     start, end = _time(status.get("startTime")), _time(status.get("endTime"))
     if start is None or end is None or start >= end:
@@ -291,15 +295,19 @@ def _seconds(action: Mapping[str, Any]) -> int | None:
 
 
 def _result(record: Mapping[str, Any]) -> bytes | None:
-    """Return the stored result only with a complete record of both phases."""
+    """Return the stored result only with a complete record of both phases.
+
+    Each attempt has its own pod and empty volume, so the last one must have
+    done all the work. It must also be the only one that succeeded.
+    """
     action = record["action"]
     attempts = action.get("attempts") or []
+    succeeded = [a for a in attempts if a.get("phase") == "ACTION_PHASE_SUCCEEDED"]
     if (
-        len(attempts) != 1
-        or (action.get("status") or {}).get("attempts") != 1
-        or attempts[0].get("attempt") != 1
-        or attempts[0].get("phase") != "ACTION_PHASE_SUCCEEDED"
-        or not _in_order(attempts[0])
+        len(succeeded) != 1
+        or succeeded != attempts[-1:]
+        or succeeded[0].get("attempt") != (action.get("status") or {}).get("attempts")
+        or not _in_order(succeeded[0])
         or record["outputs"] != {"result": _RESULT.decode()}
     ):
         return None
@@ -379,6 +387,9 @@ class UnionProbe:
         )
         status = action.get("status") or {}
         state = _STATES.get(status.get("phase", ""), "unknown")
+        if state == "pending" and (status.get("attempts") or 1) > 1:
+            # Waiting to run again. The job as a whole already started.
+            state = "running"
         if state in ("succeeded", "failed"):
             self.seconds = _seconds(action)
         pod = effective["pod"]
@@ -392,7 +403,9 @@ class UnionProbe:
             request_digest=job.request_digest if exact else "different configuration",
             image=str(images.pop()) if len(images) == 1 else "",
         )
-        placed = clusters == {self.probe.site.cluster}
+        placed = bool(attempts) and attempts[-1].get("cluster") == (
+            self.probe.site.cluster
+        )
         staged = _result(found) if state == "succeeded" and placed else None
         return (Observation(actual, state, job.resource, staged),)
 
@@ -454,7 +467,7 @@ def task(spec: Mapping[str, Any]) -> Any:
         pod_template=flyte.PodTemplate(
             pod_spec=pod, primary_container_name=spec["primary"]
         ),
-        retries=flyte.RetryStrategy(count=0, on_system_error=0),
+        retries=flyte.RetryStrategy(count=0),
         timeout=flyte.Timeout(
             max_runtime=run, max_queued_time=queued, deadline=deadline
         ),

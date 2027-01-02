@@ -246,7 +246,7 @@ def test_request_is_narrow() -> None:
     assert write["image"] == PROBE.image
     assert pod["automountServiceAccountToken"] is False
     assert pod["securityContext"]["runAsNonRoot"] is True
-    assert (spec["queue"], spec["retries"]) == (SITE.queue, {"onSystemError": {}})
+    assert (spec["queue"], spec["retries"]) == (SITE.queue, {})
     assert spec["timeouts"]["deadline"] == "300s"
 
 
@@ -351,8 +351,7 @@ _ACCOUNT = {"runAs": {"k8sServiceAccount": "other"}}
         _set(*_TEMPLATE, "securityContext", value=_ACCOUNT),
         _set(*_TEMPLATE, "type", value="python"),
         _set(*_TEMPLATE, "metadata", "retries", value={"retries": 1}),
-        # The platform may then run it again by itself.
-        _set(*_TEMPLATE, "metadata", "retries", value={}),
+        _set(*_TEMPLATE, "metadata", "retries", value={"onSystemError": {}}),
         # Settings that the request never uses.
         _set(*_TEMPLATE, "metadata", "podTemplateName", value="other"),
         _set(*_TEMPLATE, "metadata", "discoverable", value=True),
@@ -410,13 +409,81 @@ def test_recorded_configuration_must_match(env: Env, change: Any) -> None:
         reconcile(env.attempt, env.backend)
 
 
-def test_repeated_execution_is_not_a_result(env: Env) -> None:
-    env.submit()
+def _retried(env: Env) -> list[dict[str, Any]]:
+    """End the run with a lost first attempt and a successful second one."""
     env.service.finish()
-    attempts = env.run["action"]["attempts"]
-    attempts.append(deepcopy(attempts[0]))
+    action = env.run["action"]
+    last = action["attempts"][0] | {"attempt": 2, "startTime": "2020-01-01T00:00:04Z"}
+    lost = {
+        "attempt": 1,
+        "phase": "ACTION_PHASE_FAILED",
+        "startTime": "2020-01-01T00:00:00.5Z",
+        "endTime": "2020-01-01T00:00:03Z",
+        "cluster": SITE.cluster,
+    }
+    action["attempts"], action["status"]["attempts"] = [lost, last], 2
+    return [lost, last]
+
+
+def test_platform_retry_recovers_the_same_job(env: Env) -> None:
+    env.submit()
+    status = env.run["action"]["status"]
+    status["phase"] = "ACTION_PHASE_RUNNING"
+    running = reconcile(env.attempt, env.backend)
+    # A real run returns to the queue between two attempts.
+    for phase in ("QUEUED", "WAITING_FOR_RESOURCES", "INITIALIZING", "RUNNING"):
+        status |= {"phase": f"ACTION_PHASE_{phase}", "attempts": 2}
+        running = reconcile(running, env.backend)
+        assert running.state == "running"
+    _retried(env)
+    done = reconcile(running, env.backend)
+    assert env.backend(done) == ("succeeded", done.output_digest)
+    assert env.service.created == 1
+    # One charge covers both attempts and the time between them.
+    assert env.backend.receipt(done).seconds == 20
+
+
+def test_a_lost_attempt_may_lack_its_cluster(env: Env) -> None:
+    env.submit()
+    _retried(env)[0]["cluster"] = ""
+    assert reconcile(env.attempt, env.backend).state == "succeeded"
+
+
+@pytest.mark.parametrize(
+    ("index", "change"),
+    [
+        (0, {"phase": "ACTION_PHASE_SUCCEEDED"}),  # two results
+        (0, {"cluster": "other"}),
+        (1, {"cluster": ""}),
+        (1, {"attempt": 1}),
+        (1, {"attempt": 3}),
+        (1, {"phase": "ACTION_PHASE_FAILED"}),
+        (1, {"logContext": {}}),
+    ],
+)
+def test_retry_with_unclear_record_holds(
+    env: Env, index: int, change: dict[str, Any]
+) -> None:
+    env.submit()
+    _retried(env)[index].update(change)
     with pytest.raises(Hold):
         reconcile(env.attempt, env.backend)
+
+
+def test_successful_attempt_must_be_the_last(env: Env) -> None:
+    env.submit()
+    _retried(env)
+    env.run["action"]["attempts"].reverse()
+    with pytest.raises(Hold):
+        reconcile(env.attempt, env.backend)
+
+
+def test_lost_attempts_without_success_still_cost_their_time(env: Env) -> None:
+    env.submit()
+    _retried(env)[1]["phase"] = "ACTION_PHASE_FAILED"
+    env.run["action"]["status"]["phase"] = "ACTION_PHASE_FAILED"
+    done = reconcile(env.attempt, env.backend)
+    assert done.state == "failed" and env.backend.receipt(done).seconds == 20
 
 
 @pytest.mark.parametrize(

@@ -264,9 +264,9 @@ def test_running_cannot_return_to_pending() -> None:
         )
 
 
-def test_v5_request_digest() -> None:
+def test_v6_request_digest() -> None:
     assert PROBE.request_digest == (
-        "5a90502b00fdd5fa9a4dea3c95037c712ae75cc932d831bbd585ca2b951f5c98"
+        "53d2b11122670909d53bda1eb3fe8b315161fc173b1c54d59c693e9419fb3f30"
     )
 
 
