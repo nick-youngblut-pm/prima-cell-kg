@@ -171,7 +171,7 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         "queue": "test-queue",
         "cluster": "test-cluster",
     }
-    routes = {"batch": {"unit": "usd_micros", "ceiling": 300}}
+    routes = {"batch": {"unit": "usd_micros", "ceiling": 600}}
     probe = plan_probe(
         result | {"proposed_routes": routes},
         owner_project=PROJECT,
@@ -179,7 +179,7 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         container=image,
         micros_per_second=1,
         fixed_micros=0,
-        maximum_usd_micros=300,
+        maximum_usd_micros=600,
     )
     assert asdict(probe.site) == result["union"]
     database = result["sql"]

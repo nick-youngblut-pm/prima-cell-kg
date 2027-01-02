@@ -189,7 +189,7 @@ class Env:
     service: Service = field(default_factory=Service)
 
     def __post_init__(self) -> None:
-        self.backend = UnionProbe(PROBE, PROBE.container, 330, self.service)
+        self.backend = UnionProbe(PROBE, PROBE.container, 660, self.service)
         work = Work(
             "probe", "batch", PROBE.request_digest, BatchTarget(PROJECT, REGION)
         )
@@ -247,7 +247,7 @@ def test_request_is_narrow() -> None:
     assert pod["automountServiceAccountToken"] is False
     assert pod["securityContext"]["runAsNonRoot"] is True
     assert (spec["queue"], spec["retries"]) == (SITE.queue, {})
-    assert spec["timeouts"]["deadline"] == "300s"
+    assert spec["timeouts"]["deadline"] == "600s"
 
 
 def test_lost_acknowledgement_finds_the_same_run(env: Env) -> None:
@@ -365,7 +365,7 @@ _ACCOUNT = {"runAs": {"k8sServiceAccount": "other"}}
         _set("spec", "k8sMetadata", value={"namespace": "other"}),
         _set("spec", "defaultSettings", value={"podTemplateName": "other"}),
         _set(*_TEMPLATE, "metadata", "timeout", value="600s"),
-        _set(*_TEMPLATE, "metadata", "timeouts", value={"deadline": "600s"}),
+        _set(*_TEMPLATE, "metadata", "timeouts", value={"deadline": "900s"}),
         _set(*_TEMPLATE, "interface", "outputs", value={}),
         _set(*_TEMPLATE, "config", "primary_container_name", value="write"),
         _set(*_TEMPLATE, "k8sPod", "dataConfig", "outputPath", value="/work"),

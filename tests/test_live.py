@@ -189,8 +189,8 @@ def build(
 # and 30. A run keeps one unit on the route it does not use.
 LIMITS = {"slurm": (1800, 1, 10), "batch": (1, 630, 10)}
 BATCH: dict[str, object] = {
-    "max_seconds": 300,
-    "micros_per_second": 2,
+    "max_seconds": 600,
+    "micros_per_second": 1,
     "fixed_micros": 30,
 }
 Approve = Callable[[str], None]
@@ -254,8 +254,8 @@ def rehearse_union(world: World, approve: Approve, apply: Apply) -> None:
     (attempt,) = world.execute("cloud", "inspect")["attempts"]
     assert attempt["state"] == "succeeded"
     receipt = world.execute("cloud", "settle", "probe")
-    # 20 recorded seconds at 2 millionths, plus the fixed 30.
-    assert (receipt["units"], receipt["cancelled"]) == (70, False)
+    # 20 recorded seconds at 1 millionth, plus the fixed 30.
+    assert (receipt["units"], receipt["cancelled"]) == (50, False)
     assert receipt["receipt_id"] == f"union-{attempt['job_id']}"
     assert world.execute("cloud", "settle", "probe") == receipt
     # A record that changes after settlement needs the accountant.
@@ -266,7 +266,7 @@ def rehearse_union(world: World, approve: Approve, apply: Apply) -> None:
     apply("cloud", receipt)
     final = world.execute("cloud", "inspect")
     balances = {b["route"]: b for b in final["balances"]}
-    assert balances["batch"]["charged"]["units"] == 70
+    assert balances["batch"]["charged"]["units"] == 50
     assert balances["batch"]["outstanding"] == 0
     with pytest.raises(Hold):
         world.execute("cloud", "submit", "probe")
@@ -329,7 +329,7 @@ def rehearse_problems(world: World, approve: Approve, apply: Apply) -> None:
     (attempt,) = world.execute("stopped", "inspect")["attempts"]
     assert attempt["state"] == "failed"
     receipt = world.execute("stopped", "settle", "probe")
-    assert (receipt["units"], receipt["cancelled"]) == (40, False)
+    assert (receipt["units"], receipt["cancelled"]) == (35, False)
     apply("stopped", receipt)
     world.execute("stopped", "inspect")
     assert world.service.created == created + 1

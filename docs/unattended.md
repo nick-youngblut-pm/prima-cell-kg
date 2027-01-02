@@ -92,10 +92,10 @@ generation. Omitting it disables requests.
 Run `uv run --offline --locked pytest tests/test_unattended.py` for the
 configuration checks. [Disposable PostgreSQL CI](../tests/test_unattended_postgres.py)
 uses separate logins. Its lost-acknowledgement case checks that a Union
-reservation of 630 USD millionths (300 seconds including the queue, at two
-millionths per second plus 30 fixed) survives interruption. A new
+reservation of 630 USD millionths (600 seconds including the queue, at one
+millionth per second plus 30 fixed) survives interruption. A new
 accountant connection verifies the reservation and records a single
-charge of 70, for 20 recorded seconds, after reconciliation, while all 10 model tokens remain
+charge of 50, for 20 recorded seconds, after reconciliation, while all 10 model tokens remain
 reserved. Other cases exercise competing requests, retries, expired and
 revoked authority, denied writes, changed scope and overrun holds.
 [A separate test](../tests/test_handoff_postgres.py) passes the returned request

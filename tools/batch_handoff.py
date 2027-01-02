@@ -28,10 +28,11 @@ _CHECKPOINT = b"v1 10\n"
 _RESULT = b"sum=55"
 _NAME = r"[a-z][a-z0-9-]{0,61}[a-z0-9]"
 _PROJECT = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
-# Limits in seconds. The service enforces them and stops the job at the last one.
+# Limits in seconds, enforced by the service. The first two apply to each attempt.
+# The last one stops the job. It leaves time to notice a lost machine and repeat.
 RUN_SECONDS = 120
 QUEUE_SECONDS = 180
-WALL_SECONDS = RUN_SECONDS + QUEUE_SECONDS
+WALL_SECONDS = 600
 
 
 def _require(ok: bool, message: str) -> None:

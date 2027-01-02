@@ -62,7 +62,7 @@ outside the checkout and a passing offline rehearsal. Then follow the
    successive containers. The first writes `v1 10\n` (one LF) as the checkpoint.
    The second verifies and completes it, then stores its result as the
    run's output.
-4. Model one pod, one CPU, 512 MiB, 300 seconds including the queue and
+4. Model one pod, one CPU, 512 MiB, 600 seconds including the queue and
    every attempt. Only the platform may repeat an attempt, after a failure of its own.
    Have the broker, on its own login, verify and reserve the maximum in USD
    micros against current limits, at the owner's approved all-in rate for

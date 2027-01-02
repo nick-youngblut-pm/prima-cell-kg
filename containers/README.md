@@ -246,8 +246,8 @@ inspect. Never repeat a submission by hand.
 4. **Settle the job** with `settle probe`. The charge is the time from start to
    end in the run record, queue and repeated attempts included and rounded up
    to whole seconds, at the run file's `micros_per_second` plus `fixed_micros`.
-   The job's limit of 300 seconds covers all attempts together. Set
-   `max_seconds` to at least 360, because a job stopped there needs time to end.
+   The job's limit of 600 seconds covers all attempts together. Set
+   `max_seconds` to at least 660, because a job stopped there needs time to end.
    Union sends no bill for one job, so nothing independent confirms the amount. Approve a rate
    above the real cost. A charge above the reservation holds.
 5. **Close the run.** The accountant checks the printed receipt and calls

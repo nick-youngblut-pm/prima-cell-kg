@@ -54,7 +54,7 @@ def development(registry: str = "test-registry", digest: str = OCI) -> dict[str,
             "image": f"{repository}/probe@{digest}",
         },
         "union": asdict(SITE),
-        "proposed_routes": {"batch": {"unit": "usd_micros", "ceiling": 1000}},
+        "proposed_routes": {"batch": {"unit": "usd_micros", "ceiling": 1990}},
     }
 
 
@@ -68,7 +68,7 @@ def plan(**changes: Any) -> Probe:
         "container": ContainerImage(reference),
         "micros_per_second": 3,
         "fixed_micros": 10,
-        "maximum_usd_micros": 1000,
+        "maximum_usd_micros": 1990,
     }
     return plan_probe(**(fields | changes))
 
@@ -127,7 +127,7 @@ for name, record in [("attempt", SAVED), ("backend", JOB)]:
     backend = Job(**load("backend"))
     assert backend.attempt_id != ATTEMPT
     result = inspect(plan(), restored, (replace(DONE, job=backend),))
-    assert result == Inspection("succeeded", sha256(b"sum=55").hexdigest(), 1000, True)
+    assert result == Inspection("succeeded", sha256(b"sum=55").hexdigest(), 1990, True)
 
 
 def test_lost_ack_and_delayed_billing() -> None:
@@ -136,10 +136,10 @@ def test_lost_ack_and_delayed_billing() -> None:
     restored = replace(SAVED)
     for state in ("pending", "running", "failed"):
         job = Observation(JOB, state, "test-log")
-        assert inspect(plan(), restored, (job,)) == Inspection(state, None, 1000, True)
+        assert inspect(plan(), restored, (job,)) == Inspection(state, None, 1990, True)
     digest = sha256(b"sum=55").hexdigest()
     assert inspect(plan(), restored, (DONE,)) == Inspection(
-        "succeeded", digest, 1000, True
+        "succeeded", digest, 1990, True
     )
     saved = replace(restored, state="succeeded", output_digest=digest)
     for _ in range(2):
@@ -162,9 +162,9 @@ def test_lost_ack_and_delayed_billing() -> None:
         {"approved_reference": "latest"},
         {"container": None},
         {"maximum_usd_micros": 0},
-        {"maximum_usd_micros": 1001},
+        {"maximum_usd_micros": 1991},
         # Less than the whole time limit at the approved rate.
-        {"maximum_usd_micros": 909},
+        {"maximum_usd_micros": 1809},
         {"micros_per_second": 0},
         {"micros_per_second": 3.0},
         {"fixed_micros": -1},
@@ -185,7 +185,7 @@ def test_bad_proposal(changes: dict[str, Any]) -> None:
         replace(SAVED, attempt_id=uuid4()),
         replace(SAVED, job_id=None),
         replace(SAVED, job_id="other"),
-        replace(SAVED, request_digest=plan(maximum_usd_micros=999).request_digest),
+        replace(SAVED, request_digest=plan(maximum_usd_micros=1989).request_digest),
         replace(SAVED, state="failed"),
         replace(SAVED, output_digest="0" * 64),
     ],
@@ -225,8 +225,8 @@ def test_ambiguous_or_conflicting_records(matches: tuple[Observation, ...]) -> N
     "receipt",
     [
         replace(FINAL, job=replace(JOB, resource="other")),
-        # 331 seconds at the approved rate exceed the reservation.
-        Receipt(JOB, 331),
+        # 661 seconds at the approved rate exceed the reservation.
+        Receipt(JOB, 661),
         Receipt(JOB, -1),
         Receipt(JOB, True),
     ],
@@ -237,7 +237,7 @@ def test_conflicting_accounting(receipt: Receipt) -> None:
 
 
 def test_charge_covers_every_recorded_second() -> None:
-    for seconds, charge in ((0, 10), (1, 13), (330, 1000)):
+    for seconds, charge in ((0, 10), (1, 13), (660, 1990)):
         result = inspect(PROBE, SAVED, (DONE,), receipt=Receipt(JOB, seconds))
         assert (result.charged_usd_micros, result.outstanding) == (charge, False)
 
@@ -266,7 +266,7 @@ def test_running_cannot_return_to_pending() -> None:
 
 def test_v6_request_digest() -> None:
     assert PROBE.request_digest == (
-        "53d2b11122670909d53bda1eb3fe8b315161fc173b1c54d59c693e9419fb3f30"
+        "02d6540dcc322b77dfdd2488c379a65402e8f5405a48502183d24486ee8c8baf"
     )
 
 
@@ -286,7 +286,7 @@ def test_v6_request_digest() -> None:
                 PROBE.container, reference=JOB.image.replace(OCI, SQUASHFS)
             ),
         ),
-        plan(maximum_usd_micros=999),
+        plan(maximum_usd_micros=1989),
     ],
 )
 def test_request_drift(probe: Probe) -> None:
@@ -388,12 +388,12 @@ def test_checkpoint_and_accountant_share_one_probe_snapshot() -> None:
     work = Work("probe", "batch", PROBE.request_digest, target)
     intent = Intent(work, ATTEMPT)
     attempt = Attempt(intent, SAVED.job_id)
-    evidence = ProbeEvidence(PROBE, PROBE.container, 330, (DONE,))
+    evidence = ProbeEvidence(PROBE, PROBE.container, 660, (DONE,))
     checked = reconcile(attempt, evidence)
     assert evidence(checked) == ("succeeded", sha256(b"sum=55").hexdigest())
-    assert evidence.binding()[-1] == 330
+    assert evidence.binding()[-1] == 660
     with pytest.raises(Hold):
-        replace(evidence, max_seconds=299).binding()
+        replace(evidence, max_seconds=599).binding()
     with pytest.raises(Hold):
         reconcile(replace(attempt, job_id=None), evidence)
     for conflict in (
@@ -414,7 +414,7 @@ def test_nonexecution_is_inspectable_but_needs_accounting() -> None:
     target = BatchTarget(PROJECT, REGION)
     intent = Intent(Work("probe", "batch", PROBE.request_digest, target), ATTEMPT)
     attempt = Attempt(intent, SAVED.job_id)
-    evidence = ProbeEvidence(PROBE, PROBE.container, 330, nonexecution=JOB)
+    evidence = ProbeEvidence(PROBE, PROBE.container, 660, nonexecution=JOB)
     assert evidence.lookup(intent, SAVED.job_id)[0].state == "cancelled"
     assert evidence(replace(attempt, state="cancelled")) == ("cancelled", None)
     with pytest.raises(Hold, match="independent cancellation"):
@@ -434,7 +434,7 @@ def test_configuration_conflict_keeps_authenticated_execution() -> None:
         replace(JOB, request_digest="0" * 64),
     ):
         observed = Observation(conflict, "running", "example-log")
-        evidence = ProbeEvidence(PROBE, PROBE.container, 330, (observed,))
+        evidence = ProbeEvidence(PROBE, PROBE.container, 660, (observed,))
         (transition,) = evidence.lookup(intent, SAVED.job_id)
         assert transition.state == "running" and not transition.evidence_complete
         with pytest.raises(Hold, match="incomplete job evidence"):
@@ -442,6 +442,6 @@ def test_configuration_conflict_keeps_authenticated_execution() -> None:
     for wrong in (replace(JOB, resource="other"), replace(JOB, attempt_id=uuid4())):
         mismatch = replace(DONE, job=wrong)
         with pytest.raises(Hold):
-            ProbeEvidence(PROBE, PROBE.container, 330, (mismatch,)).lookup(
+            ProbeEvidence(PROBE, PROBE.container, 660, (mismatch,)).lookup(
                 intent, SAVED.job_id
             )

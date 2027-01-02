@@ -41,7 +41,7 @@ def example(settings: Path, pin: Path) -> tuple[Schedule, Probe]:
     development = test_development.plan(settings, pin)
     controls = Controls.from_plan(development)
     cost = Amount(
-        *batch_bound(seconds=300, micros_per_second=2, fixed_micros=30, tries=1)
+        *batch_bound(seconds=600, micros_per_second=1, fixed_micros=30, tries=1)
     )
     # One schedule with every route, so its image also needs the Slurm digests.
     image = ContainerImage(
@@ -50,7 +50,7 @@ def example(settings: Path, pin: Path) -> tuple[Schedule, Probe]:
     probe = batch_plan(
         development=development,
         container=image,
-        micros_per_second=2,
+        micros_per_second=1,
         fixed_micros=30,
         maximum_usd_micros=cost.units,
     )
@@ -71,7 +71,7 @@ def example(settings: Path, pin: Path) -> tuple[Schedule, Probe]:
         main_cap=5,
         delegate_caps=(2, 3),
         tasks=(
-            Task(overhead, "synthetic", "example-model", 600),
+            Task(overhead, "synthetic", "example-model", 900),
             Task(Grant(EXPORT, compute, 2), "synthetic", "staging", 3),
             Task(
                 Grant(SECOND, Amount(*slurm_bound(cpus=1, gpus=1, seconds=3)), 1),
@@ -79,7 +79,7 @@ def example(settings: Path, pin: Path) -> tuple[Schedule, Probe]:
                 "staging",
                 3,
             ),
-            Task(Grant(batch, cost, 1), "synthetic", "volume", 300),
+            Task(Grant(batch, cost, 1), "synthetic", "volume", 600),
         ),
         controls=controls,
         publication=PUBLISH,
@@ -165,7 +165,7 @@ def test_unbounded_work(example: tuple[Schedule, Probe]) -> None:
         replace(schedule, controls=replace(controls, limits=controls.limits[1:]))
     *others, batch = schedule.tasks
     with pytest.raises(Hold):
-        replace(schedule, tasks=(*others, replace(batch, max_seconds=299)))
+        replace(schedule, tasks=(*others, replace(batch, max_seconds=599)))
     for invalid in (
         replace(batch.grant, maximum=Amount(0)),
         replace(batch.grant, max_attempts=2),
