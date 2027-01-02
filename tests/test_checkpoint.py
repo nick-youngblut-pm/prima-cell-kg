@@ -29,6 +29,7 @@ from prima_cell_kg.checkpoint import (
     Run,
     Work,
     reconcile,
+    run_name,
 )
 from prima_cell_kg.images import ContainerImage
 
@@ -158,7 +159,7 @@ def test_reconnect_after_lost_ack_and_reuse_verified_result(
     assert attempt.job_id == (job.job_id if work == BATCH else None)
     if work == BATCH:
         assert attempt.intent.work.batch == BatchTarget("example", "region")
-        assert attempt.job_id == f"job-{attempt.intent.attempt_id.hex}"
+        assert attempt.job_id == run_name(attempt.intent.attempt_id)
     pending = store.recover(fresh)
     assert pending.manifest.attempts == (Attempt(job.intent, job.job_id, "pending"),)
     env.backend.jobs[0] = replace(job, state="running")

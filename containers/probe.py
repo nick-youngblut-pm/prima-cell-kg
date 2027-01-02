@@ -23,5 +23,14 @@ def probe(directory: Path) -> str:
     return f"sum={partial + sum(range(5, 11))}"
 
 
+def report(result: str, outputs: Path) -> None:
+    """Hand the final result to the job service, where it collects outputs."""
+    if result.startswith("sum=") and outputs.is_dir():
+        with (outputs / "result").open("x") as stream:
+            stream.write(result)
+
+
 if __name__ == "__main__":
-    print(prima_cell_kg.__name__, psycopg.__version__, probe(Path("/work")))
+    final = probe(Path("/work"))
+    report(final, Path("/var/outputs"))
+    print(prima_cell_kg.__name__, psycopg.__version__, final)

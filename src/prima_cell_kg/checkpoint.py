@@ -7,6 +7,7 @@ Never use a manifest, a local fixture or a recovered result as authorization.
 """
 
 import re
+from base64 import b32encode
 from collections.abc import Callable
 from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, replace
@@ -72,6 +73,8 @@ class Notes:
 
 @dataclass(frozen=True)
 class BatchTarget:
+    """Cloud project and region that hold the pinned image of a `batch` job."""
+
     project: str
     region: str
 
@@ -86,6 +89,11 @@ class Work:
     batch: BatchTarget | None = None
 
 
+def run_name(attempt: UUID) -> str:
+    """Encode the whole attempt ID. The job service allows 30 characters."""
+    return "job-" + b32encode(attempt.bytes).decode().rstrip("=").lower()
+
+
 @dataclass(frozen=True)
 class Intent:
     work: Work
@@ -94,7 +102,7 @@ class Intent:
     @property
     def intended_id(self) -> str | None:
         if self.work.route == "batch":
-            return f"job-{self.attempt_id.hex}"
+            return run_name(self.attempt_id)
         return None
 
 
@@ -137,7 +145,7 @@ class Inspector(Protocol):
     def lookup(self, intent: Intent, job_id: str | None) -> tuple[Observation, ...]:
         """Union token and ID matches across active and historical records.
 
-        For Batch, inspect the recorded project, region and intended job ID.
+        For Union jobs, inspect the image target and intended run name.
         Verify backend identity and request metadata independently. Report
         conflicting staged results even if the scheduler forgot the job.
         Report pre-execution cancellation as cancelled. After execution starts,
@@ -349,7 +357,7 @@ class MemoryAccounting:
     """Synthetic accountant fixture. All operations share the broker lock.
 
     Grants represent independently enforced limits for exact requests, e.g.
-    CPU and GPU counts times wall seconds, capped Batch cost including retries
+    CPU and GPU counts times wall seconds, capped Union cost including retries
     or a provider-enforced model allowance. Only the fixture owner supplies
     these and injects independently verified final charges or cancellations.
     """

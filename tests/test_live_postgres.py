@@ -114,7 +114,7 @@ def test_documented_order(
 ) -> None:
     """One test, because the fake scheduler numbers its jobs from 100 again."""
     test_live.rehearse_slurm(world, *people)
-    test_live.rehearse_batch(world, *people)
+    test_live.rehearse_union(world, *people)
     scope = world.configure("window", "batch", dict(test_live.BATCH))
     people[0]("window")
     world.execute("window", "start")

@@ -3,6 +3,7 @@ settings = "" # filled copy of development/environment.example.toml
 owner_pin = "" # controlled by the infrastructure owner
 runs = "" # restricted directory with <run-id>.toml and <run-id>.meters.toml
 database_socket = "" # owner-only directory with the broker's .s.PGSQL.5432
+union_config = "" # absolute path of the operator's own sign-in file, never an API key
 writers = ["manual", "scheduled"] # sessions that may hold the lease
 lease_seconds = 300
 

@@ -3,7 +3,7 @@
 import json
 import subprocess
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -11,7 +11,15 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from prima_cell_kg.checkpoint import Attempt, BatchTarget, Hold, Intent, Work, reconcile
+from prima_cell_kg.checkpoint import (
+    Attempt,
+    BatchTarget,
+    Hold,
+    Intent,
+    Work,
+    reconcile,
+    run_name,
+)
 from prima_cell_kg.images import ContainerImage
 from tools.batch_handoff import (
     Inspection,
@@ -21,13 +29,14 @@ from tools.batch_handoff import (
     ProbeEvidence,
     Receipt,
     Recorded,
+    Site,
     inspect,
     plan_probe,
 )
 
 PROJECT = "example-test"
 REGION = "test-region"
-WORKER = f"probe-worker@{PROJECT}.iam.gserviceaccount.com"
+SITE = Site("test-org", "test-jobs", "test-domain", "test-queue", "test-cluster")
 OCI = "sha256:" + "a" * 64
 SQUASHFS = "sha256:" + "b" * 64
 
@@ -44,17 +53,8 @@ def development(registry: str = "test-registry", digest: str = OCI) -> dict[str,
             "private": True,
             "image": f"{repository}/probe@{digest}",
         },
-        "network": f"projects/{PROJECT}/global/networks/test-network",
-        "batch": {
-            "subnetwork": f"projects/{PROJECT}/regions/{REGION}/subnetworks/test-subnet",
-            "machine_type": "test-machine",
-            "billing_tolerance_usd_micros": 0,
-        },
-        "service_accounts": {
-            "reader": WORKER.replace("worker", "reader"),
-            "batch_pull": WORKER,
-        },
-        "proposed_routes": {"batch": {"unit": "usd_micros", "ceiling": 100}},
+        "union": asdict(SITE),
+        "proposed_routes": {"batch": {"unit": "usd_micros", "ceiling": 1000}},
     }
 
 
@@ -64,10 +64,11 @@ def plan(**changes: Any) -> Probe:
     fields: dict[str, Any] = {
         "development": target,
         "owner_project": PROJECT,
-        "worker": target["service_accounts"]["batch_pull"],
         "approved_reference": reference,
         "container": ContainerImage(reference),
-        "maximum_usd_micros": 100,
+        "micros_per_second": 3,
+        "fixed_micros": 10,
+        "maximum_usd_micros": 1000,
     }
     return plan_probe(**(fields | changes))
 
@@ -78,7 +79,7 @@ SAVED = Recorded(
     PROJECT,
     REGION,
     ATTEMPT,
-    f"job-{ATTEMPT.hex}",
+    run_name(ATTEMPT),
     PROBE.request_digest,
     "batch",
     "unknown",
@@ -86,14 +87,14 @@ SAVED = Recorded(
     PROBE.container,
 )
 JOB = Job(
-    f"projects/{PROJECT}/locations/{REGION}/jobs/job-{ATTEMPT.hex}",
+    f"test-org/test-jobs/test-domain/{run_name(ATTEMPT)}",
     ATTEMPT,
     PROBE.request_digest,
-    WORKER,
     f"{development()['registry']}/probe@{OCI}",
 )
 DONE = Observation(JOB, "succeeded", "test-log", b"sum=55")
-FINAL = Receipt(JOB, 30, 30)
+FINAL = Receipt(JOB, 30)
+CHARGE = 30 * 3 + 10
 
 
 def test_recover_after_fixture_writer_exits(tmp_path: Path) -> None:
@@ -126,7 +127,7 @@ for name, record in [("attempt", SAVED), ("backend", JOB)]:
     backend = Job(**load("backend"))
     assert backend.attempt_id != ATTEMPT
     result = inspect(plan(), restored, (replace(DONE, job=backend),))
-    assert result == Inspection("succeeded", sha256(b"sum=55").hexdigest(), 100, True)
+    assert result == Inspection("succeeded", sha256(b"sum=55").hexdigest(), 1000, True)
 
 
 def test_lost_ack_and_delayed_billing() -> None:
@@ -135,15 +136,15 @@ def test_lost_ack_and_delayed_billing() -> None:
     restored = replace(SAVED)
     for state in ("pending", "running", "failed"):
         job = Observation(JOB, state, "test-log")
-        assert inspect(plan(), restored, (job,)) == Inspection(state, None, 100, True)
+        assert inspect(plan(), restored, (job,)) == Inspection(state, None, 1000, True)
     digest = sha256(b"sum=55").hexdigest()
     assert inspect(plan(), restored, (DONE,)) == Inspection(
-        "succeeded", digest, 100, True
+        "succeeded", digest, 1000, True
     )
     saved = replace(restored, state="succeeded", output_digest=digest)
     for _ in range(2):
         assert inspect(plan(), saved, (DONE,), receipt=FINAL) == Inspection(
-            "succeeded", digest, 30, False
+            "succeeded", digest, CHARGE, False
         )
 
 
@@ -153,20 +154,20 @@ def test_lost_ack_and_delayed_billing() -> None:
         {"owner_project": "other-project"},
         {"development": development() | {"environment": "production"}},
         {"development": development() | {"region": ""}},
-        {"development": development() | {"network": "other-network"}},
-        {
-            "development": development()
-            | {"batch": {"subnetwork": "other", "machine_type": "test-machine"}}
-        },
-        {"worker": WORKER.replace("worker", "reader")},
-        {"worker": WORKER.replace("worker", "second")},
-        {"worker": WORKER.replace(PROJECT, "other-project")},
+        {"development": development() | {"union": asdict(SITE) | {"queue": ""}}},
+        {"development": development() | {"union": {"queue": "test-queue"}}},
+        {"development": development() | {"union": asdict(SITE) | {"other": "x"}}},
         {"approved_reference": JOB.image.replace(OCI, SQUASHFS)},
         {"approved_reference": JOB.image.replace("probe@", "other@")},
         {"approved_reference": "latest"},
         {"container": None},
         {"maximum_usd_micros": 0},
-        {"maximum_usd_micros": 101},
+        {"maximum_usd_micros": 1001},
+        # Less than the whole time limit at the approved rate.
+        {"maximum_usd_micros": 909},
+        {"micros_per_second": 0},
+        {"micros_per_second": 3.0},
+        {"fixed_micros": -1},
         {"maximum_usd_micros": True},
     ],
 )
@@ -184,7 +185,7 @@ def test_bad_proposal(changes: dict[str, Any]) -> None:
         replace(SAVED, attempt_id=uuid4()),
         replace(SAVED, job_id=None),
         replace(SAVED, job_id="other"),
-        replace(SAVED, request_digest=plan(maximum_usd_micros=99).request_digest),
+        replace(SAVED, request_digest=plan(maximum_usd_micros=999).request_digest),
         replace(SAVED, state="failed"),
         replace(SAVED, output_digest="0" * 64),
     ],
@@ -209,7 +210,6 @@ def test_checkpoint_drift(recorded: Recorded) -> None:
             for job in [
                 replace(JOB, resource="other"),
                 replace(JOB, attempt_id=uuid4()),
-                replace(JOB, worker="other"),
                 replace(JOB, image="other"),
                 replace(JOB, request_digest="0" * 64),
             ]
@@ -225,10 +225,10 @@ def test_ambiguous_or_conflicting_records(matches: tuple[Observation, ...]) -> N
     "receipt",
     [
         replace(FINAL, job=replace(JOB, resource="other")),
-        replace(FINAL, usage_usd_micros=31),
-        Receipt(JOB, 101, 101),
-        Receipt(JOB, -1, -1),
-        Receipt(JOB, True, 1),
+        # 331 seconds at the approved rate exceed the reservation.
+        Receipt(JOB, 331),
+        Receipt(JOB, -1),
+        Receipt(JOB, True),
     ],
 )
 def test_conflicting_accounting(receipt: Receipt) -> None:
@@ -236,55 +236,18 @@ def test_conflicting_accounting(receipt: Receipt) -> None:
         inspect(PROBE, SAVED, (DONE,), receipt=receipt)
 
 
-def tolerant(tolerance: Any, maximum: int = 100_000) -> Probe:
-    target = development()
-    target["proposed_routes"]["batch"]["ceiling"] = maximum
-    target["batch"]["billing_tolerance_usd_micros"] = tolerance
-    return plan(development=target, maximum_usd_micros=maximum)
+def test_charge_covers_every_recorded_second() -> None:
+    for seconds, charge in ((0, 10), (1, 13), (330, 1000)):
+        result = inspect(PROBE, SAVED, (DONE,), receipt=Receipt(JOB, seconds))
+        assert (result.charged_usd_micros, result.outstanding) == (charge, False)
 
 
-@pytest.mark.parametrize(
-    ("usage", "billed", "accepted"),
-    [
-        (50_000, 50_000, True),
-        (50_000, 100_000, True),
-        (50_000, 0, True),
-        (49_999, 100_000, False),
-        (50_001, 0, False),
-        # Within the tolerance, but above the reservation.
-        (100_000, 100_001, False),
-        (100_001, 100_000, False),
-        (0, -1, False),
-        (-1, 0, False),
-        (1, True, False),
-    ],
-)
-def test_billing_tolerance(usage: int, billed: int, accepted: bool) -> None:
-    probe = tolerant(50_000)
-    saved = replace(SAVED, request_digest=probe.request_digest)
-    job = saved.bind(probe)
-    done = (replace(DONE, job=job),)
-    receipt = Receipt(job, usage, billed)
-    if not accepted:
-        with pytest.raises(ValueError, match="accounting mismatch"):
-            inspect(probe, saved, done, receipt=receipt)
-        return
-    result = inspect(probe, saved, done, receipt=receipt)
-    assert (result.charged_usd_micros, result.outstanding) == (billed, False)
-
-
-@pytest.mark.parametrize("tolerance", [None, 50_001, -1, True, "0"])
-def test_invalid_billing_tolerance(tolerance: Any) -> None:
-    with pytest.raises(ValueError, match="billing tolerance"):
-        tolerant(tolerance)
-
-
-def test_billing_tolerance_is_part_of_the_approved_request() -> None:
-    target = development()
-    del target["batch"]["billing_tolerance_usd_micros"]
-    with pytest.raises(ValueError, match="billing tolerance"):
-        plan(development=target)
-    assert tolerant(1).request_digest != tolerant(2).request_digest
+def test_rate_is_part_of_the_approved_request() -> None:
+    digests = {
+        plan(**changes).request_digest
+        for changes in ({}, {"micros_per_second": 2}, {"fixed_micros": 9})
+    }
+    assert len(digests) == 3
 
 
 def test_no_settlement_while_running() -> None:
@@ -301,28 +264,20 @@ def test_running_cannot_return_to_pending() -> None:
         )
 
 
-def test_v4_request_digest() -> None:
+def test_v5_request_digest() -> None:
     assert PROBE.request_digest == (
-        "f3598cecc191750c12f276c7e4e41dc464b1262e04c6667103faedc0d6bbd0a3"
+        "5a90502b00fdd5fa9a4dea3c95037c712ae75cc932d831bbd585ca2b951f5c98"
     )
 
 
 @pytest.mark.parametrize(
     "probe",
     [
-        plan(
-            development=development()
-            | {"network": f"projects/{PROJECT}/global/networks/other-network"}
+        *(
+            plan(development=development() | {"union": asdict(SITE) | {key: "other"}})
+            for key in asdict(SITE)
         ),
         plan(development=development(registry="other-registry")),
-        plan(
-            development=development()
-            | {"service_accounts": {"batch_pull": WORKER.replace("worker", "second")}}
-        ),
-        plan(
-            development=development()
-            | {"batch": development()["batch"] | {"machine_type": "other-machine"}}
-        ),
         plan(container=replace(PROBE.container, recipe=OCI, squashfs=SQUASHFS)),
         plan(
             development=development(digest=SQUASHFS),
@@ -331,7 +286,7 @@ def test_v4_request_digest() -> None:
                 PROBE.container, reference=JOB.image.replace(OCI, SQUASHFS)
             ),
         ),
-        plan(maximum_usd_micros=99),
+        plan(maximum_usd_micros=999),
     ],
 )
 def test_request_drift(probe: Probe) -> None:
@@ -343,7 +298,7 @@ def test_request_drift(probe: Probe) -> None:
 def test_failed_job_still_costs_money(recorded: Recorded) -> None:
     failed = Observation(JOB, "failed", "test-log")
     assert inspect(PROBE, recorded, (failed,), receipt=FINAL) == Inspection(
-        "failed", None, 30, False
+        "failed", None, CHARGE, False
     )
 
 
@@ -476,7 +431,6 @@ def test_configuration_conflict_keeps_authenticated_execution() -> None:
     attempt = Attempt(intent, SAVED.job_id)
     for conflict in (
         replace(JOB, image=JOB.image.replace(OCI, SQUASHFS)),
-        replace(JOB, worker="other"),
         replace(JOB, request_digest="0" * 64),
     ):
         observed = Observation(conflict, "running", "example-log")

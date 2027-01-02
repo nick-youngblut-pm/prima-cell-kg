@@ -19,9 +19,9 @@ dependencies = [
 [project.optional-dependencies]
 # Only the trusted broker process needs the cloud clients.
 compute = [
-    "google-cloud-batch>=0.17,<1",
-    "google-cloud-logging>=3.11,<4",
+    "flyte==2.15.1",
     "google-cloud-storage>=3,<4",
+    "kubernetes>=32,<36",
 ]
 # Operator commands against the managed database
 live = [

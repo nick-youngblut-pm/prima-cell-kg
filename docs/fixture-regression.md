@@ -25,7 +25,7 @@ unit pass leaves this integration check pending.
    Apply the working and protected Alembic histories. The
    disposable test database holds both schemas so the admission transaction
    can check both. A deployment needs separately administered controls.
-2. Compare the full synthetic registry reference with the Batch probe
+2. Compare the full synthetic registry reference with the Union probe
    record. Pin that same image
    on every reviewed run and reject a changed manifest digest.
    Stage the signed claims. Reject an ambiguous endpoint and a missing

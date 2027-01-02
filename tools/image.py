@@ -288,7 +288,7 @@ def main() -> None:
     reference = plan["gar"]["image"]
     accounts = plan["service_accounts"]
     if options.action == "resolve":
-        # The Batch identity can only read the repository.
+        # This identity can only read the repository.
         token = access_token(accounts["batch_pull"])
         fetch = registry(reference.split("@")[0], token)
         built = pushed(records, options.revision or "")

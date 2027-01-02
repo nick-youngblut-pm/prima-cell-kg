@@ -46,7 +46,7 @@ saved = costs.encode()
 ```
 
 List every [accounting scope](authority.md) that produced the release and
-pass approved exact rates. Slurm and Batch charges form the worker amount.
+pass approved exact rates. Slurm and Union charges form the worker amount.
 An amount stays unknown with no receipt, a missing rate, an outstanding
 reservation or a held scope. The ledger meters no database, storage,
 backup, snapshot or transfer charges, so these stay null until measured

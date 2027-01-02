@@ -41,14 +41,18 @@ def example(settings: Path, pin: Path) -> tuple[Schedule, Probe]:
     development = test_development.plan(settings, pin)
     controls = Controls.from_plan(development)
     cost = Amount(
-        *batch_bound(seconds=330, micros_per_second=2, fixed_micros=30, tries=1)
+        *batch_bound(seconds=300, micros_per_second=2, fixed_micros=30, tries=1)
     )
     # One schedule with every route, so its image also needs the Slurm digests.
     image = ContainerImage(
         development["gar"]["image"], "sha256:" + "c" * 64, "sha256:" + "b" * 64
     )
     probe = batch_plan(
-        development=development, container=image, maximum_usd_micros=cost.units
+        development=development,
+        container=image,
+        micros_per_second=2,
+        fixed_micros=30,
+        maximum_usd_micros=cost.units,
     )
     batch = Work("probe", "batch", probe.request_digest, controls.target)
     overhead = Grant(
@@ -75,7 +79,7 @@ def example(settings: Path, pin: Path) -> tuple[Schedule, Probe]:
                 "staging",
                 3,
             ),
-            Task(Grant(batch, cost, 1), "synthetic", "volume", 330),
+            Task(Grant(batch, cost, 1), "synthetic", "volume", 300),
         ),
         controls=controls,
         publication=PUBLISH,

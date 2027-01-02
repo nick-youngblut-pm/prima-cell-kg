@@ -30,7 +30,8 @@ Specify input IDs, method, expected evidence, validation checks and maximum
 cost. Pin dependencies and retain the [verified image record](../../../containers/README.md)
 for container jobs. Keep the full private Google Artifact Registry reference,
 and platform digest together, with the recipe and SquashFS digests of any Slurm
-conversion. No Slurm cluster is approved. Verify Batch uses the same pinned reference on submission and recovery.
+conversion. No Slurm cluster is approved. Verify the Union job
+uses the same pinned reference on submission and recovery.
 Rehearse the [Batch handoff](../batch-handoff/SKILL.md) offline with
 synthetic records. Submit or resume the probe only through the
 [authorized live path](../../../containers/README.md#run-the-authorized-probe)
@@ -48,8 +49,8 @@ Bound resources and wall time.
   The broker must condition [checkpoint writes](../../../docs/checkpoint-storage.md)
   on storage generation and reject stale holders at dispatch.
 - Persist a unique attempt token first. Use it as the Slurm job name and
-  save the assigned ID on receipt. For a separate Google Cloud Batch recovery
-  test, save the intended job ID before submission.
+  save the assigned ID on receipt. For a separate Union recovery
+  test, save the intended run name before submission.
 - After interruption or lost acknowledgement, reconcile tokens and IDs with
   backend records and staged artifacts. Reconnect to running jobs or reuse
   verified outputs. Never retry an unknown outcome.
