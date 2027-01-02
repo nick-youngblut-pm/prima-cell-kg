@@ -630,6 +630,14 @@ class StateMachine:
                 if matches:
                     record = _record(attempt, self._backend, matches)
                     record = _verify(record, matches[0])
+                # Only a request that got no answer can turn out never to have
+                # run. A job seen once cannot vanish, whatever the ledger says.
+                _require(
+                    bool(matches)
+                    or attempt.state != "pending"
+                    or attempt.intent.work.route != "batch",
+                    "acknowledged job disappeared",
+                )
                 if not matches or record.state == "cancelled":
                     record = self._confirmed_cancel(current.manifest.run, record)
             except Hold as exc:

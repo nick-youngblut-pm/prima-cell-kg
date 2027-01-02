@@ -170,6 +170,8 @@ def development_plan(
     for key in _UNION - {"image_reader"}:
         _name(union[key])
     _name(union["image_reader"], rf"{_PROJECT}@{_PROJECT}\.iam\.gserviceaccount\.com")
+    if union["image_reader"].endswith(f"@{project}.iam.gserviceaccount.com"):
+        raise ValueError("The cluster's image reader belongs to another project")
     if config["retention_seconds"] > 3_155_760_000:
         raise ValueError("Retention exceeds storage limit")
     # Retention covers a whole bucket and would block checkpoint updates.

@@ -30,7 +30,8 @@ outside the checkout and a passing offline rehearsal. Then follow the
   never holds that permission. The broker reserves. It cannot settle.
 - **Submit** with `tools.live ... submit probe`. The broker takes the lease,
   saves the UUID and intended run name, reserves the maximum and only then asks
-  for that one run. Union starts nothing new for a name that exists.
+  for that one run. Union starts nothing new for a name that exists, so the
+  tool reads the run back and compares it before it reports success.
 - **Resume in a fresh session** with `tools.live ... --run-id <run-id> inspect`.
   It needs only the run ID and private configuration. It never submits.
 - **Settle** by giving the printed arguments to the independent accountant.
@@ -107,7 +108,8 @@ outside the checkout and a passing offline rehearsal. Then follow the
   independently confirmed empty search for that exact job. In the live path
   the service itself must deny that the job exists. The same answer lets
   `inspect` accept a cancellation that the accountant already settled after
-  finding no such run with a separate sign-in. Missing evidence is never an empty search. An empty
+  finding no such run with a separate sign-in. It never applies to a job that
+  was acknowledged or seen. Missing evidence is never an empty search. An empty
   search cannot prove execution or cancellation or release a reservation.
 - A duplicate refusal can leave a new UUID in `preparing`. Keep the original
   job and charge separate. Have the accountant check the new UUID for a

@@ -19,7 +19,7 @@ dependencies = [
 [project.optional-dependencies]
 # Only the trusted broker process needs the cloud clients.
 compute = [
-    "flyte==2.15.1",
+    "flyte==2.17.2",
     "google-cloud-storage>=3,<4",
     "kubernetes>=32,<36",
 ]

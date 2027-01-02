@@ -11,10 +11,11 @@ configuration is compared with the request, never the name alone.
 import asyncio
 import json
 import os
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from math import ceil
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Protocol
 
@@ -64,9 +65,21 @@ _CLIENT_VARIABLES = {
     "LOG_LEVEL",
     "LOG_FORMAT",
     "USER_LOG_LEVEL",
-    "_F_SYS_PATH",
     "_U_USE_ACTIONS",
 }
+# Recorded fields that change neither the program, its place nor its identity:
+# provenance, storage of results and the lookup of a cache that stays off.
+_TEMPLATE_NOTES = {"id"}
+_METADATA_NOTES = {"runtime", "discoveryVersion", "generatesDeck"}
+_RUN_NOTES = {
+    "cacheConfig",
+    "clusterPool",  # the cluster itself is checked once the job is placed
+    "maxActionConcurrency",
+    "rawDataStorage",
+    "runStartTime",
+    "taskSpecSource",
+}
+_SECOND = 10**9
 
 
 class Runs(Protocol):
@@ -93,6 +106,10 @@ def specification(probe: Probe) -> dict[str, Any]:
             "capabilities": {"drop": ["ALL"]},
         },
     }
+
+    # Refuse a used volume. Set nothing on the second container, because Union
+    # applies its variables to the first one too.
+    first = {"env": [{"name": "PROBE_FIRST", "value": "1"}]}
     return {
         "queue": probe.site.queue,
         "type": "raw-container",
@@ -101,14 +118,20 @@ def specification(probe: Probe) -> dict[str, Any]:
             "queuedTimeout": f"{QUEUE_SECONDS}s",
             "deadline": f"{WALL_SECONDS}s",
         },
-        "retries": 0,
+        # Neither the task nor the platform may run it again.
+        "retries": {"onSystemError": {}},
         "interruptible": False,
         "inputs": [],
         "outputs": [{"key": "result", "value": {"type": {"simple": "STRING"}}}],
         "primary": _COMPLETE,
-        "collected": "/var/outputs",
-        "identity": None,
+        "data": {
+            "enabled": True,
+            "inputPath": "/var/inputs",
+            "outputPath": "/var/outputs",
+        },
+        "submitter": ["user"],
         "variables": [],
+        "other": {},
         "pod": {
             # Give the pod no cluster credential file and no service addresses.
             **dict.fromkeys(
@@ -125,7 +148,7 @@ def specification(probe: Probe) -> dict[str, Any]:
             "volumes": [{"name": "work", "emptyDir": {"sizeLimit": "16Mi"}}],
             # Both run the unchanged image command. Kubernetes starts the second
             # only after the first succeeded.
-            "initContainers": [{"name": _WRITE, **container}],
+            "initContainers": [{"name": _WRITE, **container, **first}],
             "containers": [{"name": _COMPLETE, **container}],
         },
     }
@@ -148,8 +171,16 @@ def _compact(value: Any) -> Any:
     return value
 
 
+def _rest(value: Mapping[str, Any], known: set[str]) -> dict[str, Any]:
+    return {key: item for key, item in _compact(value).items() if key not in known}
+
+
 def _effective(record: Mapping[str, Any]) -> dict[str, Any]:
-    """Project what the run executes, where and as whom. Omissions equal defaults."""
+    """Project what the run executes, where and as whom. Omissions equal defaults.
+
+    A field that this function does not know lands in `other`, which must stay
+    empty. So a new or unusual setting holds instead of passing unnoticed.
+    """
     action, run = record["action"], record["spec"]
     template = action["task"]["taskTemplate"]
     metadata = template.get("metadata") or {}
@@ -157,70 +188,117 @@ def _effective(record: Mapping[str, Any]) -> dict[str, Any]:
     pod = template.get("k8sPod") or {}
     names = {item["key"] for item in (run.get("envs") or {}).get("values") or []}
     queues = {run.get("queue"), action["metadata"]["task"].get("queue")}
+    config = template.get("config") or {}
+    other = {
+        "template": _rest(
+            template,
+            _TEMPLATE_NOTES | {"type", "metadata", "interface", "config", "k8sPod"},
+        ),
+        "metadata": _rest(
+            metadata,
+            _METADATA_NOTES | {"timeout", "timeouts", "retries", "interruptible"},
+        ),
+        "interface": _rest(interface, {"inputs", "outputs"}),
+        "config": _rest(config, {"primary_container_name"}),
+        "pod": _rest(pod, {"podSpec", "dataConfig"}),
+        "run": _rest(run, _RUN_NOTES | {"queue", "envs", "interruptible"}),
+    }
     return {
         "queue": queues.pop() if len(queues) == 1 else None,
         "type": template.get("type"),
         "timeout": metadata.get("timeout"),
         "timeouts": metadata.get("timeouts"),
-        "retries": int((metadata.get("retries") or {}).get("retries") or 0),
+        # An absent platform limit means that the platform may run it again.
+        "retries": metadata.get("retries"),
         "interruptible": bool(
             metadata.get("interruptible") or run.get("interruptible")
         ),
         "inputs": (interface.get("inputs") or {}).get("variables") or [],
         "outputs": (interface.get("outputs") or {}).get("variables") or [],
-        "primary": (template.get("config") or {}).get("primary_container_name"),
-        "collected": (pod.get("dataConfig") or {}).get("outputPath"),
-        # Any named account, here or in the pod, is a different request.
-        "identity": run.get("securityContext")
-        or template.get("securityContext")
-        or None,
+        "primary": config.get("primary_container_name"),
+        "data": _compact(pod.get("dataConfig") or {}),
+        # A person, not an application with its own key.
+        "submitter": sorted(action["metadata"].get("executedBy") or {}),
         "variables": sorted(names - _CLIENT_VARIABLES),
+        "other": _compact(other),
         "pod": _compact(pod.get("podSpec") or {}),
     }
 
 
-def _time(value: object) -> datetime | None:
+def _time(value: object) -> int | None:
+    """Read UTC nanoseconds, which `datetime` would cut to microseconds."""
+    found = re.fullmatch(
+        r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z",
+        value if isinstance(value, str) else "",
+    )
+    if found is None:
+        return None
     try:
-        return datetime.fromisoformat(value) if isinstance(value, str) else None
+        whole = datetime.fromisoformat(f"{found[1]}+00:00")
     except ValueError:
         return None
+    return int(whole.timestamp()) * _SECOND + int((found[2] or "").ljust(9, "0"))
 
 
-def _times(container: Mapping[str, Any]) -> tuple[datetime | None, datetime | None]:
+def _times(container: Mapping[str, Any]) -> tuple[int | None, int | None]:
     process = container.get("process") or {}
     return _time(process.get("containerStartTime")), _time(
         process.get("containerEndTime")
     )
 
 
+def _pods(attempt: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return (attempt.get("logContext") or {}).get("pods") or []
+
+
 def _in_order(attempt: Mapping[str, Any]) -> bool:
     """The record must show the first container finished before the second began."""
-    pods = (attempt.get("logContext") or {}).get("pods") or []
+    pods = _pods(attempt)
     if len(pods) != 1:
         return False
+    # The service adds its own container beside the first, never the second.
     first = [
         _times(c)
         for c in pods[0].get("initContainers") or []
-        if c["containerName"] == _WRITE
+        if c.get("containerName") == _WRITE
     ]
-    second = [
-        _times(c)
-        for c in pods[0].get("containers") or []
-        if c["containerName"] == _COMPLETE
-    ]
-    if len(first) != 1 or len(second) != 1:
+    second = pods[0].get("containers") or []
+    if len(first) != 1 or [c.get("containerName") for c in second] != [_COMPLETE]:
         return False
-    ((begun, done),), ((started, ended),) = first, second
+    ((begun, done),), (started, ended) = first, _times(second[0])
     if begun is None or done is None or started is None or ended is None:
         return False
     return begun <= done <= started <= ended
 
 
+def _seconds(action: Mapping[str, Any]) -> int | None:
+    """Count from submission to the end, or None if the record contradicts itself."""
+    status = action.get("status") or {}
+    start, end = _time(status.get("startTime")), _time(status.get("endTime"))
+    if start is None or end is None or start >= end:
+        return None
+    steps = []
+    for attempt in action.get("attempts") or []:
+        steps += [_time(attempt.get("startTime")), _time(attempt.get("endTime"))]
+        for pod in _pods(attempt):
+            for key in ("initContainers", "containers"):
+                for container in pod.get(key) or []:
+                    steps += _times(container)
+    # Container times are cut to whole seconds.
+    if any(t is not None and not start - _SECOND < t < end + _SECOND for t in steps):
+        return None
+    return -((start - end) // _SECOND)
+
+
 def _result(record: Mapping[str, Any]) -> bytes | None:
     """Return the stored result only with a complete record of both phases."""
-    attempts = record["action"].get("attempts") or []
+    action = record["action"]
+    attempts = action.get("attempts") or []
     if (
         len(attempts) != 1
+        or (action.get("status") or {}).get("attempts") != 1
+        or attempts[0].get("attempt") != 1
+        or attempts[0].get("phase") != "ACTION_PHASE_SUCCEEDED"
         or not _in_order(attempts[0])
         or record["outputs"] != {"result": _RESULT.decode()}
     ):
@@ -263,18 +341,21 @@ class UnionProbe:
             raise Hold("request outside the approved probe") from None
 
     def submit(self, manifest: Manifest, intent: Intent, now: int, until: int) -> str:
-        name = self._job(intent).resource.rpartition("/")[2]
+        job = self._job(intent)
+        name = job.resource.rpartition("/")[2]
         try:
             created = self.runs.create(
                 name,
                 specification(self.probe),
                 timeout=min(COMMAND_SECONDS, until - now),
             )
+            # Success can also mean that an older run has this name.
+            found = self._observe(job) if created == name else ()
         except Hold:
             raise
         except Exception:  # noqa: BLE001 - suppress provider diagnostics
             raise Hold("unconfirmed Union submission") from None
-        if created != name:
+        if [item.job for item in found] != [job]:
             raise Hold("unexpected Union run")
         return name
 
@@ -286,7 +367,7 @@ class UnionProbe:
         action = found["action"]
         identity = action["id"]["run"]
         resource = "/".join(identity[k] for k in ("org", "project", "domain", "name"))
-        if resource != job.resource:
+        if resource != job.resource or action["id"]["name"] != "a0":
             raise Hold("job identity mismatch")
         attempts = action.get("attempts") or []
         clusters = {a.get("cluster") or "" for a in attempts}
@@ -299,9 +380,7 @@ class UnionProbe:
         status = action.get("status") or {}
         state = _STATES.get(status.get("phase", ""), "unknown")
         if state in ("succeeded", "failed"):
-            start, end = _time(status.get("startTime")), _time(status.get("endTime"))
-            if start is not None and end is not None and start <= end:
-                self.seconds = ceil((end - start).total_seconds())
+            self.seconds = _seconds(action)
         pod = effective["pod"]
         images = {
             c.get("image")
@@ -370,11 +449,12 @@ def task(spec: Mapping[str, Any]) -> Any:
         image=spec["pod"]["containers"][0]["image"],
         command=[],
         outputs={"result": str},
-        output_data_dir=spec["collected"],
+        input_data_dir=spec["data"]["inputPath"],
+        output_data_dir=spec["data"]["outputPath"],
         pod_template=flyte.PodTemplate(
             pod_spec=pod, primary_container_name=spec["primary"]
         ),
-        retries=spec["retries"],
+        retries=flyte.RetryStrategy(count=0, on_system_error=0),
         timeout=flyte.Timeout(
             max_runtime=run, max_queued_time=queued, deadline=deadline
         ),
@@ -391,15 +471,35 @@ class FlyteRuns:
 
     def __init__(self, config: str, site: Site) -> None:
         # An API key or endpoint here silently replaces the operator's sign-in.
-        if any(name.startswith(("FLYTE_", "UNION_")) for name in os.environ):
-            raise Hold("unset every FLYTE_* and UNION_* variable")
-        # The client otherwise sends its error reports to a third party.
-        os.environ["DO_NOT_TRACK"] = "1"
+        # Others change what the client sends with the job.
+        if any(n.startswith(("FLYTE_", "UNION_", "_F_", "_U_")) for n in os.environ):
+            raise Hold("unset every FLYTE_*, UNION_*, _F_* and _U_* variable")
+        # The client otherwise sends its error reports to a third party, and
+        # prints its log between the results of this tool.
+        os.environ["DO_NOT_TRACK"] = os.environ["DISABLE_RICH_LOGGING"] = "1"
         self._config, self._site = config, site
         self._flyte = provider("flyte")
+        self._check_sign_in()
         self._remote = provider("flyte.remote")
         self._errors = provider("connectrpc.errors")
         self._codes = provider("connectrpc.code").Code
+
+    def _check_sign_in(self) -> None:
+        """Accept only a person's own sign-in over a verified connection."""
+        path = Path(self._config)
+        if not path.is_absolute() or not path.is_file():
+            raise Hold("union_config must be the absolute path of a file")
+        found = provider("flyte.config").Config.auto(str(path)).platform
+        if (
+            not found.endpoint
+            or found.auth_mode not in ("Pkce", "DeviceFlow")
+            or found.client_credentials_secret
+            or found.command
+            or found.proxy_command
+            or found.insecure
+            or found.insecure_skip_verify
+        ):
+            raise Hold("union_config must use a person's own sign-in over TLS")
 
     def _call[T](self, action: Callable[[], Awaitable[T]], timeout: int) -> T:
         async def run() -> T:
@@ -425,6 +525,7 @@ class FlyteRuns:
                 version=name,
                 copy_style="none",
                 interruptible=False,
+                interactive_mode=False,
             )
             return str((await context.run.aio(task(spec))).name)
 
@@ -432,6 +533,9 @@ class FlyteRuns:
 
     def get(self, name: str) -> Mapping[str, Any] | None:
         async def action() -> Mapping[str, Any] | None:
+            # A failed sign-in can also answer "not found". Rule that out first.
+            if not (await self._remote.User.get.aio()).subject():
+                raise Hold("no Union sign-in")
             try:
                 run = await self._remote.RunDetails.get.aio(name)
             except self._errors.ConnectError as error:

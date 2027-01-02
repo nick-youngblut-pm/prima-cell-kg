@@ -1,5 +1,6 @@
 """Synthetic import and checkpoint probe. Only run in a dedicated writable volume."""
 
+import os
 from pathlib import Path
 
 import psycopg
@@ -7,9 +8,14 @@ import psycopg
 import prima_cell_kg
 
 
-def probe(directory: Path) -> str:
-    """Verify a known partial sum before completing it in a fresh process."""
+def probe(directory: Path, *, first: bool = False) -> str:
+    """Verify a known partial sum before completing it in a fresh process.
+
+    The first phase refuses a used volume, so it can only write.
+    """
     checkpoint = directory / "checkpoint"
+    if first and any(directory.iterdir()):
+        raise ValueError("The volume is not empty")
     expected = f"v1 {sum(range(1, 5))}\n".encode()
     if not checkpoint.exists():
         with checkpoint.open("xb") as stream:
@@ -31,6 +37,6 @@ def report(result: str, outputs: Path) -> None:
 
 
 if __name__ == "__main__":
-    final = probe(Path("/work"))
+    final = probe(Path("/work"), first="PROBE_FIRST" in os.environ)
     report(final, Path("/var/outputs"))
     print(prima_cell_kg.__name__, psycopg.__version__, final)

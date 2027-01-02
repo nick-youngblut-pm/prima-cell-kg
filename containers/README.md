@@ -193,7 +193,19 @@ every command. An agent may prepare the files and read the output, but never
 holds that permission. The process acts only as `broker` for storage and the
 ledger, whatever login is active, and checks this first. It reaches Union with
 the operator's own sign-in, from the file named by `union_config`. Never create
-an API key, and unset every `FLYTE_*` and `UNION_*` variable. `broker`
+an API key, and unset every `FLYTE_*`, `UNION_*`, `_F_*` and `_U_*` variable.
+The tool refuses a file with a key, a command or an unverified connection. It
+needs the address and a person's sign-in, `Pkce` or `DeviceFlow`:
+
+```yaml
+admin:
+  endpoint: dns:///<union-host>
+  authType: DeviceFlow
+```
+
+Sign in before the first live command with
+`uv run --locked --extra compute flyte --config "$UNION_CONFIG" get project`.
+`broker`
 can reserve but not settle. The accountant is a different person or service on
 a different login. It can settle but not reserve. First
 [grant the permissions](#permissions) and
@@ -205,6 +217,7 @@ $live --run-id "$RUN" scope          # opens no session, prints what the owner a
 $live --run-id "$RUN" start          # creates the checkpoint, reserves the session
 $live --run-id "$RUN" submit probe   # reconciles first, submits at most once
 $live --run-id "$RUN" inspect        # reconnects after any interruption
+$live --run-id "$RUN" status         # prints the saved checkpoint, even on hold
 $live --run-id "$RUN" settle probe   # prints the accountant's receipt arguments
 ```
 
@@ -219,7 +232,8 @@ inspect. Never repeat a submission by hand.
    `enforced_until`. Refresh it within the approved maximum age. The ledger
    always lists all three routes. Give Slurm a limit of one CPU-second, which
    no job fits.
-2. **Submit once.** Run `start`, then `submit probe`. One job checks that its
+2. **Submit once.** Run `start`, then `submit probe`. It reads the accepted run
+   back before it reports success. One job checks that its
    volume is empty, writes the checkpoint in one container and completes it in
    the next.
 3. **Recover in a fresh session.** End the session that submitted. Start a new
@@ -229,12 +243,14 @@ inspect. Never repeat a submission by hand.
    attempt on the approved cluster.
 4. **Settle the job** with `settle probe`. The charge is the time from start to
    end in the run record, queue included and rounded up to whole seconds, at
-   the run file's `micros_per_second` plus `fixed_micros`. Union sends no bill
+   the run file's `micros_per_second` plus `fixed_micros`. Set `max_seconds` to
+   at least 360, because a job stopped at its limit of 300 needs time to end. Union sends no bill
    for one job, so nothing independent confirms the amount. Approve a rate
    above the real cost. A charge above the reservation holds.
 5. **Close the run.** The accountant checks the printed receipt and calls
-   `authority.settle`. Inspect once more, then settle the
-   model session last. A repeated `settle` prints the first output again,
+   `authority.settle`. Inspect once more and repeat `settle probe`, which holds
+   if the recorded time changed. `inspect` alone does not compare the charge.
+   Then settle the model session last. A repeated `settle` prints the first output again,
    because a new time for a settled attempt holds the scope. If that output
    got too old before use, have the accountant confirm that the ledger has no
    receipt for the attempt. Then remove its `.receipt.json` file and repeat.
@@ -255,11 +271,26 @@ No case below assumes that a job did not run.
 | Situation | What to do |
 | --- | --- |
 | The ledger refused a reservation | Fix the printed reason. `inspect` clears the unused attempt after the ledger and the backend both show nothing. |
-| Union refused the request or never answered | Wait at least 15 minutes and `inspect`. If the run is absent, the accountant looks for its exact name twice, a few minutes apart, with a separate sign-in. Only if both checks find none, the accountant settles it as cancelled with zero use. `inspect` then accepts it. |
+| Union refused the request or never answered | Wait at least 15 minutes and `inspect`. If the run is absent, the accountant [looks for its exact name](#look-for-a-run-by-name) twice, a few minutes apart, with a separate sign-in. Only if both checks find none, the accountant settles it as cancelled with zero use. `inspect` then accepts it. |
 | The job succeeded but `inspect` reports incomplete evidence | The record can arrive late. Wait a few minutes and `inspect` again, which never submits. If the result, a container time or the cluster is still missing or wrong, keep the hold. The accountant settles outside this tool. |
 | Someone aborted a job | `inspect`, then `settle`. It counts as failed and settles with its recorded time, even if it never left the queue. |
-| The run record disappeared after submission | Permanent hold. The accountant settles the full reservation, outside this tool. |
+| The run record disappeared after `submit` or `inspect` saw it | Permanent hold, even if the ledger shows a cancellation. The accountant settles the full reservation, outside this tool. |
 | The process died during `inspect` | `inspect` again after the lease expires. This never submits. If an attempt then shows as failed or cancelled, the hold stays and that work needs a new scope. `settle` still works. |
+
+### Look for a run by name
+
+`status` prints the `job_id` of every saved attempt. State `unknown` means that
+the request got no answer. The accountant then asks Union, with their own
+sign-in file and the organization, project and domain from the approved plan:
+
+```sh
+flyte="uv run --locked --extra compute flyte --config $ACCOUNTANT_UNION_CONFIG --org $UNION_ORG"
+$flyte get run --project "$UNION_PROJECT" --domain "$UNION_DOMAIN" --limit 1  # must list a run
+$flyte get run --project "$UNION_PROJECT" --domain "$UNION_DOMAIN" "$JOB_ID"
+```
+
+Only "not found" from the second command, right after the first one worked,
+counts as absent. A sign-in or connection error proves nothing.
 
 ### Permissions
 

@@ -81,7 +81,7 @@ contents, service keys or static database passwords in configuration or logs.
 - Provision or reuse the approved private Docker repository in Google
   Artifact Registry (GAR) as the sole development image source. Restrict
   the writer and readers below to that repository. Reject public, broad
-  inherited or cross-project access. Build once with Cloud Build. Verify the pinned image
+  inherited or cross-project access, except the one cluster account below. Build once with Cloud Build. Verify the pinned image
   digest on pull by every planned reader. Confirm
   each reader cannot push a fresh synthetic tag, change policy or delete an
   image. Verify denied pulls for unrelated accounts. The Union

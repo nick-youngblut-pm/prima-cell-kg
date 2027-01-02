@@ -460,7 +460,7 @@ def test_verified_results_survive_a_hold(env: Fixture, hold: str) -> None:
         with pytest.raises(Hold, match="duplicate"):
             store.dispatch(current, SLURM)
     else:
-        with pytest.raises(Hold, match="unavailable|missing"):
+        with pytest.raises(Hold, match="unavailable|disappeared"):
             store.recover(current)
     env.now = 10
     takeover = acquire(store)
@@ -527,6 +527,32 @@ def test_queued_cancellation_needs_independent_zero_charge(
         Balance("slurm", CAPS["slurm"], Amount(300, 30), 1)
         in retry.manifest.last_budget
     )
+
+
+@pytest.mark.parametrize("seen", [True, False])
+def test_only_an_unanswered_request_can_never_have_run(
+    env: Fixture, seen: bool
+) -> None:
+    store = env.store()
+    current = acquire(store)
+    env.backend.lose_ack = not seen
+    if seen:
+        current = store.dispatch(current, BATCH)
+    else:
+        with pytest.raises(Hold, match="lost"):
+            store.dispatch(current, BATCH)
+        current = store.read(current.lease)
+    key = env.backend.jobs.pop().intent.attempt_id
+    env.ledger.cancelled.add(key)
+    env.ledger.settled[key] = Amount(0)
+    if seen:
+        with pytest.raises(Hold, match="acknowledged job disappeared"):
+            store.recover(current)
+        current = store.read(current.lease)
+        assert current.manifest.attempts[0].state == "pending"
+    else:
+        (attempt,) = store.recover(current).manifest.attempts
+        assert attempt.state == "cancelled"
 
 
 @pytest.mark.parametrize("conflict", ["started", "output", "duplicate"])

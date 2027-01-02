@@ -280,6 +280,8 @@ def test_object_scope(settings: Path, pin: Path) -> None:
         'cluster = "Other"',
         'image_reader = "nodes"',
         'image_reader = "allUsers"',
+        # The cluster's own account, never one of this project.
+        f'image_reader = "test-broker@{PROJECT}.iam.gserviceaccount.com"',
         "",
         'queue = "test-queue"\nfallback = "default"',
     ],

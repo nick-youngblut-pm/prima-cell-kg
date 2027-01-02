@@ -21,8 +21,8 @@ from prima_cell_kg.checkpoint import (
     Hold,
     Manifest,
     MemoryAccounting,
+    run_name,
 )
-from prima_cell_kg.checkpoint_storage import Journal
 from prima_cell_kg.unattended import Schedule
 from tests import test_development
 from tests.test_broker import Fence
@@ -303,7 +303,10 @@ def rehearse_problems(world: World, approve: Approve, apply: Apply) -> None:
         with pytest.raises(Hold, match="missing submission or cancellation"):
             world.execute("refused", *action)
     # Only the accountant can say that nothing ran.
-    (attempt,) = live_status(world, "refused")["attempts"]
+    # Every command holds, but the accountant still learns the exact name.
+    (attempt,) = world.execute("refused", "status")["attempts"]
+    assert attempt["job_id"] == run_name(UUID(attempt["attempt"]))
+    assert attempt["state"] == "unknown"
     cancelled = receipt | {
         "attempt": str(UUID(attempt["attempt"])),
         "receipt_id": "refused",
@@ -330,14 +333,6 @@ def rehearse_problems(world: World, approve: Approve, apply: Apply) -> None:
     apply("stopped", receipt)
     world.execute("stopped", "inspect")
     assert world.service.created == created + 1
-
-
-def live_status(world: World, run_id: str) -> Result:
-    """Read the saved checkpoint of a run that is on hold."""
-    config = live._load(world.root / "live.toml", live.Config)
-    item = live.approved(config, PROJECT, run_id)
-    journal = Journal(world.bucket, item.schedule.run(item.file.policy))
-    return live.status(journal.read().manifest)
 
 
 class Ledger(MemoryAccounting):
@@ -479,7 +474,7 @@ def test_refused_batch_reservation_recovers(local: Local) -> None:
     ledger.ceilings["batch"] = Amount(1)
     with pytest.raises(Hold, match="insufficient budget"):
         world.execute("cloud", "submit", "probe")
-    assert not ledger.reserved and not live_status(world, "cloud")["attempts"]
+    assert not ledger.reserved and not world.execute("cloud", "status")["attempts"]
     ledger.ceilings["batch"] = Amount(690)
     assert not world.execute("cloud", "inspect")["attempts"]
     world.execute("cloud", "submit", "probe")
@@ -548,6 +543,15 @@ def test_run_file_cannot_choose_the_queue(local: Local) -> None:
     path = world.root / "cloud.toml"
     path.write_text(path.read_text() + 'queue = "other"\n')
     with pytest.raises(Hold, match="invalid private configuration"):
+        world.execute("cloud", "scope")
+
+
+def test_only_synthetic_work_may_run_on_union(local: Local) -> None:
+    world = local.world
+    world.configure("cloud", "batch", dict(BATCH))
+    path = world.root / "cloud.toml"
+    path.write_text(path.read_text().replace('"synthetic"', '"real"'))
+    with pytest.raises(Hold, match="only synthetic work"):
         world.execute("cloud", "scope")
 
 

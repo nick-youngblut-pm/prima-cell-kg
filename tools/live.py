@@ -249,6 +249,9 @@ def approved(config: Config, project: str, run_id: str) -> Approved:
             )
     if file.batch is not None:
         batch = file.batch
+        # The pod shares a cluster, its network and its identity with others.
+        if file.data_class != "synthetic":
+            raise Hold("only synthetic work may run on Union")
         cost = batch_bound(
             seconds=batch.max_seconds,
             micros_per_second=batch.micros_per_second,
@@ -420,6 +423,7 @@ def status(manifest: Manifest) -> dict[str, Any]:
             }
             for a in manifest.attempts
         ],
+        "preparing": manifest.preparing and manifest.preparing.intended_id,
         "balances": [asdict(b) for b in manifest.last_budget],
     }
 
@@ -523,6 +527,7 @@ def _parser() -> argparse.ArgumentParser:
         action.add_argument("--holder", default="manual")
         if name == "submit":
             action.add_argument("work", choices=("write", "resume", "probe"))
+    actions.add_parser("status", help="print the saved checkpoint, even on hold")
     action = actions.add_parser("settle", help="print a receipt for the accountant")
     action.add_argument("work", choices=("write", "resume", "probe"))
     return parser
@@ -541,6 +546,8 @@ def execute(argv: list[str], clients: Clients) -> dict[str, Any]:
             return submit(live, options.holder, options.work)
         if options.action == "inspect":
             return inspect(live, options.holder)
+        if options.action == "status":
+            return status(live.journal.read().manifest)
         return settle(live, options.work)
 
 

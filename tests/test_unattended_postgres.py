@@ -344,7 +344,10 @@ def test_batch_cancellation_needs_independent_nonexecution(
     ledger: ScheduledAccounting, evidence: BatchEvidence
 ) -> None:
     store, backend, current = begin(ledger)
-    current = store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
+    backend.lose_ack = True
+    with pytest.raises(Hold, match="lost acknowledgement"):
+        store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
+    current = store.read(current.lease)
     job = recorded(
         current.manifest.attempts[0],
         current.manifest.run.require_container(ledger.schedule.controls.target),

@@ -29,6 +29,6 @@ max_attempts = 1
 
 # One container job on Union
 [batch]
-max_seconds = 0 # from acceptance, more than the job's own limit of 300
+max_seconds = 0 # from acceptance, at least 360: the job's limit of 300 and time to stop
 micros_per_second = 0 # approved all-in rate for one CPU and 512 MiB
 fixed_micros = 0
