@@ -400,6 +400,8 @@ def test_both_phases_on_one_volume(tmp_path: Path) -> None:
     assert (outputs / "result").read_text() == "sum=55"
 
 
+# The client's own warnings print local paths, which the CI output scan refuses.
+@pytest.mark.filterwarnings("ignore:Support for class-based:DeprecationWarning")
 def test_official_client_sends_the_exact_request(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
