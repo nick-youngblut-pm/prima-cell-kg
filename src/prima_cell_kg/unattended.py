@@ -291,7 +291,7 @@ class Schedule:
             limit = routes[work.route]
             _require(
                 _positive(task.max_seconds)
-                and (work.route != "batch" or task.max_seconds >= 300)
+                and (work.route != "batch" or task.max_seconds >= 600)
                 and grant.maximum.units > 0
                 and grant.maximum.fits(Amount(limit.ceiling, limit.gpu_seconds_ceiling))
                 and _positive(grant.max_attempts)

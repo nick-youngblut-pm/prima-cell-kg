@@ -1,7 +1,8 @@
 # Development container and recovery probe
 
 One synthetic CPU probe writes a checkpoint and completes it in a fresh
-container. For M1, one Google Cloud Batch job runs both phases. The Slurm path
+container. For M1, one job on [Union](https://www.union.ai/docs/v2/union/)
+runs both phases. The ledger calls this route `batch`. The Slurm path
 is tested offline but has no approved cluster, so leave it
 [disabled](#slurm-is-disabled). Rehearse the probe offline first. The [live path](#run-the-authorized-probe)
 needs the owner's approval of the exact scope in the protected ledger. No site
@@ -17,7 +18,7 @@ or preemption safety.
 ## Prepare the private image
 
 An owner authorizes each step below as provisioning, outside any scheduled
-run. Batch pulls the resolved image directly. Only Slurm needs `convert`, and a
+run. The cluster pulls the resolved image directly. Only Slurm needs `convert`, and a
 schedule refuses Slurm work until both conversion digests exist. Use a new
 restricted record directory.
 
@@ -54,7 +55,7 @@ the approved manifest and writes the recipe that `provenance.py` verifies.
    amd64 OCI **platform manifest**. If published through an index, resolve
    and verify its child. Record the full immutable reference
    `<region>-docker.pkg.dev/<project>/<repository>/<image>@sha256:<hex>`.
-   Use that same reference for the Batch job and any conversion. Reject tags,
+   Use that same reference for the Union job and any conversion. Reject tags,
    index digests, local image IDs and the base digest as substitutes.
 3. **Slurm only.** On an approved isolated converter, fetch by that digest. Verify the raw
    manifest bytes, config and every layer against their descriptors. Convert
@@ -82,13 +83,13 @@ No cluster is approved. Keep the route closed in four places:
   [live.example.toml](live.example.toml). The tool then refuses every Slurm run.
 - Set the shared and per-run Slurm limits to one CPU-second and no GPU-seconds.
   The ledger still needs a source for the route. Use `slurm-disabled` as its
-  `source_id` and the same `max_age_seconds` as Batch, because the shortest age
+  `source_id` and the same `max_age_seconds` as `[batch]`, because the shortest age
   limits every route. In each meters file, the infrastructure owner confirms
   under `[routes.slurm]` that no cluster can be reached.
 - Delete `worker_region` and the `worker` and `converter` accounts from the
   [development settings](../development/environment.example.toml). Create
   neither account.
-- Delete `recipe` and `squashfs` from each Batch run file.
+- Delete `recipe` and `squashfs` from each Union run file.
 
 Before anyone uses a new cluster, the owner must approve it and the next three
 sections must be checked against it. They were written for another site.
@@ -189,8 +190,22 @@ cloud clients with `uv sync --locked --extra compute`.
 
 An operator whom the owner allows to act as the plan's `broker` account runs
 every command. An agent may prepare the files and read the output, but never
-holds that permission. The process acts only as `broker` for storage, Batch,
-logs and the ledger, whatever login is active, and checks this first. `broker`
+holds that permission. The process acts only as `broker` for storage and the
+ledger, whatever login is active, and checks this first. It reaches Union with
+the operator's own sign-in, from the file named by `union_config`. Never create
+an API key, and unset every `FLYTE_*`, `UNION_*`, `_F_*` and `_U_*` variable.
+The tool refuses a file with a key, a command or an unverified connection. It
+needs the address and a person's sign-in, `Pkce` or `DeviceFlow`:
+
+```yaml
+admin:
+  endpoint: dns:///<union-host>
+  authType: DeviceFlow
+```
+
+Sign in before the first live command with
+`uv run --locked --extra compute flyte --config "$UNION_CONFIG" get project`.
+`broker`
 can reserve but not settle. The accountant is a different person or service on
 a different login. It can settle but not reserve. First
 [grant the permissions](#permissions) and
@@ -202,14 +217,9 @@ $live --run-id "$RUN" scope          # opens no session, prints what the owner a
 $live --run-id "$RUN" start          # creates the checkpoint, reserves the session
 $live --run-id "$RUN" submit probe   # reconciles first, submits at most once
 $live --run-id "$RUN" inspect        # reconnects after any interruption
-$live --run-id "$RUN" settle probe \
-  --usage-usd-micros "$USAGE" --billed-usd-micros "$BILLED" \
-  --receipt-id "$RECEIPT" --observed-at "$OBSERVED"
+$live --run-id "$RUN" status         # prints the saved checkpoint, even on hold
+$live --run-id "$RUN" settle probe   # prints the accountant's receipt arguments
 ```
-
-The last command prints the accountant's receipt arguments. Give both amounts
-in millionths of a USD. `$OBSERVED` is when the billing
-source was read, in Unix seconds. Batch settlement needs all four values.
 
 Every action takes the lease, does one thing and returns the lease. A session
 that died keeps it for at most `lease_seconds`. Any `Hold` means stop and
@@ -222,27 +232,28 @@ inspect. Never repeat a submission by hand.
    `enforced_until`. Refresh it within the approved maximum age. The ledger
    always lists all three routes. Give Slurm a limit of one CPU-second, which
    no job fits.
-2. **Submit once.** Run `start`, then `submit probe`. One job checks that its
+2. **Submit once.** Run `start`, then `submit probe`. It reads the accepted run
+   back before it reports success. One job checks that its
    volume is empty, writes the checkpoint in one container and completes it in
    the next.
 3. **Recover in a fresh session.** End the session that submitted. Start a new
    one with only the run ID and the private configuration, and run `inspect`
-   until the job succeeded. Success needs exactly one log line from each phase,
-   with `sum=55` from the second.
-4. **Settle Batch** with `settle probe`.
-   Settlement needs the final priced usage and billing, both in USD before
-   credits. Wait until all of the job's billing rows have posted, and count
-   each row once. The tool cannot check this. The two amounts may differ by at
-   most the owner pin's `batch_billing_tolerance_usd_micros`, in either
-   direction, and the billed amount is charged. Neither may exceed the
-   reservation. The output also shows the priced usage, so the accountant can
-   see an accepted difference. A tolerance at or above the reservation accepts
-   any bill within it, even zero, so pin a smaller value for small jobs. The
-   owner approved up to 50,000 millionths (0.05 USD) per job for M1
-   development.
+   until the job succeeded. Success needs the stored result `sum=55` and a
+   record that the first container ended before the second began, in the
+   last attempt and on the approved cluster. Union repeats an attempt by itself
+   if the platform lost it, for example with its node. That is still the same
+   job and the same reservation. Never submit again because of it.
+4. **Settle the job** with `settle probe`. The charge is the time from start to
+   end in the run record, queue and repeated attempts included and rounded up
+   to whole seconds, at the run file's `micros_per_second` plus `fixed_micros`.
+   The job's limit of 600 seconds covers all attempts together. Set
+   `max_seconds` to at least 660, because a job stopped there needs time to end.
+   Union sends no bill for one job, so nothing independent confirms the amount. Approve a rate
+   above the real cost. A charge above the reservation holds.
 5. **Close the run.** The accountant checks the printed receipt and calls
-   `authority.settle`. Inspect once more, then settle the
-   model session last. A repeated `settle` prints the first output again,
+   `authority.settle`. Inspect once more and repeat `settle probe`, which holds
+   if the recorded time changed. `inspect` alone does not compare the charge.
+   Then settle the model session last. A repeated `settle` prints the first output again,
    because a new time for a settled attempt holds the scope. If that output
    got too old before use, have the accountant confirm that the ledger has no
    receipt for the attempt. Then remove its `.receipt.json` file and repeat.
@@ -253,8 +264,7 @@ ceilings only, so the approver must check the sum.
 
 **Recovery needs an open session.** Every inspection checks the original model
 reservation. It must still be unsettled, and `session_seconds` must not have
-passed. Allow for the queue, the job, a later recovery and the posting of all
-billing rows. After it expires
+passed. Allow for the queue, the job and a later recovery. After it expires
 the accountant reconciles outside this tool.
 
 ### When a run is on hold
@@ -264,11 +274,26 @@ No case below assumes that a job did not run.
 | Situation | What to do |
 | --- | --- |
 | The ledger refused a reservation | Fix the printed reason. `inspect` clears the unused attempt after the ledger and the backend both show nothing. |
-| Batch refused the request or never answered | Wait at least 15 minutes and `inspect`. If the job is absent, the accountant looks for its creation in the audit log twice, a few minutes apart, because entries can arrive late. Only if both checks find none, the accountant settles it as cancelled with zero use. `inspect` then accepts it. |
-| The job succeeded but `inspect` reports incomplete evidence | Log lines can arrive late. Wait a few minutes and `inspect` again, which never submits. If a line is still missing or any line is repeated, keep the hold. The accountant settles from billing records, outside this tool. |
-| Someone cancelled a job | `inspect`, then `settle`. A job that never started settles as cancelled. One that started counts as failed and settles with its real usage. |
-| Someone deleted a Batch job | Permanent hold. The accountant settles from billing records, outside this tool. Never delete a job before settlement. |
+| Union refused the request or never answered | Wait at least 15 minutes and `inspect`. If the run is absent, the accountant [looks for its exact name](#look-for-a-run-by-name) twice, a few minutes apart, with a separate sign-in. Only if both checks find none, the accountant settles it as cancelled with zero use. `inspect` then accepts it. |
+| The job succeeded but `inspect` reports incomplete evidence | The record can arrive late. Wait a few minutes and `inspect` again, which never submits. If the result, a container time or the cluster is still missing or wrong, keep the hold. The accountant settles outside this tool. |
+| Someone aborted a job | `inspect`, then `settle`. It counts as failed and settles with its recorded time, even if it never left the queue. |
+| The run record disappeared after `submit` or `inspect` saw it | Permanent hold, even if the ledger shows a cancellation. The accountant settles the full reservation, outside this tool. |
 | The process died during `inspect` | `inspect` again after the lease expires. This never submits. If an attempt then shows as failed or cancelled, the hold stays and that work needs a new scope. `settle` still works. |
+
+### Look for a run by name
+
+`status` prints the `job_id` of every saved attempt. State `unknown` means that
+the request got no answer. The accountant then asks Union, with their own
+sign-in file and the organization, project and domain from the approved plan:
+
+```sh
+flyte="uv run --locked --extra compute flyte --config $ACCOUNTANT_UNION_CONFIG --org $UNION_ORG"
+$flyte get run --project "$UNION_PROJECT" --domain "$UNION_DOMAIN" --limit 1  # must list a run
+$flyte get run --project "$UNION_PROJECT" --domain "$UNION_DOMAIN" "$JOB_ID"
+```
+
+Only "not found" from the second command, right after the first one worked,
+counts as absent. A sign-in or connection error proves nothing.
 
 ### Permissions
 
@@ -277,19 +302,27 @@ Grant each on the named resource, not on the project, where possible.
 | Identity | Permission | Needed by |
 | --- | --- | --- |
 | Operator | Token creator on `batch_pull` and `broker` | `resolve`, all live commands |
+| Operator | Own Union sign-in that can run jobs in the planned project, domain and queue | `submit probe`, `inspect`, `settle probe` |
 | Operator | Cloud Build editor, account user on `image_publisher`, bucket metadata read on the dev bucket, object create under `build-source/` | `build` |
 | Operator | IAP tunnel user and OS Login on the tunnel VM, instance read | Database route |
 | `image_publisher` | Writer on the image repository, object read under `build-source/` in the dev bucket, log writer | `build` |
 | `broker` | Bucket metadata read on the dev bucket, and object read, create and delete under its `checkpoints/`. Replacing an object needs delete | All live commands except `scope` |
 | `broker` | Cloud SQL client and instance user, database login enrolled by the [database script](../development/README.md) | All live commands except `scope` |
 | `broker` | Service usage consumer on the project | Every Google API call |
-| `broker` | Batch job editor, account user on `batch_pull`, log viewer | `submit probe`, `inspect`, `settle probe` |
-| `batch_pull` | Reader on the image repository, Batch agent reporter, log writer | `resolve`, the Batch job |
-| `accountant` | Cloud SQL client and instance user, enrolled database login, audit log and billing read | Settlement |
+| `batch_pull` | Reader on the image repository | `resolve` |
+| The cluster's node account, `image_reader` in the settings | Reader on the image repository only | The Union job |
+| `accountant` | Cloud SQL client and instance user, enrolled database login, a separate Union sign-in | Settlement |
 
-The owner enables the Artifact Registry, Batch, Cloud Build, Cloud SQL Admin,
+The owner enables the Artifact Registry, Cloud Build, Cloud SQL Admin,
 Compute Engine, IAM Credentials, IAP, Logging and Storage APIs. The tools never
-enable a service. The run needs only the private dev bucket, which must exist
+enable a service. The node account belongs to the
+cluster's own cloud project. The owner must approve that grant.
+
+**The pod is not isolated.** It runs on a shared cluster, can reach the network
+and could use the cluster's shared identity. It gets no service account token
+file, secret or input. Run only synthetic work this way.
+
+The run needs only the private dev bucket, which must exist
 before `build`. Otherwise `gcloud` may create it without the planned access
 settings. `build` uploads its source to `build-source/` in that bucket, never
 to the project's shared Cloud Build bucket.

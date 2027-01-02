@@ -1,11 +1,9 @@
 # Copy outside the checkout. Fill every field. Limits must be positive except GPU seconds.
 environment = "development"
 project = ""
-region = "" # common Cloud SQL, storage, registry and Batch region
+region = "" # common Cloud SQL, storage and registry region, also the cluster's
 worker_region = "" # Slurm only. Delete it, worker and converter together
 network = ""
-batch_subnetwork = "" # in the common region, with private Google access
-batch_machine_type = "" # fixes the price of the one-job recovery test
 instance = ""
 dev_bucket = "" # working files: build sources and run checkpoints
 release_bucket = "" # finished releases only, because retention covers all of it
@@ -19,6 +17,15 @@ managed_credential_name = "" # dedicated to ingestion only
 max_parallel_jobs = 0 # concurrent jobs across the run
 max_attempts = 0 # per work item, including the initial attempt
 
+# Where container jobs run. The plan names one queue and never falls back.
+[union]
+org = ""
+project = ""
+domain = ""
+queue = "" # also named on every submission, or the default cluster runs the job
+cluster = "" # as shown on a finished run of that queue, verified on recovery
+image_reader = "" # full email of the cluster's node account, which pulls images
+
 [databases]
 private = "" # independent working and protected schemas
 snapshot = ""
@@ -30,7 +37,7 @@ producer = ""
 worker = "" # Slurm only
 image_publisher = ""
 converter = "" # Slurm only
-batch_pull = ""
+batch_pull = "" # reads the registry to resolve the image digest
 ingestion = ""
 admission = ""
 publication = ""
@@ -50,6 +57,7 @@ gpu_seconds = 0 # zero forbids GPU use
 source_id = ""
 max_age_seconds = 0
 
+# Container jobs on Union, charged as recorded seconds at the run's approved rate
 [batch]
 usd_micros = 0
 source_id = ""

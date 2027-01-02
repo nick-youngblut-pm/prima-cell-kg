@@ -4,7 +4,7 @@ import os
 import tomllib
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -55,6 +55,8 @@ def settings(tmp_path: Path) -> Path:
                 name = "a" * 64
             if key in {"private", "snapshot", "sibling"}:
                 name = key
+            if key == "image_reader":
+                name = "test-nodes@other-project.iam.gserviceaccount.com"
             line = f'{key} = "{name}"'
         lines.append(line.replace(" = 0", " = 10"))
     path = tmp_path / "input.toml"
@@ -155,37 +157,31 @@ def test_plan(settings: Path, pin: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         "image": f"{repository}/probe@sha256:" + "a" * 64,
         "writer": "image_publisher",
         "readers": ["converter", "batch_pull"],
+        "cluster_reader": "test-nodes@other-project.iam.gserviceaccount.com",
     }
     image = ContainerImage(
         result["gar"]["image"], "sha256:" + "c" * 64, "sha256:" + "b" * 64
     )
     assert image.matches_target(PROJECT, result["region"])
     assert result["project_number"] == 42
-    assert result["batch"] == {
-        "subnetwork": f"projects/{PROJECT}/regions/test-region"
-        "/subnetworks/test-batch-subnetwork",
-        "machine_type": "test-batch-machine-type",
-        "worker": "batch_pull",
-        "billing_tolerance_usd_micros": 0,
+    assert result["union"] == {
+        "org": "test-org",
+        "project": PROJECT,
+        "domain": "test-domain",
+        "queue": "test-queue",
+        "cluster": "test-cluster",
     }
-    # Only the identity that can read the registry may run the Batch job.
-    for duty, account in result["service_accounts"].items():
-
-        def propose(worker: str = account) -> str:
-            return plan_probe(
-                result,
-                owner_project=PROJECT,
-                worker=worker,
-                approved_reference=image.reference,
-                container=image,
-                maximum_usd_micros=1,
-            ).worker
-
-        if duty == "batch_pull":
-            assert propose() == account
-        else:
-            with pytest.raises(ValueError, match="registry reader"):
-                propose()
+    routes = {"batch": {"unit": "usd_micros", "ceiling": 600}}
+    probe = plan_probe(
+        result | {"proposed_routes": routes},
+        owner_project=PROJECT,
+        approved_reference=image.reference,
+        container=image,
+        micros_per_second=1,
+        fixed_micros=0,
+        maximum_usd_micros=600,
+    )
+    assert asdict(probe.site) == result["union"]
     database = result["sql"]
     assert database["administrator"] == f"test-admin@{PROJECT}.iam"
     assert database["roles"] == tomllib.loads(pin.read_text())["roles"]
@@ -277,22 +273,26 @@ def test_object_scope(settings: Path, pin: Path) -> None:
     assert journal.name.startswith(checkpoint)
 
 
-def test_billing_tolerance_comes_only_from_the_owner(settings: Path, pin: Path) -> None:
-    field = "batch_billing_tolerance_usd_micros"
-    original = pin.read_text()
-    assert f"{field} = 0 " in original
-    pin.write_text(original.replace(f"{field} = 0 ", f"{field} = 50000 "))
-    assert plan(settings, pin)["batch"]["billing_tolerance_usd_micros"] == 50_000
-    for line in (f"{field} = 50001 ", f"{field} = -1 ", f"{field} = true ", "# "):
-        pin.write_text(original.replace(f"{field} = 0 ", line))
-        with pytest.raises(ValueError):
-            plan(settings, pin)
-    # The workload settings cannot supply it, with or without the pin.
-    settings.write_text(f"{field} = 50000\n" + settings.read_text())
-    for text in (original, original.replace(f"{field} = 0 ", "# ")):
-        pin.write_text(text)
-        with pytest.raises(ValueError, match="development"):
-            plan(settings, pin)
+@pytest.mark.parametrize(
+    "line",
+    [
+        'queue = ""',
+        'cluster = "Other"',
+        'image_reader = "nodes"',
+        'image_reader = "allUsers"',
+        # The cluster's own account, never one of this project.
+        f'image_reader = "test-broker@{PROJECT}.iam.gserviceaccount.com"',
+        "",
+        'queue = "test-queue"\nfallback = "default"',
+    ],
+)
+def test_union_target_is_complete(settings: Path, pin: Path, line: str) -> None:
+    key = line.partition(" = ")[0] or "domain"
+    text = settings.read_text()
+    (old,) = [x for x in text.splitlines() if x.startswith(f"{key} = ")]
+    settings.write_text(text.replace(old, line))
+    with pytest.raises(ValueError):
+        plan(settings, pin)
 
 
 def test_cpu_only(settings: Path, pin: Path) -> None:

@@ -43,9 +43,9 @@ HISTORIES: dict[str, History] = {
 _ROUTES = {"slurm": "cpu_seconds", "batch": "usd_micros", "model": "tokens"}
 _NAME = r"[a-z][a-z0-9-]{0,61}[a-z0-9]"
 _PROJECT = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
-# The most a final Batch bill may differ from priced usage, 0.05 USD per job.
-# The owner approved this for M1 development. The pin sets the value in force.
-MAX_BILLING_TOLERANCE_USD_MICROS = 50_000
+# Where `batch` jobs run. The image reader pulls for the cluster and belongs to
+# another project, so it is named in full.
+_UNION = {"org", "project", "domain", "queue", "cluster", "image_reader"}
 
 
 def _fields(value: object, fields: set[str]) -> dict[str, Any]:
@@ -109,7 +109,6 @@ def development_plan(
             {
                 "development_project",
                 "development_project_number",
-                "batch_billing_tolerance_usd_micros",
                 "iam_marker",
                 "administrator",
                 "allow_postgres_creator",
@@ -124,9 +123,6 @@ def development_plan(
         raise ValueError("Invalid private development configuration") from None
     project = _name(pin["development_project"], _PROJECT)
     project_number = _limit(pin["development_project_number"])
-    tolerance = _limit(pin["batch_billing_tolerance_usd_micros"], minimum=0)
-    if tolerance > MAX_BILLING_TOLERANCE_USD_MICROS:
-        raise ValueError("Batch billing tolerance exceeds the approved maximum")
     if pin["iam_marker"] not in ("", "cloudsqliamserviceaccount"):
         raise ValueError("Unsupported IAM marker")
     allow_creator = pin["allow_postgres_creator"]
@@ -141,8 +137,6 @@ def development_plan(
     names = {
         "region",
         "network",
-        "batch_subnetwork",
-        "batch_machine_type",
         "instance",
         "dev_bucket",
         "release_prefix",
@@ -164,13 +158,20 @@ def development_plan(
         config,
         names
         | bounds
-        | {"image_sha256", "environment", "project", "accounts", "databases", *_ROUTES},
+        | {"image_sha256", "environment", "project", "accounts", "databases"}
+        | {"union", *_ROUTES},
     )
     for key in names:
         _name(config[key])
     _name(config["image_sha256"], r"[0-9a-f]{64}")
     for key in bounds:
         _limit(config[key])
+    union = _fields(config["union"], _UNION)
+    for key in _UNION - {"image_reader"}:
+        _name(union[key])
+    _name(union["image_reader"], rf"{_PROJECT}@{_PROJECT}\.iam\.gserviceaccount\.com")
+    if union["image_reader"].endswith(f"@{project}.iam.gserviceaccount.com"):
+        raise ValueError("The cluster's image reader belongs to another project")
     if config["retention_seconds"] > 3_155_760_000:
         raise ValueError("Retention exceeds storage limit")
     # Retention covers a whole bucket and would block checkpoint updates.
@@ -228,13 +229,7 @@ def development_plan(
         "region": region,
         "worker_region": config.get("worker_region"),
         "network": f"projects/{project}/global/networks/{config['network']}",
-        "batch": {
-            "subnetwork": f"projects/{project}/regions/{region}"
-            f"/subnetworks/{config['batch_subnetwork']}",
-            "machine_type": config["batch_machine_type"],
-            "worker": "batch_pull",
-            "billing_tolerance_usd_micros": tolerance,
-        },
+        "union": {key: union[key] for key in sorted(_UNION - {"image_reader"})},
         "registry": repository,
         "gar": {
             "format": "DOCKER",
@@ -242,6 +237,7 @@ def development_plan(
             "image": f"{repository}/{config['image']}@sha256:{config['image_sha256']}",
             "writer": "image_publisher",
             "readers": ["converter", "batch_pull"] if external else ["batch_pull"],
+            "cluster_reader": union["image_reader"],
         },
         "managed_credential": {
             "project": project,

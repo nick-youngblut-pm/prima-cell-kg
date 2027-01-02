@@ -86,7 +86,7 @@ seconds, and the following integer limits. Round rates and durations up.
 | Route | Ceiling and per-attempt bound | Required independent source |
 | --- | --- | --- |
 | slurm | Total CPU-seconds and GPU-seconds, each from allocated count times enforced wall time including grace and overrun. Verify that requeue is disabled. One hour is 3,600 seconds. | Scheduler accounting |
-| batch | USD millionths for all capped resources, billable duration, fixed charges and all tries | Reconciled backend and billing records |
+| batch | USD millionths for all capped resources, billable duration, fixed charges and all tries | Recorded run time at the approved rate, for Union jobs |
 | model | Enforced total tokens across the main session and delegates, including all billable token classes | Provider or independent administrator meter |
 
 Set the GPU ceiling and request to zero outside Slurm. Disable routes with

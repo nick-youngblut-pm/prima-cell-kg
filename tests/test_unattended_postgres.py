@@ -89,7 +89,7 @@ class BatchEvidence:
         return ProbeEvidence(
             self.probe,
             self.saved_container,
-            330,
+            600,
             self.matches,
             self.nonexecution,
         )
@@ -146,7 +146,7 @@ def approved(
         logins["accountant"],
         schedule,
         "v1",
-        tuple(Meter(key, limit, now, now + 900) for limit in limits),
+        tuple(Meter(key, limit, now, now + 1200) for limit in limits),
         evidence,
     )
 
@@ -210,7 +210,7 @@ def test_lost_ack_and_delayed_billing(
     with pytest.raises(Hold):
         broker.dispatch(current, SECOND)
     assert resumed.db.execute(BALANCE, (schedule.scope_id, "batch")).fetchone() == (
-        690,
+        630,
         0,
         1,
     )
@@ -241,13 +241,11 @@ def test_lost_ack_and_delayed_billing(
         probe,
         saved_probe,
         evidence.matches,
-        receipt=Receipt(bound, 315, 315),
+        receipt=Receipt(bound, 20),
     )
     settle(resumed, bound.attempt_id, final.charged_usd_micros)
     current = broker.recover(current)
-    assert (
-        Balance("batch", Amount(1000), Amount(315), 0) in current.manifest.last_budget
-    )
+    assert Balance("batch", Amount(1000), Amount(50), 0) in current.manifest.last_budget
     assert Balance("model", Amount(10), Amount(10), 1) in current.manifest.last_budget
     with pytest.raises(Hold, match="retry limit"):
         broker.dispatch(current, work)
@@ -273,7 +271,7 @@ def test_probe_blocks_recovery_and_new_work(
         bound = replace(bound, attempt_id=uuid4())
     output = b"wrong" if problem == "bytes" else b"sum=55"
     finish(backend, output)
-    # Without both phases in its log, the adapter reports no result at all.
+    # Without a record of both phases, the adapter reports no result at all.
     staged = None if problem == "phases" else output
     log = "" if problem == "log" else "example-log"
     evidence.matches = (Observation(bound, "succeeded", log, staged),)
@@ -308,12 +306,12 @@ def test_probe_cannot_use_a_mismatched_grant(
     schedule, probe = example
     *others, task = schedule.tasks
     assert schedule.container is not None
-    assert probe.maximum_usd_micros == 690
+    assert probe.maximum_usd_micros == 630
     if mismatch == "cost":
         low = replace(task, grant=replace(task.grant, maximum=Amount(1)))
         changed = replace(schedule, tasks=(*others, low))
     elif mismatch == "duration":
-        changed = replace(schedule, tasks=(*others, replace(task, max_seconds=300)))
+        changed = replace(schedule, tasks=(*others, replace(task, max_seconds=601)))
     elif mismatch == "conversion":
         changed = replace(
             schedule,
@@ -346,7 +344,10 @@ def test_batch_cancellation_needs_independent_nonexecution(
     ledger: ScheduledAccounting, evidence: BatchEvidence
 ) -> None:
     store, backend, current = begin(ledger)
-    current = store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
+    backend.lose_ack = True
+    with pytest.raises(Hold, match="lost acknowledgement"):
+        store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
+    current = store.read(current.lease)
     job = recorded(
         current.manifest.attempts[0],
         current.manifest.run.require_container(ledger.schedule.controls.target),
@@ -373,7 +374,7 @@ def test_session_coverage_on_start_and_resume(
     batch, model, slurm = ledger.meters
     short = replace(
         ledger,
-        meters=(batch, replace(model, enforced_until=model.observed_at + 599), slurm),
+        meters=(batch, replace(model, enforced_until=model.observed_at + 899), slurm),
     )
     with pytest.raises(Hold, match="model enforcement"):
         short.start_session(int(time()))
@@ -388,7 +389,7 @@ def test_session_coverage_on_start_and_resume(
         resumed.dispatch(resumed.acquire(ledger.run.run_id, "next", 60), EXPORT)
     assert not backend.jobs
     logins["owner"].execute(
-        "UPDATE authority.reservation SET reserved_at=clock_timestamp()-interval '601 seconds' WHERE attempt_id=%s",
+        "UPDATE authority.reservation SET reserved_at=clock_timestamp()-interval '901 seconds' WHERE attempt_id=%s",
         (ledger.schedule.session,),
     )
     with pytest.raises(Hold, match="expired model session"):
@@ -400,7 +401,7 @@ def test_delay_after_reservation_holds_before_acceptance(
 ) -> None:
     now = int(time())
     batch, *others = ledger.meters
-    tight = replace(ledger, meters=(replace(batch, enforced_until=now + 350), *others))
+    tight = replace(ledger, meters=(replace(batch, enforced_until=now + 620), *others))
     reserve = ScheduledAccounting.reserve
 
     def delayed(
@@ -418,7 +419,7 @@ def test_delay_after_reservation_holds_before_acceptance(
     assert not backend.jobs
     assert ledger.db.execute(
         BALANCE, (ledger.schedule.scope_id, "batch")
-    ).fetchone() == (690, 0, 1)
+    ).fetchone() == (630, 0, 1)
 
 
 def test_active_probe_keeps_its_original_deadline(
@@ -426,7 +427,7 @@ def test_active_probe_keeps_its_original_deadline(
 ) -> None:
     now = int(time())
     batch, *others = ledger.meters
-    tight = replace(ledger, meters=(replace(batch, enforced_until=now + 350), *others))
+    tight = replace(ledger, meters=(replace(batch, enforced_until=now + 620), *others))
     store, _, current = begin(tight, lambda: now)
     current = store.dispatch(current, ledger.schedule.tasks[-1].grant.work)
     job = recorded(
@@ -437,18 +438,18 @@ def test_active_probe_keeps_its_original_deadline(
     now += 40
     active = store.recover(current).manifest
     assert active.attempts[0].state == "pending"
-    short = replace(ledger, meters=(replace(batch, enforced_until=now + 200), *others))
+    short = replace(ledger, meters=(replace(batch, enforced_until=now + 500), *others))
     with pytest.raises(Hold, match="short enforcement"):
         short.check(active, now)
     logins["owner"].execute(
-        "UPDATE authority.reservation SET reserved_at=clock_timestamp()-interval '341 seconds' WHERE attempt_id=%s",
+        "UPDATE authority.reservation SET reserved_at=clock_timestamp()-interval '611 seconds' WHERE attempt_id=%s",
         (job.attempt_id,),
     )
     with pytest.raises(Hold, match="expired"):
         tight.check(active, now)
     assert ledger.db.execute(
         BALANCE, (ledger.schedule.scope_id, "batch")
-    ).fetchone() == (690, 0, 1)
+    ).fetchone() == (630, 0, 1)
 
 
 @pytest.mark.parametrize("cutoff", ["session", "scope"])
@@ -458,12 +459,12 @@ def test_new_work_must_fit_the_remaining_time(
     store, backend, current = begin(ledger)
     if cutoff == "session":
         logins["owner"].execute(
-            "UPDATE authority.reservation SET reserved_at=clock_timestamp()-interval '300 seconds' WHERE attempt_id=%s",
+            "UPDATE authority.reservation SET reserved_at=clock_timestamp()-interval '600 seconds' WHERE attempt_id=%s",
             (ledger.schedule.session,),
         )
     else:
         logins["owner"].execute(
-            "UPDATE authority.scope SET expires_at=clock_timestamp()+interval '300 seconds' WHERE scope_id=%s",
+            "UPDATE authority.scope SET expires_at=clock_timestamp()+interval '600 seconds' WHERE scope_id=%s",
             (ledger.schedule.scope_id,),
         )
     with pytest.raises(Hold, match="short enforcement"):
@@ -997,7 +998,7 @@ def test_invalid_snapshot_before_dispatch(
 ) -> None:
     snapshot = evidence.snapshot()
     if case == "duration":
-        snapshot = replace(snapshot, max_seconds=299)
+        snapshot = replace(snapshot, max_seconds=599)
     else:
         snapshot = replace(
             snapshot,

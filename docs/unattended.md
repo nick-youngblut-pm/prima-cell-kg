@@ -9,7 +9,7 @@ passing [synthetic calibration](calibration.md).
 ## What the rehearsal checks
 
 [The fixture](../tests/test_unattended.py) takes route limits, the protected
-revision, Batch target, concurrent job cap and attempts per work item
+revision, image target, concurrent job cap and attempts per work item
 (including the first) from a verified [development plan](../development/README.md).
 The independent operator pins the objective, inputs, software and
 [image record](../containers/README.md),
@@ -56,20 +56,20 @@ generation. Omitting it disables requests.
    across recovery. Refuse work that could outlast the model session or
    scope. If acceptance is too late, hold the reservation. At expiry,
    reconcile and settle outstanding charges independently outside this helper.
-   The Batch inspector checks the project and region, pinned private
+   The `batch` inspector checks the project and region of the image, the Union target, pinned private
    Artifact Registry image, any conversion digests, request digest, price and duration before
    reservation and again during reconciliation.
 4. After interruption, reload by run ID and reconcile under a new lease.
    Stop on missing history, unknown outcomes or lapsed enforcement. Keep
    each maximum charged until independent settlement or verified cancellation.
    A late receipt replaces the reservation exactly once. Never add a
-   [Batch inspection](../.agents/skills/batch-handoff/SKILL.md) as another
+   [Union inspection](../.agents/skills/batch-handoff/SKILL.md) as another
    charge. Supply a trusted local inspector with precollected records.
    The fixture calls `tools.batch_handoff.inspect` on the saved identity,
    matches and job output. Recovery and subsequent work hold on
-   conflicting identity or execution evidence, or a missing,
-   repeated or failed probe phase. The probe allows one submission. Even after a
-   zero-liability receipt, Batch
+   conflicting identity or execution evidence, or a missing
+   or failed probe phase. The probe allows one submission. Even after a
+   zero-liability receipt, a Union
    cancellation requires independent evidence of nonexecution for the
    exact saved job and no conflicting observations. Only failed or cancelled Slurm
    work can retry within its cap.
@@ -91,11 +91,11 @@ generation. Omitting it disables requests.
 
 Run `uv run --offline --locked pytest tests/test_unattended.py` for the
 configuration checks. [Disposable PostgreSQL CI](../tests/test_unattended_postgres.py)
-uses separate logins. Its lost-acknowledgement case checks that a Batch
-reservation of 690 USD millionths (330 seconds including startup, at two
-millionths per second plus 30 fixed) survives interruption. A new
+uses separate logins. Its lost-acknowledgement case checks that a Union
+reservation of 630 USD millionths (600 seconds including the queue, at one
+millionth per second plus 30 fixed) survives interruption. A new
 accountant connection verifies the reservation and records a single
-charge of 315 after reconciliation, while all 10 model tokens remain
+charge of 50, for 20 recorded seconds, after reconciliation, while all 10 model tokens remain
 reserved. Other cases exercise competing requests, retries, expired and
 revoked authority, denied writes, changed scope and overrun holds.
 [A separate test](../tests/test_handoff_postgres.py) passes the returned request
@@ -135,6 +135,6 @@ separate resolution. This method supplies no cloud credentials, provider
 collection, lease or dispatch. The [broker](checkpoint-storage.md#broker) adds
 those for the [authorized probe](../containers/README.md#run-the-authorized-probe).
 
-**One backend per run.** The live tool accepts either a Batch or a Slurm task in
+**One backend per run.** The live tool accepts either a Union or a Slurm task in
 a run, never both, and refuses Slurm while no cluster is approved. Recovery in a fresh session
 works only while that run's original model reservation is open and unexpired.

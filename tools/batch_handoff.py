@@ -1,4 +1,4 @@
-"""Checks for one synthetic Batch probe. No client or dispatch path here.
+"""Checks for one synthetic container job. No client or dispatch path here.
 
 Inputs are normalized, independently sourced records. These pure comparisons
 cannot authenticate a record, enforce a lease or change an account balance.
@@ -12,15 +12,27 @@ from hashlib import sha256
 from typing import Any, cast
 from uuid import UUID
 
-from prima_cell_kg.checkpoint import Amount, Attempt, BatchTarget, Hold, Intent, State
+from prima_cell_kg.checkpoint import (
+    Amount,
+    Attempt,
+    BatchTarget,
+    Hold,
+    Intent,
+    State,
+    run_name,
+)
 from prima_cell_kg.checkpoint import Observation as JobRecord
-from prima_cell_kg.development import MAX_BILLING_TOLERANCE_USD_MICROS
 from prima_cell_kg.images import ContainerImage
 
 _CHECKPOINT = b"v1 10\n"
 _RESULT = b"sum=55"
 _NAME = r"[a-z][a-z0-9-]{0,61}[a-z0-9]"
 _PROJECT = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
+# Limits in seconds, enforced by the service. The first two apply to each attempt.
+# The last one stops the job. It leaves time to notice a lost machine and repeat.
+RUN_SECONDS = 120
+QUEUE_SECONDS = 180
+WALL_SECONDS = 600
 
 
 def _require(ok: bool, message: str) -> None:
@@ -33,20 +45,29 @@ def _matches(pattern: str, value: object) -> bool:
 
 
 @dataclass(frozen=True)
+class Site:
+    """Where Union runs the job. The queue decides which cluster is charged."""
+
+    org: str
+    project: str
+    domain: str
+    queue: str
+    cluster: str
+
+
+@dataclass(frozen=True)
 class Probe:
     """Trusted request template. The broker supplies a unique attempt later."""
 
     project: str
     region: str
-    network: str
-    subnetwork: str
-    machine_type: str
-    worker: str
+    site: Site
     image: str
     recipe: str | None
     squashfs: str | None
+    micros_per_second: int
+    fixed_micros: int
     maximum_usd_micros: int
-    billing_tolerance_usd_micros: int
 
     @property
     def container(self) -> ContainerImage:
@@ -54,12 +75,12 @@ class Probe:
 
     @property
     def request_digest(self) -> str:
-        # Internal contract, not a provider payload. Two fresh containers run
+        # Internal contract, not a provider payload. Two containers of one pod run
         # the image default command on one private volume that starts empty. The
-        # first writes the checkpoint and the second completes it.
+        # first writes the checkpoint and exits before the second completes it.
         request = {
             **asdict(self),
-            "schema": "batch-probe-v4",
+            "schema": "union-probe-v6",
             "platform": "linux/amd64",
             "commands": ["image-default", "image-default"],
             "mounts": [
@@ -71,21 +92,27 @@ class Probe:
             "tasks": 1,
             "cpu_milli": 1000,
             "memory_mib": 512,
-            "wall_seconds": 300,
-            "retries": 0,
-            "external_ip": False,
+            "run_seconds": RUN_SECONDS,
+            "queue_seconds": QUEUE_SECONDS,
+            "wall_seconds": WALL_SECONDS,
+            "retries": "platform failures only",
         }
         encoded = json.dumps(request, sort_keys=True, separators=(",", ":"))
         return sha256(encoded.encode()).hexdigest()
+
+    def price(self, seconds: int) -> int:
+        """Charge every recorded second, queue time included, at the approved rate."""
+        return seconds * self.micros_per_second + self.fixed_micros
 
 
 def plan_probe(
     development: Mapping[str, Any],
     *,
     owner_project: str,
-    worker: str,
     approved_reference: str,
     container: ContainerImage,
+    micros_per_second: int,
+    fixed_micros: int,
     maximum_usd_micros: int,
 ) -> Probe:
     """Project a verified development plan and its pinned image into a probe."""
@@ -93,9 +120,7 @@ def plan_probe(
     region = development["region"]
     registry = development["registry"]
     gar = development.get("gar")
-    network = development["network"]
-    batch = development["batch"]
-    accounts = development["service_accounts"]
+    site = development["union"]
     route = development["proposed_routes"]["batch"]
     _require(
         development["environment"] == "development"
@@ -103,18 +128,9 @@ def plan_probe(
         and project == owner_project
         and _matches(_NAME, region)
         and _matches(rf"{region}-docker\.pkg\.dev/{project}/{_NAME}", registry)
-        and _matches(rf"projects/{project}/global/networks/{_NAME}", network)
-        and _matches(
-            rf"projects/{project}/regions/{region}/subnetworks/{_NAME}",
-            batch["subnetwork"],
-        )
-        and _matches(_NAME, batch["machine_type"]),
+        and site.keys() == Site.__dataclass_fields__.keys()
+        and all(_matches(_NAME, value) for value in site.values()),
         "development target mismatch",
-    )
-    _require(
-        _matches(rf"{_PROJECT}@{project}\.iam\.gserviceaccount\.com", worker)
-        and worker == accounts.get("batch_pull"),
-        "registry reader required as worker",
     )
     _require(
         isinstance(container, ContainerImage)
@@ -129,27 +145,25 @@ def plan_probe(
         route["unit"] == "usd_micros"
         and type(route["ceiling"]) is int
         and type(maximum_usd_micros) is int
-        and 0 < maximum_usd_micros <= route["ceiling"],
+        and type(micros_per_second) is int
+        and type(fixed_micros) is int
+        and micros_per_second > 0
+        and fixed_micros >= 0
+        and WALL_SECONDS * micros_per_second + fixed_micros
+        <= maximum_usd_micros
+        <= route["ceiling"],
         "invalid reservation bound",
-    )
-    # Only the owner pin supplies this value. It has no default.
-    tolerance = batch.get("billing_tolerance_usd_micros")
-    _require(
-        type(tolerance) is int and 0 <= tolerance <= MAX_BILLING_TOLERANCE_USD_MICROS,
-        "missing or invalid billing tolerance",
     )
     return Probe(
         project,
         region,
-        network,
-        batch["subnetwork"],
-        batch["machine_type"],
-        worker,
+        Site(**site),
         container.reference,
         container.recipe,
         container.squashfs,
+        micros_per_second,
+        fixed_micros,
         maximum_usd_micros,
-        tolerance,
     )
 
 
@@ -158,7 +172,6 @@ class Job:
     resource: str
     attempt_id: UUID
     request_digest: str
-    worker: str
     image: str
 
 
@@ -177,23 +190,23 @@ class Recorded:
     container: ContainerImage
 
     def bind(self, probe: Probe) -> Job:
-        """Match the broker's persisted Batch attempt before modeling submission."""
+        """Match the broker's persisted attempt before modeling submission."""
         _require(
             self.route == "batch"
             and (self.project, self.region) == (probe.project, probe.region)
             and isinstance(self.attempt_id, UUID)
             and self.attempt_id.version == 4
-            and self.job_id == f"job-{self.attempt_id.hex}"
+            and self.job_id == run_name(self.attempt_id)
             and self.request_digest == probe.request_digest
             and self.container == probe.container
             and self.container.matches_target(self.project, self.region),
             "checkpoint mismatch",
         )
+        site = probe.site
         return Job(
-            f"projects/{self.project}/locations/{self.region}/jobs/{self.job_id}",
+            f"{site.org}/{site.project}/{site.domain}/{self.job_id}",
             self.attempt_id,
             self.request_digest,
-            probe.worker,
             probe.image,
         )
 
@@ -203,17 +216,19 @@ class Observation:
     job: Job
     state: str
     log_ref: str
-    # Result of a successful task, independently read from its log.
+    # Result of a successful job, as stored by the service.
     staged: bytes | None = None
 
 
 @dataclass(frozen=True)
 class Receipt:
-    """Final usage priced independently and compared with final billing."""
+    """Whole seconds between the recorded start and end of a finished job.
+
+    The job service records them. Nobody sends a bill for one job.
+    """
 
     job: Job
-    usage_usd_micros: int
-    billed_usd_micros: int
+    seconds: int
 
 
 @dataclass(frozen=True)
@@ -263,22 +278,19 @@ def inspect(
     _require(
         state in ("succeeded", "failed")
         and receipt.job == expected
-        and type(receipt.usage_usd_micros) is int
-        and type(receipt.billed_usd_micros) is int
-        and 0 <= receipt.usage_usd_micros <= maximum
-        and 0 <= receipt.billed_usd_micros <= maximum
-        and abs(receipt.billed_usd_micros - receipt.usage_usd_micros)
-        <= probe.billing_tolerance_usd_micros,
+        and type(receipt.seconds) is int
+        and receipt.seconds >= 0
+        and probe.price(receipt.seconds) <= maximum,
         "accounting mismatch",
     )
-    return Inspection(state, digest, receipt.billed_usd_micros, False)
+    return Inspection(state, digest, probe.price(receipt.seconds), False)
 
 
 def recorded(attempt: Attempt, container: ContainerImage) -> Recorded:
     """Project an existing attempt without inferring an ID from backend data."""
     work = attempt.intent.work
     if work.batch is None:
-        raise ValueError("missing Batch target")
+        raise ValueError("missing image target")
     return Recorded(
         work.batch.project,
         work.batch.region,
@@ -308,7 +320,7 @@ class ProbeEvidence:
         if (
             probe.container != self.saved_container
             or type(self.max_seconds) is not int
-            or self.max_seconds < 300
+            or self.max_seconds < WALL_SECONDS
         ):
             raise Hold("invalid probe binding")
         return (
@@ -326,7 +338,7 @@ class ProbeEvidence:
             expected = saved.bind(self.probe)
             _require(
                 not self.matches and self.nonexecution == expected,
-                "unverified Batch cancellation",
+                "unverified cancellation",
             )
             return "cancelled", None
         _require(
@@ -336,7 +348,7 @@ class ProbeEvidence:
         return result.state, result.output_digest
 
     def lookup(self, intent: Intent, job_id: str | None) -> tuple[JobRecord, ...]:
-        """Validate one Batch record. The checkpoint checks prior state separately."""
+        """Validate one job record. The checkpoint checks prior state separately."""
         try:
             if job_id is None:
                 raise ValueError("missing intended ID")
@@ -354,7 +366,7 @@ class ProbeEvidence:
                 return (JobRecord(intent, job_id, "cancelled"),)
             _require(len(self.matches) == 1, "ambiguous job")
             (observed,) = self.matches
-            # A different image, worker or request cannot erase an authenticated
+            # A different image or request cannot erase an authenticated
             # execution. Require both identifiers here and the full job in inspect.
             _require(
                 observed.job.resource == expected.resource
@@ -365,7 +377,7 @@ class ProbeEvidence:
                 observed.state in ("pending", "running", "succeeded", "failed"),
                 "unknown outcome",
             )
-            # Return the matched transition even on missing logs, invalid
+            # Return the matched transition even on a missing result, invalid
             # output or conflicting records. The checkpoint saves scheduler
             # history before requiring complete evidence for acceptance.
             try:
@@ -387,4 +399,4 @@ class ProbeEvidence:
                 ),
             )
         except ValueError:
-            raise Hold("unverified Batch record") from None
+            raise Hold("unverified job record") from None

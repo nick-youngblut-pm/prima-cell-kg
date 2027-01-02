@@ -21,16 +21,17 @@ from prima_cell_kg.checkpoint import (
     Hold,
     Manifest,
     MemoryAccounting,
+    run_name,
 )
-from prima_cell_kg.checkpoint_storage import Journal
 from prima_cell_kg.unattended import Schedule
 from tests import test_development
-from tests.test_batch_probe import Service
 from tests.test_broker import Fence
 from tests.test_checkpoint_storage import Bucket
 from tests.test_development import PROJECT
 from tests.test_slurm_probe import SQUASHFS, Cluster
+from tests.test_union_probe import Service
 from tools import live
+from tools.batch_handoff import Site
 
 pin = test_development.pin
 settings = test_development.settings
@@ -140,11 +141,7 @@ def build(
         .replace("max_parallel_jobs = 10", "max_parallel_jobs = 1")
         .replace("max_age_seconds = 10", "max_age_seconds = 120")
     )
-    pin.write_text(
-        pin.read_text()
-        .replace("p001_authority", AUTHORITY_REVISION)
-        .replace("tolerance_usd_micros = 0", "tolerance_usd_micros = 1")
-    )
+    pin.write_text(pin.read_text().replace("p001_authority", AUTHORITY_REVISION))
     squashfs = root / "image.sqsh"
     squashfs.write_bytes(SQUASHFS)
     (root / "attempts").mkdir()
@@ -156,6 +153,7 @@ def build(
                 "owner_pin": str(pin),
                 "runs": str(root),
                 "database_socket": "/example",
+                "union_config": "/example/config.yaml",
                 "account": "test-account",
                 "qos": "test-qos",
                 "allocation_cpus": 2,
@@ -176,26 +174,23 @@ def build(
         assert project_number == 42 and credentials == broker
         return bucket
 
-    def jobs(credentials: object) -> Service:
-        assert credentials == broker
-        return service
-
-    def logs(project: str, credentials: object) -> Service:
-        assert (project, credentials) == (PROJECT, broker)
+    def runs(config: str, site: Site) -> Service:
+        assert config == "/example/config.yaml"
+        service.site = site
         return service
 
     clients = live.Clients(
-        connect, lambda *identity: identity, open_bucket, cluster, jobs, logs
+        connect, lambda *identity: identity, open_bucket, cluster, runs
     )
     return World(root, clients, cluster, service, bucket, now)
 
 
 # CPU-seconds, USD millionths and tokens per run, below the shared 5000, 1000
 # and 30. A run keeps one unit on the route it does not use.
-LIMITS = {"slurm": (1800, 1, 10), "batch": (1, 690, 10)}
+LIMITS = {"slurm": (1800, 1, 10), "batch": (1, 630, 10)}
 BATCH: dict[str, object] = {
-    "max_seconds": 330,
-    "micros_per_second": 2,
+    "max_seconds": 600,
+    "micros_per_second": 1,
     "fixed_micros": 30,
 }
 Approve = Callable[[str], None]
@@ -237,7 +232,7 @@ def rehearse_slurm(world: World, approve: Approve, apply: Apply) -> None:
     world.execute("compute", "inspect")
 
 
-def rehearse_batch(world: World, approve: Approve, apply: Apply) -> None:
+def rehearse_union(world: World, approve: Approve, apply: Apply) -> None:
     """Follow the documented order. One job runs both phases."""
     world.configure("cloud", "batch", dict(BATCH))
     with pytest.raises(Hold):
@@ -250,33 +245,28 @@ def rehearse_batch(world: World, approve: Approve, apply: Apply) -> None:
     world.service.lose_ack = False
     assert world.execute("cloud", "inspect")["attempts"][0]["state"] == "pending"
     world.service.finish()
-    # The second log line arrives late. A repeated inspection completes the job.
-    output = world.service.output
-    world.service.output = output[:1]
+    # The stored result arrives late. A repeated inspection completes the job.
+    (run,) = world.service.runs.values()
+    outputs, run["outputs"] = run["outputs"], {}
     with pytest.raises(Hold, match="incomplete job evidence"):
         world.execute("cloud", "inspect")
-    world.service.output = output
+    run["outputs"] = outputs
     (attempt,) = world.execute("cloud", "inspect")["attempts"]
     assert attempt["state"] == "succeeded"
-    with pytest.raises(Hold, match="billing"):
-        world.execute("cloud", "settle", "probe")
-    bill = ["--usage-usd-micros", "315", "--receipt-id", "bill-1"]
-    bill += ["--observed-at", str(world.now())]
-    with pytest.raises(ValueError, match="accounting mismatch"):
-        world.execute("cloud", "settle", "probe", *bill, "--billed-usd-micros", "317")
-    receipt = world.execute(
-        "cloud", "settle", "probe", *bill, "--billed-usd-micros", "316"
-    )
-    # One millionth is within the pinned tolerance. The bill is charged.
-    assert receipt["units"] == 316
-    assert receipt["priced_usage_usd_micros"] == 315
-    bill[1] = "316"
+    receipt = world.execute("cloud", "settle", "probe")
+    # 20 recorded seconds at 1 millionth, plus the fixed 30.
+    assert (receipt["units"], receipt["cancelled"]) == (50, False)
+    assert receipt["receipt_id"] == f"union-{attempt['job_id']}"
+    assert world.execute("cloud", "settle", "probe") == receipt
+    # A record that changes after settlement needs the accountant.
+    world.service.finish(seconds=21)
     with pytest.raises(Hold, match="differs from the saved receipt"):
-        world.execute("cloud", "settle", "probe", *bill, "--billed-usd-micros", "316")
+        world.execute("cloud", "settle", "probe")
+    world.service.finish()
     apply("cloud", receipt)
     final = world.execute("cloud", "inspect")
     balances = {b["route"]: b for b in final["balances"]}
-    assert balances["batch"]["charged"]["units"] == 316
+    assert balances["batch"]["charged"]["units"] == 50
     assert balances["batch"]["outstanding"] == 0
     with pytest.raises(Hold):
         world.execute("cloud", "submit", "probe")
@@ -306,14 +296,17 @@ def rehearse_problems(world: World, approve: Approve, apply: Apply) -> None:
     approve("refused")
     world.execute("refused", "start")
     world.service.refuse = True
-    with pytest.raises(Hold, match="unconfirmed Batch"):
+    with pytest.raises(Hold, match="unconfirmed Union"):
         world.execute("refused", "submit", "probe")
     world.service.refuse = False
     for action in (("inspect",), ("submit", "probe")):
         with pytest.raises(Hold, match="missing submission or cancellation"):
             world.execute("refused", *action)
-    # Only the accountant can say that nothing ran, from the audit log.
-    (attempt,) = live_status(world, "refused")["attempts"]
+    # Only the accountant can say that nothing ran.
+    # Every command holds, but the accountant still learns the exact name.
+    (attempt,) = world.execute("refused", "status")["attempts"]
+    assert attempt["job_id"] == run_name(UUID(attempt["attempt"]))
+    assert attempt["state"] == "unknown"
     cancelled = receipt | {
         "attempt": str(UUID(attempt["attempt"])),
         "receipt_id": "refused",
@@ -325,29 +318,21 @@ def rehearse_problems(world: World, approve: Approve, apply: Apply) -> None:
     with pytest.raises(Hold):
         world.execute("refused", "submit", "probe")
 
-    # The owner cancels a job that already ran and cost something.
+    # The owner aborts a job that already ran and cost something.
     world.configure("stopped", "batch", dict(BATCH))
     approve("stopped")
     world.execute("stopped", "start")
     world.execute("stopped", "submit", "probe")
-    world.service.finish("CANCELLED")
+    with pytest.raises(Hold, match="no final Union record"):
+        world.execute("stopped", "settle", "probe")
+    world.service.finish("ABORTED", 5)
     (attempt,) = world.execute("stopped", "inspect")["attempts"]
     assert attempt["state"] == "failed"
-    bill = ["--usage-usd-micros", "40", "--billed-usd-micros", "40"]
-    bill += ["--receipt-id", "bill-2", "--observed-at", str(world.now())]
-    receipt = world.execute("stopped", "settle", "probe", *bill)
-    assert (receipt["units"], receipt["cancelled"]) == (40, False)
+    receipt = world.execute("stopped", "settle", "probe")
+    assert (receipt["units"], receipt["cancelled"]) == (35, False)
     apply("stopped", receipt)
     world.execute("stopped", "inspect")
     assert world.service.created == created + 1
-
-
-def live_status(world: World, run_id: str) -> Result:
-    """Read the saved checkpoint of a run that is on hold."""
-    config = live._load(world.root / "live.toml", live.Config)
-    item = live.approved(config, PROJECT, run_id)
-    journal = Journal(world.bucket, item.schedule.run(item.file.policy))
-    return live.status(journal.read().manifest)
 
 
 class Ledger(MemoryAccounting):
@@ -426,9 +411,9 @@ def remove_cluster(world: World, settings: Path) -> None:
 
 
 def test_documented_order(local: Local, settings: Path) -> None:
-    """Batch needs no cluster, conversion or Slurm result."""
+    """Union needs no Slurm cluster, conversion or Slurm result."""
     remove_cluster(local.world, settings)
-    rehearse_batch(local.world, local.approve, local.apply)
+    rehearse_union(local.world, local.approve, local.apply)
     assert not local.world.cluster.calls
 
 
@@ -489,7 +474,7 @@ def test_refused_batch_reservation_recovers(local: Local) -> None:
     ledger.ceilings["batch"] = Amount(1)
     with pytest.raises(Hold, match="insufficient budget"):
         world.execute("cloud", "submit", "probe")
-    assert not ledger.reserved and not live_status(world, "cloud")["attempts"]
+    assert not ledger.reserved and not world.execute("cloud", "status")["attempts"]
     ledger.ceilings["batch"] = Amount(690)
     assert not world.execute("cloud", "inspect")["attempts"]
     world.execute("cloud", "submit", "probe")
@@ -552,26 +537,40 @@ def test_changed_configuration_leaves_the_approved_scope(local: Local) -> None:
     assert not world.cluster.rows
 
 
-def test_run_file_cannot_set_the_billing_tolerance(local: Local) -> None:
+def test_run_file_cannot_choose_the_queue(local: Local) -> None:
     world = local.world
     world.configure("cloud", "batch", dict(BATCH))
     path = world.root / "cloud.toml"
-    original = path.read_text()
-    for prefix in ("", "batch_"):
-        line = prefix + "billing_tolerance_usd_micros = 9\n"
-        for text in (line + original, original + line):
-            path.write_text(text)
-            with pytest.raises(Hold, match="invalid private configuration"):
-                world.execute("cloud", "scope")
+    path.write_text(path.read_text() + 'queue = "other"\n')
+    with pytest.raises(Hold, match="invalid private configuration"):
+        world.execute("cloud", "scope")
 
 
-def test_disabled_batch_service_stops_before_reservation(local: Local) -> None:
+def test_only_synthetic_work_may_run_on_union(local: Local) -> None:
+    world = local.world
+    world.configure("cloud", "batch", dict(BATCH))
+    path = world.root / "cloud.toml"
+    path.write_text(path.read_text().replace('"synthetic"', '"real"'))
+    with pytest.raises(Hold, match="only synthetic work"):
+        world.execute("cloud", "scope")
+
+
+def test_changed_queue_leaves_the_approved_scope(local: Local, settings: Path) -> None:
+    world = local.world
+    world.configure("cloud", "batch", dict(BATCH))
+    local.approve("cloud")
+    settings.write_text(settings.read_text().replace('"test-queue"', '"other"'))
+    with pytest.raises(Hold, match="no approved scope"):
+        world.execute("cloud", "start")
+
+
+def test_unavailable_service_stops_before_reservation(local: Local) -> None:
     world = local.world
     world.configure("cloud", "batch", dict(BATCH))
     local.approve("cloud")
     world.execute("cloud", "start")
-    world.service.error = Hold("Batch API is not enabled")
-    with pytest.raises(Hold, match="not enabled"):
+    world.service.error = Hold("sign in first")
+    with pytest.raises(Hold, match="sign in first"):
         world.execute("cloud", "submit", "probe")
     assert not any(
         intent.work.route == "batch"

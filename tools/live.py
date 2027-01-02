@@ -48,9 +48,9 @@ from prima_cell_kg.unattended import (
     Task,
 )
 from tools import batch_handoff, slurm_probe
-from tools.batch_handoff import Probe, plan_probe
-from tools.batch_probe import BatchProbe, GoogleJobs, GoogleLogs, Jobs, Logs
+from tools.batch_handoff import Probe, Site, plan_probe
 from tools.slurm_probe import SlurmProbe
+from tools.union_probe import FlyteRuns, Runs, UnionProbe
 
 
 class Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -58,6 +58,7 @@ class Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     owner_pin: str
     runs: str
     database_socket: str
+    union_config: str  # the operator's own sign-in, never an API key
     writers: tuple[str, ...]
     lease_seconds: int
     # Absent while no cluster is approved. Every Slurm run is then refused.
@@ -105,7 +106,7 @@ class RunFile(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     acceptance_seconds: int
     data_class: str
     limits: Limits
-    # From the conversion record. Slurm needs both and Batch uses neither.
+    # From the conversion record. Slurm needs both and Union uses neither.
     recipe: str | None = None
     squashfs: str | None = None
     slurm: SlurmRun | None = None
@@ -139,8 +140,7 @@ class Clients:
     identity: Callable[[str, str], Any] = impersonate
     bucket: Callable[..., Bucket] = open_bucket
     run: slurm_probe.Runner = slurm_probe.run
-    jobs: Callable[[Any], Jobs] = GoogleJobs
-    logs: Callable[[str, Any], Logs] = GoogleLogs
+    runs: Callable[[str, Site], Runs] = FlyteRuns
 
 
 def connect(directory: str, database: str, login: str) -> Connection:
@@ -249,6 +249,9 @@ def approved(config: Config, project: str, run_id: str) -> Approved:
             )
     if file.batch is not None:
         batch = file.batch
+        # The pod shares a cluster, its network and its identity with others.
+        if file.data_class != "synthetic":
+            raise Hold("only synthetic work may run on Union")
         cost = batch_bound(
             seconds=batch.max_seconds,
             micros_per_second=batch.micros_per_second,
@@ -258,9 +261,10 @@ def approved(config: Config, project: str, run_id: str) -> Approved:
         probe = plan_probe(
             plan,
             owner_project=project,
-            worker=plan["service_accounts"][plan["batch"]["worker"]],
             approved_reference=container.reference,
             container=container,
+            micros_per_second=batch.micros_per_second,
+            fixed_micros=batch.fixed_micros,
             maximum_usd_micros=cost[0],
         )
         work = Work("probe", "batch", probe.request_digest, controls.target)
@@ -322,7 +326,7 @@ class Session:
     journal: Journal
     fence: Fence
     accounting: ScheduledAccounting
-    backend: SlurmProbe | BatchProbe
+    backend: SlurmProbe | UnionProbe
 
     @property
     def store(self) -> JournalStore:
@@ -362,24 +366,22 @@ def session(item: Approved, clients: Clients) -> Iterator[Session]:
     with clients.connect(item.config.database_socket, database, login) as db:
         fence = LedgerFence(db, item.file.run_id, database, login)
         fence.now()
-        backend: SlurmProbe | BatchProbe
+        backend: SlurmProbe | UnionProbe
         if item.probe is None or item.file.batch is None:
             backend = _slurm(item, clients, fence)
         else:
-            backend = BatchProbe(
+            backend = UnionProbe(
                 item.probe,
-                plan["project_number"],
                 item.container,
                 item.file.batch.max_seconds,
-                clients.jobs(credentials),
-                clients.logs(plan["project"], credentials),
+                clients.runs(item.config.union_config, item.probe.site),
             )
         accounting = ScheduledAccounting(
             db,
             item.schedule,
             item.file.policy,
             _meters(item),
-            backend if isinstance(backend, BatchProbe) else None,
+            backend if isinstance(backend, UnionProbe) else None,
         )
         yield Session(item, Journal(bucket, accounting.run), fence, accounting, backend)
 
@@ -421,6 +423,7 @@ def status(manifest: Manifest) -> dict[str, Any]:
             }
             for a in manifest.attempts
         ],
+        "preparing": manifest.preparing and manifest.preparing.intended_id,
         "balances": [asdict(b) for b in manifest.last_budget],
     }
 
@@ -447,7 +450,7 @@ def submit(live: Session, holder: str, name: str) -> dict[str, Any]:
     store = live.store
     with live.lease(holder) as current:
         current = store.recover(current)
-        if isinstance(live.backend, BatchProbe):
+        if isinstance(live.backend, UnionProbe):
             live.backend.ready()
         else:
             live.backend.ready(current.manifest, cast(slurm_probe.Phase, name))
@@ -459,16 +462,6 @@ def inspect(live: Session, holder: str) -> dict[str, Any]:
     """Reconnect to saved work and refresh the checkpoint. Never submits."""
     with live.lease(holder) as current:
         return status(live.store.recover(current).manifest)
-
-
-@dataclass(frozen=True)
-class Billing:
-    """Final priced usage and billing, reconciled by the accountant."""
-
-    usage_usd_micros: int
-    billed_usd_micros: int
-    receipt_id: str
-    observed_at: int
 
 
 def _first(path: Path, receipt: dict[str, Any]) -> dict[str, Any]:
@@ -489,49 +482,35 @@ def _first(path: Path, receipt: dict[str, Any]) -> dict[str, Any]:
     return saved
 
 
-def settle(live: Session, name: str, billing: Billing | None) -> dict[str, Any]:
+def settle(live: Session, name: str) -> dict[str, Any]:
     """Print arguments for the accountant's `authority.settle`. Settles nothing."""
     attempt = _latest(live.journal.read().manifest, name)
     route = attempt.intent.work.route
     limit = next(x for x in live.item.schedule.controls.limits if x.route == route)
     gpu_seconds, cancelled = 0, False
     if isinstance(live.backend, SlurmProbe):
-        if billing is not None:
-            raise Hold("Slurm usage comes from its own accounting")
         receipt = live.backend.receipt(attempt.intent, attempt.job_id)
         units, gpu_seconds = receipt.cpu_seconds, receipt.gpu_seconds
-        cancelled = receipt.cancelled
-        receipt_id, observed_at = f"slurm-{receipt.job_id}", live.fence.now()
+        cancelled, source = receipt.cancelled, f"slurm-{receipt.job_id}"
     else:
-        if billing is None:
-            raise Hold("missing final Batch billing")
         backend = live.backend
-        backend.lookup(attempt.intent, attempt.job_id)
-        saved = batch_handoff.recorded(attempt, backend.container)
-        final = batch_handoff.inspect(
+        used = backend.receipt(attempt)
+        units = batch_handoff.inspect(
             backend.probe,
-            saved,
+            batch_handoff.recorded(attempt, backend.container),
             backend.evidence.matches,
-            receipt=batch_handoff.Receipt(
-                saved.bind(backend.probe),
-                billing.usage_usd_micros,
-                billing.billed_usd_micros,
-            ),
-        )
-        units = final.charged_usd_micros
-        receipt_id, observed_at = billing.receipt_id, billing.observed_at
+            receipt=used,
+        ).charged_usd_micros
+        source = f"union-{attempt.job_id}"
     result = {
         "attempt": str(attempt.intent.attempt_id),
         "source_id": limit.source_id,
-        "receipt_id": receipt_id,
-        "observed_at": observed_at,
+        "receipt_id": source,
+        "observed_at": live.fence.now(),
         "units": units,
         "gpu_seconds": gpu_seconds,
         "cancelled": cancelled,
     }
-    if billing is not None:
-        # Show the accountant any difference that the tolerance accepted.
-        result["priced_usage_usd_micros"] = billing.usage_usd_micros
     file = f"{live.item.file.run_id}.{attempt.intent.attempt_id.hex}.receipt.json"
     return _first(Path(live.item.config.runs) / file, result)
 
@@ -548,11 +527,9 @@ def _parser() -> argparse.ArgumentParser:
         action.add_argument("--holder", default="manual")
         if name == "submit":
             action.add_argument("work", choices=("write", "resume", "probe"))
+    actions.add_parser("status", help="print the saved checkpoint, even on hold")
     action = actions.add_parser("settle", help="print a receipt for the accountant")
     action.add_argument("work", choices=("write", "resume", "probe"))
-    for field in ("usage-usd-micros", "billed-usd-micros", "observed-at"):
-        action.add_argument(f"--{field}", type=int)
-    action.add_argument("--receipt-id")
     return parser
 
 
@@ -569,11 +546,9 @@ def execute(argv: list[str], clients: Clients) -> dict[str, Any]:
             return submit(live, options.holder, options.work)
         if options.action == "inspect":
             return inspect(live, options.holder)
-        final = [getattr(options, name) for name in Billing.__dataclass_fields__]
-        if any(value is not None for value in final) and None in final:
-            raise Hold("incomplete Batch billing")
-        billing = None if None in final else Billing(*final)
-        return settle(live, options.work, billing)
+        if options.action == "status":
+            return status(live.journal.read().manifest)
+        return settle(live, options.work)
 
 
 def main() -> None:

@@ -21,14 +21,14 @@ hold on every difference.
    hyphens, with underscores instead of hyphens for databases. Account IDs
    and project IDs use 6–30 characters. Keep each database login within
    63 bytes. Each object prefix is a single 2–63 character segment. Choose
-   one approved cloud region for SQL, buckets, registry and Batch. Record
+   one approved cloud region for SQL, buckets and registry, the same as the Union cluster's. Record
    the external worker region only for an approved Slurm cluster. Without one,
    delete `worker_region` and the `worker` and `converter` accounts together.
    Supply the private Docker
    repository ID, a single image name and the approved SHA-256 digest
    of the Linux amd64 platform manifest from the [build record](../containers/README.md).
    Compare `gar.image` to the independently approved full image reference
-   for conversion and Batch. The `registry` field is only the repository
+   for conversion and the Union job. The `registry` field is only the repository
    path. Hold on any mismatch. This plan assumes a pinned image.
    Initial repository creation and the first upload need a separate
    infrastructure change.
@@ -58,8 +58,9 @@ plan digest, owner pin and resource inventory to the change approval.
 **Before every operation**, including provisioning, writes and submissions,
 repeat the check with current metadata for every target. Pass the approved
 project explicitly to all clients, resource parents and command invocations
-(`project_flag` where supported), including IAM, Batch, managed credentials,
-registry, logging and monitoring. Reject overrides and drift. Never fall back
+(`project_flag` where supported), including IAM, managed credentials,
+registry, logging and monitoring. Name the planned Union organization, project,
+domain and queue on every job. Reject overrides and drift. Never fall back
 to active settings. Require the exact approved plan and a separate spend
 decision even on retries. In an isolated test with another active project,
 omit the project, substitute that other project, then mismatch each effective
@@ -80,14 +81,13 @@ contents, service keys or static database passwords in configuration or logs.
 - Provision or reuse the approved private Docker repository in Google
   Artifact Registry (GAR) as the sole development image source. Restrict
   the writer and readers below to that repository. Reject public, broad
-  inherited or cross-project access. Build once with Cloud Build. Verify the pinned image
+  inherited or cross-project access, except the one cluster account below. Build once with Cloud Build. Verify the pinned image
   digest on pull by every planned reader. Confirm
   each reader cannot push a fresh synthetic tag, change policy or delete an
-  image. Verify denied pulls for unrelated accounts. Batch
-  pulls the pinned OCI digest directly. All bindings, pushes, pulls and tests remain pending.
-  Optional Flyte use requires separate approval, a compatible runtime
-  and verified read-only pulls from the same repository by the selected
-  workers. This plan grants no such access.
+  image. Verify denied pulls for unrelated accounts. The Union
+  cluster pulls the pinned OCI digest directly with its node account, `gar.cluster_reader`
+  in the plan. That account belongs to another cloud project, so the owner must approve
+  its read access to this one repository. All bindings, pushes, pulls and tests remain pending.
 - Use a private network with no public SQL endpoint. Require encrypted
   transport, connector enforcement and Cloud SQL PostgreSQL 16 IAM
   authentication. Run every command from a host inside that network. Bind only
@@ -422,7 +422,8 @@ on revision metadata.
 | Producer (main agent) | Submit bounded requests and edit separate run state only. No database or bucket access here. |
 | Image publisher | Repository writer for approved builds only, and read of build sources under `build-source/` in the dev bucket. No database access. Separate from the release publisher. |
 | Converter | Slurm only, otherwise not created. Repository reader for conversion to private SquashFS only. No database access. |
-| Batch pull identity | Repository reader for direct pulls only. No database access. |
+| `batch_pull` | Repository reader to resolve the image digest only. Runs no job. No database access. |
+| Cluster node account | Belongs to the Union cluster. Repository reader for the job's pull only. No database or bucket access. |
 | External worker | Slurm only, otherwise not created. Use the private converted image. No bucket, registry or database access. |
 | Ingestion | Read the dedicated managed credential. No bucket or database access. |
 | Admission service | Read working inputs and review controls. Lock both histories and append batches, evidence, changes and rejections. |
@@ -453,14 +454,13 @@ can leave a private copy after failure and never grants availability.
 Keep deployment on hold for real identity, network, denial, accounting and
 operator evidence. No unattended authorization is granted.
 
-Batch limits are proposals only. The [handoff tool](../tools/batch_handoff.py)
-accepts only `batch_pull` as the job's worker, because that identity can read
-the registry. It rejects every other account. Grant it repository read, Batch
-agent reporting and log writing, nothing else. The job has no external IP.
-Its subnetwork needs private Google access, a default route to the internet
-gateway and permitted egress to reach the registry and the Batch, logging and
-storage APIs. It needs no address translation. Keep Batch closed until submitter,
-job and account-use grants, denials and accounting are verified.
+The `[batch]` limits cover container jobs on Union and are proposals only. The
+[handoff tool](../tools/batch_handoff.py) binds each request to the `[union]`
+table: organization, project, domain, queue and cluster. Recovery rejects a run
+whose record names another queue or cluster. The cluster is shared, and its pods
+have network access and a shared identity that this plan does not control, so
+only synthetic work may run there. Keep the route closed until the sign-in, the
+image pull and accounting are verified.
 
 **Two buckets.** `dev_bucket` holds working files under two fixed prefixes.
 `build-source/` is for image builds and only `image_publisher` reads it.
@@ -473,13 +473,10 @@ default grants to project editors and viewers from both buckets.
 `development_project_number` in the owner pin proves who owns a globally named
 bucket.
 
-`batch_billing_tolerance_usd_micros` in the owner pin is the most a final Batch
-bill may differ from priced usage, per job and in either direction. It is
-required and the code refuses more than 50,000 millionths (0.05 USD), the limit
-the owner approved for M1 development. Zero demands equality. The billed amount
-is charged. The tolerance never raises a reservation. The workload settings and
-run files cannot set it. Any change alters the Batch request and needs a new
-scope approval.
+**Job charges.** Union sends no bill for one job. The ledger charges its recorded
+seconds, queue included, at the rate in the run file. The rate is part of the
+request, so any change needs a new scope approval. The owner approves a rate
+above the real cost, because nothing independent confirms the amount.
 
 Release export and restoration checks also require separate approval.
 Keep publication closed until an isolated exporter has verified access to
@@ -559,17 +556,17 @@ isolate the target, revoke bindings and drain sessions before investigating.
    initial attempt and retries per work item across restarts. Apply all
    independent scope limits. Reserve the full maximum before dispatch under a
    unique attempt. For Slurm multiply requested CPUs and GPUs by wall seconds
-   separately and reconcile against scheduler accounting. For Batch bound
-   resources, duration, retries, transfer and rates in USD micros and verify
-   against usage and billing. For models include the main session and all
+   separately and reconcile against scheduler accounting. For Union bound
+   resources, duration, retries and rates in USD micros and charge the recorded
+   time at the approved rate. For models include the main session and all
    delegates under an enforced token cap with independent provider records.
    Never assume free usage. Require independently verified controls before
    the first submission on any route.
 3. **Transfer.** Record owner approval for each direction, endpoint, region
    pair, data class, purpose, principal, permitted operations, retention and
-   byte limit. Without an approved Slurm cluster, only the Batch and in-network
+   byte limit. Without an approved Slurm cluster, only the Union image pull and in-network
    SQL paths apply, and no external link, federation or converter is set up.
-   Otherwise the proposed paths are private GAR to converter and Batch over private HTTPS and
+   Otherwise the proposed paths are private GAR to converter and Union over HTTPS and
    authorized in-network workload to private SQL via connector. External
    workers have no SQL path in this design. Before transfer, the owner must
    approve and verify the external cluster link to the VPC (VPN or private
